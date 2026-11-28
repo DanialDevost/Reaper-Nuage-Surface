@@ -3663,6 +3663,10 @@ struct Binding {
 static std::map<int,Binding> bindings;
 static Binding dragBinding;static int dragAction=0,dragY=0;static double dragNorm=0.;static bool editing=false,changed=false;
 static int pressedAction=0;static std::string pressedTrack;
+static constexpr int TrackGridSize=32;
+static std::array<std::string,TrackGridSize> gridGUIDs{};
+static std::string pressedGridGUID;
+static bool gridAction(int a){return a>=300&&a<300+TrackGridSize;}
 static Binding base(MediaTrack* tr,BindKind kind){Binding b;b.kind=kind;b.track=tr;b.trackGuid=focusGuid(tr);return b;}
 static Binding fxBind(MediaTrack* tr,int fx,int p,int steps=0,int dir=1,bool sw=false){
  Binding b=base(tr,BFX);b.fx=fx;b.param=p;b.steps=steps;b.dir=dir;b.sw=sw;
@@ -3831,11 +3835,33 @@ static void model(){
   }
  }else if(page==1){
   tab(0,"Select");tab(1,"Mute");tab(2,"Solo");tab(3,"Tr Arming");tab(4,"Visibility");
-  for(int i=0;i<8;++i){int idx=offset+i;MediaTrack* t=apiGetTrack?apiGetTrack(nullptr,idx):nullptr;if(!t)break;
-   bool on=apiGetVal(t,sub==1?"B_MUTE":sub==2?"I_SOLO":sub==3?"I_RECARM":sub==4?"B_SHOWINMIXER":"I_SELECTED")>.5;
-   add(12,82+i*39,776,36,std::to_string(idx+1)+"   "+trackName(t,idx),"",300+i,on);
+  const int count=apiCountTracks?apiCountTracks(nullptr):0;
+  offset=std::clamp(offset,0,count>0?((count-1)/TrackGridSize)*TrackGridSize:0);
+  gridGUIDs.fill("");
+  const char* modeNames[]={"SELECT","MUTE","SOLO","REC","VISIBLE"};
+  const char* props[]={"I_SELECTED","B_MUTE","I_SOLO","I_RECARM","B_SHOWINMIXER"};
+  const COLORREF lamps[]={rgb(49,161,190),rgb(218,180,49),rgb(209,99,43),rgb(198,43,45),rgb(47,157,90)};
+  const int mode=std::clamp(sub,0,4);
+  add(575,47,68,28,"<","",offset>0?23:0);
+  add(647,47,68,28,">","",offset+TrackGridSize<count?24:0);
+  add(719,47,73,28,std::to_string(offset/TrackGridSize+1)+"/"+std::to_string(std::max(1,(count+TrackGridSize-1)/TrackGridSize)));
+  for(int i=0;i<TrackGridSize;++i){
+   const int idx=offset+i,x=6+(i%8)*99,y=82+(i/8)*79;
+   MediaTrack* t=idx<count&&apiGetTrack?apiGetTrack(nullptr,idx):nullptr;
+   if(!routeValid(t)){
+    add(x,y,96,75,"","",0,false,rgb(38,40,42));continue;
+   }
+   gridGUIDs[i]=focusGuid(t);
+   const bool on=apiGetVal&&apiGetVal(t,props[mode])>.5;
+   const COLORREF tc=channelTextColor(t);
+   // Each track owns one hit surface. Header color, name and status are
+   // painted separately without adding overlapping interactive cells.
+   add(x,y,96,75,std::to_string(idx+1),trackName(t,idx),300+i,on,tc);
   }
-  bottom(0,"Previous","Page",23);bottom(1,"Next","Page",24);
+  for(int i=0;i<5;++i)bottom(i,modeNames[i],"",200+i,mode==i,lamps[i]);
+  bottom(5,"Previous","32 Tracks",offset>0?23:0);
+  bottom(6,"Next","32 Tracks",offset+TrackGridSize<count?24:0);
+  bottom(7,"Tracks",count?std::to_string(offset+1)+"-"+std::to_string(std::min(count,offset+TrackGridSize))+" / "+std::to_string(count):"0");
  }else if(page==2){
   add(12,82,776,45,tr?trackName(tr,0):"No selected channel","Selected track automation");
   int mode=tr&&apiGetAutoMode?apiGetAutoMode(tr):-1;
@@ -3899,27 +3925,32 @@ static void graphSignature(std::string& sig){
 }
 static void refresh(bool force=false){
  if(!window||!IsWindowVisible(window)||IsIconic(window))return;
- model();std::string sig;for(const auto& c:cells){sig+=c.name;sig+='|';sig+=c.value;sig+=c.on?'1':'0';sig+=std::to_string(c.action);sig+=std::to_string(c.color);}
+ model();std::string sig;if(page==1)for(const auto& id:gridGUIDs){sig+=id;sig+='|';}for(const auto& c:cells){sig+=c.name;sig+='|';sig+=c.value;sig+=c.on?'1':'0';sig+=std::to_string(c.action);sig+=std::to_string(c.color);}
  graphSignature(sig);
  if(force||sig!=fingerprint){fingerprint=std::move(sig);InvalidateRect(window,nullptr,FALSE);}
 }
 static void invoke(int a){
  if(a==91){ShowWindow(window,IsZoomed(window)?SW_RESTORE:SW_MAXIMIZE);}
  else if(a>=100&&a<107){page=a-100;sub=offset=processingPage=0;}
- else if(a>=200&&a<208){sub=a-200;offset=processingPage=0;}
+ else if(a>=200&&a<208){sub=a-200;if(page!=1)offset=0;processingPage=0;}
  else if(a>=240&&a<245){processingPage=a-240;}
  else if(a==1&&apiStop)apiStop();else if(a==2&&apiPlay)apiPlay();else if(a==3&&apiRecord)apiRecord();
  else if(a==4&&apiRepeat)apiRepeat(apiRepeat(-1)?0:1);
  else if((a==5||a==6)&&apiRewFwd)apiRewFwd(0,a==5?-1:1);
  else if(a==21)offset=std::max(0,offset-7);
  else if(a==22&&marker){bool rg;double p,e;const char* n;int i,c;if(marker(nullptr,offset+7,&rg,&p,&e,&n,&i,&c))offset+=7;}
- else if(a==23)offset=std::max(0,offset-8);
- else if(a==24&&apiCountTracks&&offset+8<apiCountTracks(nullptr))offset+=8;
+ else if(a==23)offset=std::max(0,offset-TrackGridSize);
+ else if(a==24&&apiCountTracks&&offset+TrackGridSize<apiCountTracks(nullptr))offset+=TrackGridSize;
  else if((a==31||a==32)&&loop&&locate){double l=0,r=0;loop(nullptr,false,true,&l,&r,false);locate(nullptr,a==31?l:r,true,false);}
  else if(a==33&&command)command(40364,0);
  else if(a>=400&&a<407&&marker&&locate){bool rg=false;double p=0,e=0;const char* n=nullptr;int i=0,c=0;if(marker(nullptr,offset+a-400,&rg,&p,&e,&n,&i,&c))locate(nullptr,p,true,false);}
- else if(a>=300&&a<308&&apiGetTrack){MediaTrack* t=apiGetTrack(nullptr,offset+a-300);if(t&&apiGetVal){
-  if(sub==0&&apiSetOnlySelected)apiSetOnlySelected(t);
+ else if(page==1&&gridAction(a)&&apiGetTrack){MediaTrack* t=apiGetTrack(nullptr,offset+a-300);if(routeValid(t)&&apiGetVal&&!pressedGridGUID.empty()&&focusGuid(t)==pressedGridGUID){
+  if(sub==0){
+   if(selectionCtrl()&&apiSetTrackSelected)apiSetTrackSelected(t,!trackIsSelected(t));
+   else if(apiSetOnlySelected)apiSetOnlySelected(t);
+   if(trackIsSelected(t)){g_primarySelection.set(t);g_selectionAnchor.set(t);}
+   reconcileChannelSettings();
+  }
   else if(sub==1&&apiMuteChange)apiMuteChange(t,apiGetVal(t,"B_MUTE")>.5?0:1);
   else if(sub==2&&apiSoloChange)apiSoloChange(t,apiGetVal(t,"I_SOLO")>.5?0:1);
   else if(sub==3&&apiSetVal)apiSetVal(t,"I_RECARM",apiGetVal(t,"I_RECARM")>.5?0.:1.);
@@ -3980,6 +4011,27 @@ static void paint(HDC dc,int w,int h){
  rect(dc,0,0,800,480,rgb(0,0,0));rect(dc,5,43,790,360,rgb(94,94,94));line(dc,5,43,795,43,rgb(149,149,149));line(dc,4,405,796,405,rgb(160,160,160),2);
  paintGraphs(dc);
  for(const auto& c:cells){
+  if(page==1&&c.y>=82&&c.y<398&&c.w==96&&c.h==75){
+   const bool assigned=gridAction(c.action);
+   const int mode=std::clamp(sub,0,4);
+   const COLORREF lamps[]={rgb(49,161,190),rgb(218,180,49),rgb(209,99,43),rgb(198,43,45),rgb(47,157,90)};
+   const char* names[]={"SEL","M","S","REC","VIS"};
+   const COLORREF accent=lamps[mode];
+   const COLORREF bg=assigned?(c.on&&mode==0?rgb(35,76,89):rgb(32,35,38)):rgb(52,55,58);
+   rect(dc,c.x,c.y,c.w,c.h,bg);
+   line(dc,c.x,c.y,c.x+c.w,c.y,rgb(101,106,110));
+   line(dc,c.x,c.y,c.x,c.y+c.h,rgb(101,106,110));
+   if(assigned){
+    rect(dc,c.x+2,c.y+2,c.w-4,17,c.color);
+    label(dc,c.name,c.x+5,c.y+2,c.w-10,17,11,contrastInk(c.color),false,true);
+    label(dc,c.value,c.x+3,c.y+21,c.w-6,28,12,rgb(230,230,230),true,true);
+    const COLORREF button=c.on?accent:rgb(16,19,22);
+    rect(dc,c.x+5,c.y+51,c.w-10,20,button);
+    label(dc,names[mode],c.x+5,c.y+51,c.w-10,20,11,c.on?contrastInk(button):rgb(154,160,164),true,true);
+    if(c.on){line(dc,c.x+1,c.y+c.h-2,c.x+c.w-1,c.y+c.h-2,accent,2);}
+   }
+   continue;
+  }
   COLORREF bg=c.on?c.color:rgb(17,17,17);rect(dc,c.x,c.y,c.w,c.h,bg);
   line(dc,c.x,c.y,c.x+c.w,c.y,c.on?rgb(180,180,180):rgb(100,100,100));line(dc,c.x,c.y,c.x,c.y+c.h,rgb(80,80,80));
   if(((c.y>=140&&c.y<400)||(graphPage()&&c.y==411))&&c.w<=195&&!c.value.empty())rect(dc,c.x,c.y,3,c.h,c.color);
@@ -4011,8 +4063,9 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
  case WM_LBUTTONDOWN:{
   RECT r{};GetClientRect(hwnd,&r);if(r.right<=0||r.bottom<=0)return 0;
   const int x=(int)(short)LOWORD(lp)*800/r.right,y=(int)(short)HIWORD(lp)*480/r.bottom;
-  pressedAction=0;pressedTrack=focusGuid(selected());
+  pressedAction=0;pressedTrack=focusGuid(selected());pressedGridGUID.clear();
   for(auto it=cells.rbegin();it!=cells.rend();++it)if(it->action&&x>=it->x&&x<it->x+it->w&&y>=it->y&&y<it->y+it->h){pressedAction=it->action;break;}
+  if(page==1&&gridAction(pressedAction))pressedGridGUID=gridGUIDs[pressedAction-300];
   if(pressedAction==90){pressedAction=0;if(IsZoomed(hwnd))ShowWindow(hwnd,SW_RESTORE);GetCursorPos(&moveOrigin);GetWindowRect(hwnd,&moveBounds);moving=true;SetCapture(hwnd);return 0;}
   auto it=bindings.find(pressedAction);
   if(it!=bindings.end()&&valid(it->second)&&!it->second.sw&&it->second.kind!=BInsert){
