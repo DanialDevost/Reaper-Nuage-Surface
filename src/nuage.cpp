@@ -2630,6 +2630,7 @@ static COLORREF encoderAccent(int unit,int strip){
   const bool focus=unitFocused(unit);
   MediaTrack* tr=focus?unitFocusTrack(unit):trackAt(g_bank+unit*8+strip);
   const int r=focus?g_unitFocus[unit].rack:currentInlineRack();
+  if(r<0)return rgb(191,47,47); // Nuage PAN: red assignment accent.
   if(r==RackEQ)return nuageEQColor();
   if(r==RackStrip)return stripColor();
   if(r==RackInserts)return rgb(47,191,191);
@@ -3093,14 +3094,10 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
         if(b.valid())p={std::string("F: ")+b.title,flipValue(b),flipNorm(b)};
         else p={"F: --","--",0.};
       }
-      // Nuage-style tinted parameter face, matching the rack assignment
-      // instead of a neutral grey cell with only a narrow colour stripe.
-      const COLORREF face=shade(accent,-72),valueBg=shade(accent,-105);
-      rect(dc,x+4,encoder+Y(3),w-8,Y(28),face);
       rect(dc,x+5,encoder+Y(4),w-10,std::max(2,Y(4)),accent);
       const auto sw=focused?focusSwitch(focus,focusCell(focus,panel,i),panel,i):encoderSwitch(tr,panel,i);
       const int swW=sw.available?std::min(w/3,std::max(32,Y(48))):0;
-      label(dc,p.title,x+5,encoder+Y(10),std::max(1,w-10-swW-(swW?3:0)),Y(20),font(12),contrastInk(face),true,true);
+      label(dc,p.title,x+5,encoder+Y(10),std::max(1,w-10-swW-(swW?3:0)),Y(20),font(12),ink,true,true);
       if(swW){
         const int sx=right-5-swW,sy=encoder+Y(10),sh=Y(20);
         const COLORREF sbg=sw.on?accent:recess;
@@ -3108,17 +3105,17 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
         label(dc,sw.label,sx+1,sy,swW-2,sh,font(10),contrastInk(sbg),true,true);
       }
       const int bx=x+5,bw=w-10,by=encoder+Y(32),bh=Y(32);
-      rect(dc,bx,by,bw,bh,valueBg);
+      rect(dc,bx,by,bw,bh,recess);
       if(p.value!="--"){
         const int fill=(int)std::lround(bw*clamp01(p.norm));
-        if(fill>0)rect(dc,bx,by,fill,std::max(2,Y(3)),accent);
+        if(fill>0)rect(dc,bx,by,fill,bh,accent);
       }
-      label(dc,p.value,bx,by,bw,g_flip?bh/2:bh,font(13),contrastInk(valueBg),true,true);
+      label(dc,p.value,bx,by,bw,g_flip?bh/2:bh,font(13),contrastInk(recess),true,true);
       if(g_flip&&tr&&apiGetVal){
         const double vol=apiGetVal(tr,"D_VOL");char v[40]{};
         if(vol>0)std::snprintf(v,sizeof(v),"ENC VOL %+.1f dB",ampDB(vol));
         else std::snprintf(v,sizeof(v),"ENC VOL -inf");
-        label(dc,v,bx,by+bh/2,bw,bh-bh/2,font(10),contrastInk(valueBg),true);
+        label(dc,v,bx,by+bh/2,bw,bh-bh/2,font(10),contrastInk(recess),true);
       }
     }
     line(dc,x,focused?encoder:overview,x,height,edge);
