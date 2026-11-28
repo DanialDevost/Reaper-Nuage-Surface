@@ -428,6 +428,37 @@ static CSurf_OnRewFwd_t apiRewFwd{};
 static CSurf_ScrubAmt_t apiScrubAmt{};
 static GetSetRepeat_t apiRepeat{};
 static GetPlayState_t apiPlayState{};
+static double (*apiJogCursor)(ReaProject*)=nullptr;
+static void (*apiJogLocate)(ReaProject*,double,bool,bool)=nullptr;
+static void (*apiJogArrange)(ReaProject*,bool,int,int,double*,double*)=nullptr;
+static double (*apiJogZoom)()=nullptr;
+static int (*apiJogToggle)(int)=nullptr;
+static void (*apiJogCommand)(int,int)=nullptr;
+static void (*apiJogRefresh)(int)=nullptr;
+static void (*apiJogUpdateArrange)()=nullptr;
+static void (*apiJogRefreshToolbar)(int)=nullptr;
+static bool g_stationaryCursor=true;
+static int g_stationaryAction=0;
+static bool g_stationaryHook=false,g_stationaryToggleHook=false,g_stationaryAccel=false;
+static gaccel_register_t g_stationaryRegistration{};
+static constexpr int JogSnapAction=1157,JogGridLeft=40646,JogGridRight=40647;
+struct JogRefreshScope{
+  JogRefreshScope(){if(apiJogRefresh)apiJogRefresh(1);}
+  ~JogRefreshScope(){if(apiJogRefresh)apiJogRefresh(-1);}
+};
+static bool stoppedForJog(){return apiPlayState&&apiPlayState()==0;}
+static void centerJogView(double pos,double width){
+  if(!g_stationaryCursor||!apiJogArrange||!std::isfinite(width)||width<=0.0)return;
+  double start=std::max(0.0,pos-width*0.5),end=start+width;
+  apiJogArrange(nullptr,true,0,0,&start,&end);
+}
+static void stationaryLocate(double pos){
+  if(!apiJogLocate)return;
+  if(!stoppedForJog()||!g_stationaryCursor||!apiJogArrange){apiJogLocate(nullptr,pos,true,false);return;}
+  double start=0,end=0;apiJogArrange(nullptr,false,0,0,&start,&end);
+  {JogRefreshScope refresh;apiJogLocate(nullptr,pos,false,false);centerJogView(pos,end-start);}
+  if(apiJogUpdateArrange)apiJogUpdateArrange();
+}
 static CreateMIDIInput_t apiCreateMIDIInput{};
 static CreateMIDIOutput_t apiCreateMIDIOutput{};
 static CSurf_OnVolumeChange_t apiVolumeChange{};
@@ -494,6 +525,36 @@ static void readMidiSettings(){
     const std::string key="Port"+std::to_string(i);
     g_midiPorts[i]=GetPrivateProfileIntA("MIDI",key.c_str(),-1,path.c_str());
   }
+}
+static bool stationaryCommandHook(int command,int){
+  if(!g_stationaryAction||command!=g_stationaryAction)return false;
+  g_stationaryCursor=!g_stationaryCursor;
+  const auto path=midiSettingsPath();
+  WritePrivateProfileStringA("Navigation","StationaryCursor",g_stationaryCursor?"1":"0",path.c_str());
+  if(apiJogRefreshToolbar)apiJogRefreshToolbar(g_stationaryAction);
+  return true;
+}
+static int stationaryToggleHook(int command){
+  return g_stationaryAction&&command==g_stationaryAction?(g_stationaryCursor?1:0):-1;
+}
+static void unregisterStationaryAction(){
+  if(!g_host)return;
+  if(g_stationaryToggleHook)g_host->Register("-toggleaction",(void*)stationaryToggleHook);
+  if(g_stationaryHook)g_host->Register("-hookcommand",(void*)stationaryCommandHook);
+  if(g_stationaryAccel)g_host->Register("-gaccel",&g_stationaryRegistration);
+  g_stationaryHook=g_stationaryToggleHook=g_stationaryAccel=false;g_stationaryAction=0;
+}
+static void registerStationaryAction(){
+  const auto path=midiSettingsPath();
+  g_stationaryCursor=GetPrivateProfileIntA("Navigation","StationaryCursor",1,path.c_str())!=0;
+  g_stationaryAction=g_host->Register("command_id",(void*)"REANUAGE_STATIONARY_CURSOR");
+  if(!g_stationaryAction)return;
+  g_stationaryRegistration.accel.cmd=(WORD)g_stationaryAction;
+  g_stationaryRegistration.desc="ReaNuage: Toggle stationary edit cursor";
+  g_stationaryAccel=g_host->Register("gaccel",&g_stationaryRegistration)!=0;
+  g_stationaryHook=g_host->Register("hookcommand",(void*)stationaryCommandHook)!=0;
+  g_stationaryToggleHook=g_host->Register("toggleaction",(void*)stationaryToggleHook)!=0;
+  if(!g_stationaryAccel||!g_stationaryHook||!g_stationaryToggleHook)unregisterStationaryAction();
 }
 static void writeMidiPort(int which,int value){
   g_midiPorts[which]=value;
@@ -3941,9 +4002,9 @@ static void invoke(int a){
  else if(a==22&&marker){bool rg;double p,e;const char* n;int i,c;if(marker(nullptr,offset+7,&rg,&p,&e,&n,&i,&c))offset+=7;}
  else if(a==23)offset=std::max(0,offset-TrackGridSize);
  else if(a==24&&apiCountTracks&&offset+TrackGridSize<apiCountTracks(nullptr))offset+=TrackGridSize;
- else if((a==31||a==32)&&loop&&locate){double l=0,r=0;loop(nullptr,false,true,&l,&r,false);locate(nullptr,a==31?l:r,true,false);}
+ else if((a==31||a==32)&&loop&&locate){double l=0,r=0;loop(nullptr,false,true,&l,&r,false);stationaryLocate(a==31?l:r);}
  else if(a==33&&command)command(40364,0);
- else if(a>=400&&a<407&&marker&&locate){bool rg=false;double p=0,e=0;const char* n=nullptr;int i=0,c=0;if(marker(nullptr,offset+a-400,&rg,&p,&e,&n,&i,&c))locate(nullptr,p,true,false);}
+ else if(a>=400&&a<407&&marker&&locate){bool rg=false;double p=0,e=0;const char* n=nullptr;int i=0,c=0;if(marker(nullptr,offset+a-400,&rg,&p,&e,&n,&i,&c))stationaryLocate(p);}
  else if(page==1&&gridAction(a)&&apiGetTrack){MediaTrack* t=apiGetTrack(nullptr,offset+a-300);if(routeValid(t)&&apiGetVal&&!pressedGridGUID.empty()&&focusGuid(t)==pressedGridGUID){
   if(sub==0){
    if(selectionCtrl()&&apiSetTrackSelected)apiSetTrackSelected(t,!trackIsSelected(t));
@@ -4147,6 +4208,82 @@ class ILP2Surface final:public IReaperControlSurface{
   int transportKnobsetLED[16]{-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
   DWORD lastFeedbackTick=0;
   int transportLastCtrl=-1,transportLastShift=-1;
+  // The Artist Transport supplies direction but not acceleration in MCU mode.
+  struct JogTick {int delta;int offset;};
+  double lastJogTime=-1.0,jogInterval=80.0,lastJogBatch=-1.0;
+  int lastJogDirection=0,lastJogSnap=-1;
+  void resetJogAcceleration(){lastJogTime=-1.0;jogInterval=80.0;lastJogBatch=-1.0;lastJogDirection=0;lastJogSnap=-1;}
+  static int decodeJog(const MIDI_event_t* event){
+    if(!event||event->size<3||event->midi_message[0]!=0xB0||event->midi_message[1]!=0x3C)return 0;
+    const int value=event->midi_message[2];
+    // Keep the tested Artist Transport direction, including the nonstandard 0/64 values.
+    if(value==0)return 1;
+    if(value==64||value==65)return -1;
+    if(value>0&&value<64)return -value;
+    return value>65?value-64:0;
+  }
+  void applyJogBatch(const std::vector<JogTick>& ticks){
+    if(ticks.empty())return;
+    markAltUsed();
+    // Do not replace native transport/scrub behavior while playing, paused or recording.
+    if(!stoppedForJog()||!apiJogCursor||!apiJogLocate||!apiJogZoom||!apiJogToggle||!apiJogCommand){
+      resetJogAcceleration();
+      for(const auto& t:ticks)if(apiScrubAmt)apiScrubAmt((double)t.delta);
+      return;
+    }
+    const int snap=apiJogToggle(JogSnapAction)==1?1:0;
+    const double now=(double)GetTickCount64();
+    const double elapsed=lastJogBatch>=0?now-lastJogBatch:80.0;
+    const double fallbackInterval=std::clamp(elapsed/(double)ticks.size(),4.0,200.0);
+    int steps=0;
+    for(size_t i=0;i<ticks.size();++i){
+      const auto& t=ticks[i];
+      const int direction=t.delta>0?1:-1;
+      // Input MIDI frame offsets use 1/1024000-second units. Relative offsets
+      // within this buffer preserve event timing even when Run() delivers a burst.
+      const double offsetMs=((double)t.offset-(double)ticks.back().offset)/1024.0;
+      double eventTime=now+std::clamp(offsetMs,-250.0,0.0);
+      if(i&&eventTime<=lastJogTime)eventTime=lastJogTime+fallbackInterval;
+      double dt=lastJogTime>=0?eventTime-lastJogTime:200.0;
+      if(i==0&&dt<=0.0)dt=fallbackInterval;
+      const bool reset=lastJogTime<0||elapsed>180.0||dt>180.0||direction!=lastJogDirection||snap!=lastJogSnap;
+      if(reset)jogInterval=80.0;
+      else jogInterval=0.55*jogInterval+0.45*std::clamp(dt,4.0,180.0);
+      // Slow turns are one grid division or two screen pixels per detent.
+      // Smooth the rate, not the cursor, and reset acceleration immediately on reversal.
+      const int multiplier=reset?1:jogInterval>=45.0?1:jogInterval>=27.0?2:jogInterval>=17.0?3:jogInterval>=10.0?5:8;
+      steps+=direction*std::clamp(std::abs(t.delta),1,8)*multiplier;
+      lastJogTime=eventTime;lastJogDirection=direction;lastJogSnap=snap;
+    }
+    // Never let inferred timing from a burst run ahead of real wall time.
+    lastJogTime=now;lastJogBatch=now;
+    if(!steps)return;
+    const double before=apiJogCursor(nullptr);
+    double start=0,end=0;if(apiJogArrange)apiJogArrange(nullptr,false,0,0,&start,&end);
+    bool moved=false;
+    {
+      JogRefreshScope refresh;
+      if(snap){
+        const int action=steps>0?JogGridRight:JogGridLeft;
+        // Use REAPER's own grid navigation (tempo, timecode, swing, visible grid).
+        for(int i=0,n=std::abs(steps);i<n;++i){
+          const double p=apiJogCursor(nullptr);
+          apiJogCommand(action,0);
+          if(apiJogCursor(nullptr)==p)break;
+        }
+      }else{
+        const double zoom=apiJogZoom();
+        if(std::isfinite(zoom)&&zoom>0.0){
+          const double target=std::max(0.0,before+steps*2.0/zoom);
+          if(target!=before)apiJogLocate(nullptr,target,!g_stationaryCursor||!apiJogArrange,false);
+        }
+      }
+      const double after=apiJogCursor(nullptr);
+      moved=after!=before;
+      if(moved)centerJogView(after,end-start);
+    }
+    if(moved&&apiJogUpdateArrange)apiJogUpdateArrange();
+  }
   char configString[80]{};
   static std::string field(const std::string& text){
     std::string v;
@@ -4392,19 +4529,8 @@ class ILP2Surface final:public IReaperControlSurface{
     if(processGlobalMCU(2,event))return;
     const unsigned char* msg=event->midi_message;
     const int status=msg[0]&0xF0;
-    // Artist Transport CC 60 uses 0x00 / 0x40 (sometimes 0x41).
-    // In contrast to standard MCU relative encoders, 0 and 64 are
-    // movement messages here, not neutral positions.
-    if(status==0xB0&&(msg[0]&0x0F)==0&&msg[1]==0x3C){
-      const int value=msg[2];
-      int delta=0;
-      if(value==0)delta=-1;
-      else if(value==64||value==65)delta=1;
-      else if(value>0&&value<64)delta=value;
-      else if(value>65)delta=-(value-64);
-      if(delta){markAltUsed();if(apiScrubAmt)apiScrubAmt((double)-delta);}
-      return;
-    }
+    // Run() batches contiguous jog events before entering this handler.
+    if(decodeJog(event)){applyJogBatch({{decodeJog(event),event->frame_offset}});return;}
     if(status!=0x90&&status!=0x80)return;
     if(status==0x80||msg[2]==0)return;
     switch(msg[1]){
@@ -4859,8 +4985,17 @@ public:
       MIDI_eventlist *items=transportInput->GetReadBuf();
       if(items){
         int pos=0;
-        for(MIDI_event_t *event=items->EnumItems(&pos);event;event=items->EnumItems(&pos))
-          {midiActivity=true;processTransport(event);}
+        std::vector<JogTick> jog;
+        auto flushJog=[&](){if(!jog.empty()){applyJogBatch(jog);jog.clear();}};
+        for(MIDI_event_t *event=items->EnumItems(&pos);event;event=items->EnumItems(&pos)){
+          midiActivity=true;
+          const int delta=decodeJog(event);
+          if(delta){
+            if(!jog.empty()&&((delta>0)!=(jog.back().delta>0)))flushJog();
+            jog.push_back({delta,event->frame_offset});
+          }else{flushJog();processTransport(event);}
+        }
+        flushJog();
       }
     }
     }
@@ -4946,7 +5081,7 @@ static HWND showSurfaceConfig(const char*,HWND parent,const char*){
 }
 static reaper_csurf_reg_t g_registration={"REANUAGE","ReaNuage - Dual QCon + Artist Transport",createSurface,showSurfaceConfig};
 extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_HINSTANCE h,reaper_plugin_info_t* rec){
-  if(!rec){closeWindows();g_panStrip.reset();g_meterBackground.reset();g_blueKnob.reset();g_panGraphBackground.reset();g_panDot.reset();if(g_gdiplusToken){Gdiplus::GdiplusShutdown(g_gdiplusToken);g_gdiplusToken=0;}g_host=nullptr;return 0;}
+  if(!rec){unregisterStationaryAction();closeWindows();g_panStrip.reset();g_meterBackground.reset();g_blueKnob.reset();g_panGraphBackground.reset();g_panDot.reset();if(g_gdiplusToken){Gdiplus::GdiplusShutdown(g_gdiplusToken);g_gdiplusToken=0;}g_host=nullptr;return 0;}
   if(rec->caller_version!=REAPER_PLUGIN_VERSION)return 0;
   g_dll=(HINSTANCE)h;g_host=rec;
   Gdiplus::GdiplusStartupInput gdiplusInput;
@@ -5006,6 +5141,15 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
   apiScrubAmt=(CSurf_ScrubAmt_t)load("CSurf_ScrubAmt");
   apiRepeat=(GetSetRepeat_t)load("GetSetRepeat");
   apiPlayState=(GetPlayState_t)load("GetPlayState");
+  apiJogCursor=(decltype(apiJogCursor))load("GetCursorPositionEx");
+  apiJogLocate=(decltype(apiJogLocate))load("SetEditCurPos2");
+  apiJogArrange=(decltype(apiJogArrange))load("GetSet_ArrangeView2");
+  apiJogZoom=(decltype(apiJogZoom))load("GetHZoomLevel");
+  apiJogToggle=(decltype(apiJogToggle))load("GetToggleCommandState");
+  apiJogCommand=(decltype(apiJogCommand))load("Main_OnCommand");
+  apiJogRefresh=(decltype(apiJogRefresh))load("PreventUIRefresh");
+  apiJogUpdateArrange=(decltype(apiJogUpdateArrange))load("UpdateArrange");
+  apiJogRefreshToolbar=(decltype(apiJogRefreshToolbar))load("RefreshToolbar");
   readMidiSettings();
   apiGetTrackUIPeak=(GetTrackUIPeak_t)load("Track_GetPeakInfo");
 
@@ -5035,5 +5179,6 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
   apiFXFormatted=(TrackFX_GetFormattedParamValue_t)load("TrackFX_GetFormattedParamValue");
   if(!apiCountTracks||!apiGetTrack||!apiGetVal||!apiGetTrackName) return 0;
   if(!rec->Register("csurf",&g_registration))return 0;
+  registerStationaryAction();
   return 1;
 }
