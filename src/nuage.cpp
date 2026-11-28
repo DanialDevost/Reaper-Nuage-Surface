@@ -1228,6 +1228,25 @@ static NuagePanMap& nuagePanMap(int slot,MediaTrack* tr,int fx){
   }
   return m;
 }
+// Nuendo 8 reference colors sampled from the user's panner screenshot.
+static COLORREF nuageInputColor(int input,int count){
+  const COLORREF left=rgb(217,217,32),right=rgb(197,28,28);
+  const COLORREF center=rgb(42,194,208),surround=rgb(20,162,103);
+  const COLORREF lfe=rgb(125,125,125);
+  if(count==1)return center;
+  if(input==1)return left;
+  if(input==2)return right;
+  // Standard REAPER input ordering: L/R/C/LFE/Ls/Rs/Lrs/Rrs.
+  // Assume quad for four inputs and 5.0 for five inputs.
+  // These are role-color defaults, not inferred from moving coordinates.
+  if(count==4)return surround;
+  if(input==3)return center;
+  if(count==5)return surround;
+  if(input==4)return lfe;
+  if(input==5||input==6)return surround;
+  // Rear and additional immersive inputs use the reference cyan.
+  return center;
+}
 static void nuagePanDot(HDC dc,int gx,int gy,int side,double nx,double ny,COLORREF ink){
   const int radius=std::max(2,std::min(3,side/20)),inset=radius+1;
   const int range=std::max(0,side-2*inset);
@@ -1303,13 +1322,23 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
     if(tr){
       if(panFX>=0&&apiFXNormalized){
         // Input X/Y are absolute source coordinates, not global scene offsets.
-        // X increases to the right; Y increases towards the front (screen up).
+        // ReaSurroundPan X polarity is reversed relative to the display.
+        // Keep the already verified Y polarity. Color follows the input,
+        // never its current position, so moving a source cannot change its role.
+        int inputCount=panMap.inputs;
+        if(inputCount<1){
+          inputCount=0;
+          for(const auto& entry:panMap.axes)
+            if(entry.second.x>=0&&entry.second.y>=0)
+              inputCount=std::max(inputCount,entry.first);
+        }
         for(const auto& entry:panMap.axes){
           const NuagePanAxes& a=entry.second;
           if(a.x<0||a.y<0)continue;
           const double nx=apiFXNormalized(tr,panFX,a.x),ny=apiFXNormalized(tr,panFX,a.y);
           if(!std::isfinite(nx)||!std::isfinite(ny))continue;
-          nuagePanDot(dc,gx,gy,graphSide,nx,1.0-ny,meterInk);
+          nuagePanDot(dc,gx,gy,graphSide,1.0-nx,1.0-ny,
+                      nuageInputColor(entry.first,inputCount));
         }
       }else if(panFX<0){
         // Ordinary native stereo pan remains the fallback without ReaSurroundPan.
