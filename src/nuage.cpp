@@ -2801,8 +2801,19 @@ static void paintNuendoMeter(HDC dc,int x,int bottom,int w,int h,int fullH){
   // Top-down DIB, RGB values stored as 0x00RRGGBB.
   static const auto ramp=[](){
     std::array<DWORD,256> p{};
-    for(int i=0;i<256;++i){const double t=i/255.;
-      p[i]=(DWORD((int)std::lround(255.-17.*t))<<16)|(DWORD((int)std::lround(150.*t))<<8);}
+    // Nuendo 8 UserPreferences.xml, PpmMode 1001:
+    // 0..0.06388658: #C7271B; abrupt transition to #FF7700;
+    // interpolate from there to #A64809 at position 1.
+    constexpr double breakpoint=0.063886582851409912109375;
+    for(int i=0;i<256;++i){
+      const double t=i/255.;
+      if(t<breakpoint){p[i]=0x00C7271B;continue;}
+      const double u=(t-breakpoint)/(1.-breakpoint);
+      const auto r=DWORD(std::lround(255.+(166.-255.)*u));
+      const auto g=DWORD(std::lround(119.+(72.-119.)*u));
+      const auto b=DWORD(std::lround(9.*u));
+      p[i]=(r<<16)|(g<<8)|b;
+    }
     return p;
   }();
   BITMAPINFO info{};info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
