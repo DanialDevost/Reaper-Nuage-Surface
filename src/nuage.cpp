@@ -252,6 +252,13 @@ static GetTrackName_t apiGetTrackName{};
 static GetTrackColor_t apiGetTrackColor{};
 using GetInputChannelName_t=const char* (*)(int);
 static GetInputChannelName_t apiInputChannelName{};
+static int (*apiNumAudioInputs)()=nullptr;
+static int (*apiCreateSend)(MediaTrack*,MediaTrack*)=nullptr;
+static bool (*apiRemoveSend)(MediaTrack*,int,int)=nullptr;
+static bool (*apiValidatePtr2)(ReaProject*,void*,const char*)=nullptr;
+static void (*apiUndoBegin)(ReaProject*)=nullptr;
+static void (*apiUndoEnd)(ReaProject*,const char*,int)=nullptr;
+static int (*apiProjectChangeCount)(ReaProject*)=nullptr;
 using GetThemeColor_t=int (*)(const char*,int);
 static GetThemeColor_t apiThemeColor{};
 static GetMasterTrack_t apiGetMasterTrack{};
@@ -1305,8 +1312,217 @@ static std::string nuageInputRoute(MediaTrack* tr){
   if(in&1024)return nuageAudioInputName(channel)+" / "+nuageAudioInputName(channel+1);
   return nuageAudioInputName(channel);
 }
-static std::string nuageOutputRoute(MediaTrack* tr,int send){
+// I_SLOT_HINT is REAPER's native sparse mixer send-slot index.
+static std::map<int,int> nuageSendSlots(MediaTrack* tr){
+  std::map<int,int> slots;
+  if(!tr||!apiSendCount||!apiSendValue)return slots;
+  const int n=apiSendCount(tr,0);
+  std::vector<int> unhinted;
+  const bool sparse=apiSendCount(tr,0x10000001)==0x10000000;
+  for(int i=0;i<n;++i){
+    const int hint=sparse?(int)apiSendValue(tr,0,i,"I_SLOT_HINT"):-1;
+    if(hint>=0&&slots.emplace(hint,i).second)continue;
+    unhinted.push_back(i);
+  }
+  int slot=0;
+  for(int i:unhinted){while(slots.count(slot))++slot;slots.emplace(slot++,i);}
+  return slots;
+}
+static int nuageRouteSend(MediaTrack* tr,int slot){
+  auto slots=nuageSendSlots(tr);auto it=slots.find(slot);
+  return it==slots.end()?-1:it->second;
+}
+static std::string nuageOutputRoute(MediaTrack* tr,int slot){
+  const int send=nuageRouteSend(tr,slot);
   return auxSendValid(tr,send)?auxDestinationName(tr,send):"No Bus";
+}
+static MediaTrack* nuageSendDest(MediaTrack* tr,int send){
+  return auxSendValid(tr,send)&&apiGetSetSendInfo?
+    reinterpret_cast<MediaTrack*>(apiGetSetSendInfo(tr,0,send,"P_DESTTRACK",nullptr)):nullptr;
+}
+static bool routeValid(MediaTrack* tr){
+  return tr&&apiValidatePtr2&&apiValidatePtr2(nullptr,tr,"MediaTrack*");
+}
+static bool routeWouldLoop(MediaTrack* source,MediaTrack* destination){
+  std::vector<MediaTrack*> pending{destination},seen;
+  while(!pending.empty()){
+    MediaTrack* t=pending.back();pending.pop_back();
+    if(t==source)return true;
+    if(!routeValid(t)||std::find(seen.begin(),seen.end(),t)!=seen.end())continue;
+    seen.push_back(t);
+    if(apiGetVal&&apiGetVal(t,"B_MAINSEND")>0.5&&apiGetParentTrack){
+      MediaTrack* parent=apiGetParentTrack(t);if(parent)pending.push_back(parent);
+    }
+    for(int i=0;apiSendCount&&i<apiSendCount(t,0);++i)
+      if(MediaTrack* d=nuageSendDest(t,i))pending.push_back(d);
+  }
+  return false;
+}
+struct RouteOption{std::string name;int input=-1;MediaTrack* dest=nullptr;};
+struct RouteMenu{
+  bool open=false;int panel=0,strip=0,slot=0,selected=0,first=0,state=-1;
+  MediaTrack* track=nullptr;
+  std::vector<RouteOption> options;
+};
+static RouteMenu g_routeMenu;
+static std::string g_routeNotice;
+static DWORD g_routeNoticeUntil=0;
+static void routeNotice(const char* message){
+  g_routeNotice=message;g_routeNoticeUntil=GetTickCount()+4500;redrawNuageRacks();
+}
+static void closeRouteMenu(){g_routeMenu=RouteMenu{};redrawNuageRacks();}
+static bool routeMenuValid(){
+  return g_routeMenu.open&&routeValid(g_routeMenu.track)&&
+    trackAt(g_bank+g_routeMenu.panel*8+g_routeMenu.strip)==g_routeMenu.track&&
+    (!apiProjectChangeCount||apiProjectChangeCount(nullptr)==g_routeMenu.state);
+}
+static void openRouteMenu(int panel,int strip,int slot){
+  closeRouteMenu();
+  MediaTrack* tr=trackAt(g_bank+panel*8+strip);
+  if(!routeValid(tr)||isSurfaceMaster(tr))return;
+  RouteMenu m;m.open=true;m.panel=panel;m.strip=strip;m.slot=slot;m.track=tr;
+  m.state=apiProjectChangeCount?apiProjectChangeCount(nullptr):-1;
+  m.options.push_back({"No Bus",-1,nullptr});
+  if(slot==0){
+    const int current=(int)apiGetVal(tr,"I_RECINPUT");
+    const int n=apiNumAudioInputs?std::clamp(apiNumAudioInputs(),0,512):0;
+    auto add=[&](std::string name,int value){
+      if(current==value)m.selected=(int)m.options.size();
+      m.options.push_back({name,value,nullptr});
+    };
+    for(int i=0;i<n;++i)add(nuageAudioInputName(i),i);
+    for(int i=0;i+1<n;++i)add(nuageAudioInputName(i)+" / "+nuageAudioInputName(i+1),1024+i);
+    const int channels=(int)apiGetVal(tr,"I_NCHAN");
+    if(channels>2)for(int i=0;i+channels<=n;++i)
+      add(nuageAudioInputName(i)+" / "+std::to_string(channels)+" ch",2048+i);
+    add("All MIDI inputs / All",4096+(63<<5));
+    add("Virtual MIDI keyboard / All",4096+(62<<5));
+    for(int i=0;apiMIDIInputs&&i<std::min(62,apiMIDIInputs());++i){
+      char name[256]{};
+      if(apiMIDIInputName&&apiMIDIInputName(i,name,sizeof(name))&&name[0])
+        add(std::string(name)+" / All",4096+(i<<5));
+    }
+    if(current>=0&&m.selected==0)add(nuageInputRoute(tr),current);
+  }else{
+    const int send=nuageRouteSend(tr,slot+7);
+    MediaTrack* current=nuageSendDest(tr,send);
+    const int n=apiCountTracks?apiCountTracks(nullptr):0;
+    for(int i=0;i<n;++i){
+      MediaTrack* t=apiGetTrack(nullptr,i);
+      if(t==tr||!routeValid(t))continue;
+      if(t!=current&&routeWouldLoop(tr,t))continue;
+      if(t==current)m.selected=(int)m.options.size();
+      m.options.push_back({trackName(t,i),-1,t});
+    }
+  }
+  g_routeMenu=std::move(m);redrawNuageRacks();
+}
+static void moveRouteMenu(int ticks){
+  if(!routeMenuValid()){closeRouteMenu();return;}
+  g_routeMenu.selected=std::clamp(g_routeMenu.selected+ticks,0,(int)g_routeMenu.options.size()-1);
+  redrawNuageRacks();
+}
+static bool routeHasEnvelope(MediaTrack* tr,int send){
+  if(!apiGetSetSendInfo||send<0)return false;
+  for(const char* key:{"P_ENV:<VOLENV","P_ENV:<PANENV","P_ENV:<MUTEENV"})
+    if(apiGetSetSendInfo(tr,0,send,key,nullptr))return true;
+  return false;
+}
+static bool setRouteDestination(MediaTrack* tr,int slot,MediaTrack* dest){
+  if(!apiCreateSend||!apiRemoveSend||!apiSetSendValue||!apiSendCount||
+     apiSendCount(tr,0x10000001)!=0x10000000){
+    routeNotice("Sparse send slots unavailable");return false;
+  }
+  auto slots=nuageSendSlots(tr);
+  const auto it=slots.find(slot);const int old=it==slots.end()?-1:it->second;
+  if(nuageSendDest(tr,old)==dest)return true;
+  if(dest&&(!routeValid(dest)||routeWouldLoop(tr,dest))){routeNotice("Feedback route blocked");return false;}
+  if(routeHasEnvelope(tr,old)){routeNotice("Route has automation; edit in REAPER");return false;}
+  // Pin every current send to its logical slot before removing anything.
+  // This preserves holes and existing neighbours after native indices shift.
+  for(const auto& kv:slots)
+    if(!apiSetSendValue(tr,0,kv.second,"I_SLOT_HINT",kv.first)){
+      routeNotice("Could not assign send slot");return false;
+    }
+  if(!dest)return old<0||apiRemoveSend(tr,0,old);
+  const int created=apiCreateSend(tr,dest);
+  if(created<0){routeNotice("Could not create send");return false;}
+  // Keep the new path muted until all attributes are configured.
+  bool ok=apiSetSendValue(tr,0,created,"B_MUTE",1.0);
+  const char* attrs[]={"B_PHASE","B_MONO","D_VOL","D_PAN","D_PANLAW","I_SENDMODE","I_AUTOMODE","I_SRCCHAN","I_DSTCHAN","I_MIDIFLAGS"};
+  const double mute=old>=0?apiSendValue(tr,0,old,"B_MUTE"):0.0;
+  if(old>=0){
+    for(const char* key:attrs)
+      ok=apiSetSendValue(tr,0,created,key,apiSendValue(tr,0,old,key))&&ok;
+  }else{
+    const int width=std::clamp(std::min((int)apiGetVal(tr,"I_NCHAN"),(int)apiGetVal(dest,"I_NCHAN")),2,128);
+    ok=apiSetSendValue(tr,0,created,"I_SRCCHAN",width>2?(width/2)<<10:0)&&ok;
+    ok=apiSetSendValue(tr,0,created,"I_DSTCHAN",0)&&ok;
+    ok=apiSetSendValue(tr,0,created,"D_VOL",1.0)&&ok;
+    ok=apiSetSendValue(tr,0,created,"I_SENDMODE",0)&&ok;
+    ok=apiSetSendValue(tr,0,created,"I_MIDIFLAGS",31)&&ok;
+  }
+  ok=apiSetSendValue(tr,0,created,"I_SLOT_HINT",slot)&&ok;
+  if(!ok){apiRemoveSend(tr,0,created);routeNotice("Could not configure send");return false;}
+  if(old>=0&&!apiRemoveSend(tr,0,old)){
+    apiRemoveSend(tr,0,created);routeNotice("Could not replace send");return false;
+  }
+  const int index=created-(old>=0&&old<created?1:0);
+  if(!apiSetSendValue(tr,0,index,"B_MUTE",mute)){routeNotice("New send remains muted");return false;}
+  return true;
+}
+static void confirmRouteMenu(){
+  if(!routeMenuValid()){closeRouteMenu();return;}
+  const RouteMenu& m=g_routeMenu;const RouteOption choice=m.options[m.selected];
+  MediaTrack* tr=m.track;const int slot=m.slot;
+  closeRouteMenu();
+  if(apiUndoBegin&&apiUndoEnd)apiUndoBegin(nullptr);
+  if(slot==0){
+    if(!apiSetVal||!apiSetVal(tr,"I_RECINPUT",choice.input))routeNotice("Could not set input");
+  }else setRouteDestination(tr,slot+7,choice.dest);
+  if(apiUndoBegin&&apiUndoEnd)apiUndoEnd(nullptr,"ReaNuage routing",-1);
+  redrawNuageRacks();
+}
+static void toggleRouteMute(MediaTrack* tr,int slot){
+  const int send=nuageRouteSend(tr,slot);
+  if(!auxSendValid(tr,send)||!apiSetSendValue)return;
+  if(apiUndoBegin&&apiUndoEnd)apiUndoBegin(nullptr);
+  apiSetSendValue(tr,0,send,"B_MUTE",auxValue(tr,send,"B_MUTE",0.0)>=0.5?0.0:1.0);
+  if(apiUndoBegin&&apiUndoEnd)apiUndoEnd(nullptr,"ReaNuage output mute",-1);
+  redrawNuageRacks();
+}
+struct RouteMenuLayout{int x=0,y=0,w=0,row=0,count=0;};
+static RouteMenuLayout routeMenuLayout(int width,int height){
+  RouteMenuLayout l;
+  l.row=std::max(15,(int)std::lround(height*23.0/768.0));
+  l.w=std::min(width-8,std::max(220,width/4));
+  l.x=std::clamp(g_routeMenu.strip*width/8+4,4,std::max(4,width-l.w-4));
+  l.count=std::min((int)g_routeMenu.options.size(),std::max(1,(height-16)/l.row));
+  const int want=(int)std::lround((rackHeaderTop(RackRouting)+20+g_routeMenu.slot*21+19)*height/768.0);
+  l.y=std::clamp(want,4,std::max(4,height-l.count*l.row-4));
+  g_routeMenu.first=std::clamp(g_routeMenu.first,0,std::max(0,(int)g_routeMenu.options.size()-l.count));
+  if(g_routeMenu.selected<g_routeMenu.first)g_routeMenu.first=g_routeMenu.selected;
+  if(g_routeMenu.selected>=g_routeMenu.first+l.count)g_routeMenu.first=g_routeMenu.selected-l.count+1;
+  return l;
+}
+static bool routeMenuClick(int panel,int x,int y,int width,int height){
+  if(!g_routeMenu.open)return false;
+  if(!routeMenuValid()){closeRouteMenu();return true;}
+  if(panel==g_routeMenu.panel){
+    auto l=routeMenuLayout(width,height);
+    if(x>=l.x&&x<l.x+l.w&&y>=l.y&&y<l.y+l.row*l.count){
+      g_routeMenu.selected=g_routeMenu.first+(y-l.y)/l.row;
+      confirmRouteMenu();return true;
+    }
+  }
+  closeRouteMenu();return true;
+}
+static int routeSlotHit(int y,int height){
+  if(g_openRack!=RackRouting||height<1)return -1;
+  auto Y=[height](int p){return (int)std::lround(p*height/768.0);};
+  for(int slot=0;slot<9;++slot){const int start=rackHeaderTop(RackRouting)+20+slot*21;
+    if(y>=Y(start)&&y<Y(start+19))return slot;}
+  return -1;
 }
 static Param getInlineRouting(MediaTrack* tr){
   if(g_routingPage==0)return {"INPUT",nuageInputRoute(tr),0.0};
@@ -1351,8 +1567,9 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
               value=nuageInputRoute(tr);
               if(value!="No Bus"){bg=nuageInputRouteColor();fg=contrastInk(bg);}
             }else{
-              const int send=slot+7; // slots 1..8 -> REAPER send indices 8..15
-              value=nuageOutputRoute(tr,send);
+              const int logical=slot+7; // outputs 1..8 -> logical sends 9..16
+              const int send=nuageRouteSend(tr,logical);
+              value=nuageOutputRoute(tr,logical);
               if(auxSendValid(tr,send)){
                 bg=nuageOutputRouteColor();
                 if(auxValue(tr,send,"B_MUTE",0.0)>=0.5)bg=shade(bg,-12);
@@ -1366,7 +1583,8 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
           const std::string title=slot==0?"IN":"O"+std::to_string(slot);
           const COLORREF slotInk=contrastInk(bg);
           label(dc,title,x+7,sy,22,sh,font(10),slotInk,false,true);
-          label(dc,value,x+30,sy,w-35,sh,font(11),value.empty()?slotInk:(value=="No Bus"?slotInk:fg));
+          label(dc,value,x+30,sy,w-49,sh,font(11),value.empty()?slotInk:(value=="No Bus"?slotInk:fg));
+          if(tr)label(dc,"v",right-18,sy,12,sh,font(10),slotInk,true);
         }else{
           rect(dc,x+4,sy,w-8,sh,recess);
           label(dc,"Not implemented",x+8,sy,w-16,sh,font(10),contrastInk(recess),true);
@@ -1481,6 +1699,21 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
     line(dc,x,overview,x,height,edge);
   }
   line(dc,0,names,width,names,edge);line(dc,0,meters,width,meters,edge);line(dc,0,encoder,width,encoder,edge);
+  if(g_routeMenu.open&&g_routeMenu.panel==panel&&routeMenuValid()){
+    const auto l=routeMenuLayout(width,height);
+    rect(dc,l.x-1,l.y-1,l.w+2,l.count*l.row+2,edge);
+    for(int row=0;row<l.count;++row){
+      const int index=g_routeMenu.first+row,yy=l.y+row*l.row;
+      const bool sel=index==g_routeMenu.selected;
+      rect(dc,l.x,yy,l.w,l.row,sel?nuageInputRouteColor():recess);
+      label(dc,g_routeMenu.options[index].name,l.x+8,yy,l.w-16,l.row,font(12),
+            contrastInk(sel?nuageInputRouteColor():recess),false,sel);
+    }
+  }
+  if(!g_routeNotice.empty()&&(int)(g_routeNoticeUntil-GetTickCount())>0){
+    rect(dc,4,height-Y(28),width-8,Y(24),recess);
+    label(dc,g_routeNotice,8,height-Y(28),width-16,Y(24),font(12),contrastInk(recess),true,true);
+  }
 }
 // Explicit right-button dragging avoids depending on caption hit testing
 // for a borderless (WM_NCCALCSIZE) window.
@@ -1571,10 +1804,21 @@ static LRESULT CALLBACK winProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
       return 0;
     case WM_LBUTTONDOWN:{
       RECT b{};GetClientRect(hwnd,&b);
-      const int rack=rackHit((short)HIWORD(lp),(int)b.bottom);
+      const int panel=(int)GetWindowLongPtr(hwnd,GWLP_USERDATA);
+      const int px=(short)LOWORD(lp),py=(short)HIWORD(lp);
+      if(routeMenuClick(panel,px,py,(int)b.right,(int)b.bottom))return 0;
+      const int rack=rackHit(py,(int)b.bottom);
       if(rack>=0){openNuageRack(g_openRack==rack?-1:rack);return 0;}
+      const int slot=routeSlotHit(py,(int)b.bottom);
+      if(slot>=0&&panel>=0&&panel<2&&b.right>0&&px>=0&&px<b.right){
+        int strip=0;while(strip<7&&px>=(strip+1)*b.right/8)++strip;
+        openRouteMenu(panel,strip,slot);return 0;
+      }
       break;
     }
+    case WM_MOUSEWHEEL:
+      if(g_routeMenu.open){moveRouteMenu(-(short)HIWORD(wp)/WHEEL_DELTA);return 0;}
+      break;
     case WM_LBUTTONDBLCLK:{
       RECT b{};GetClientRect(hwnd,&b);
       if((short)HIWORD(lp)>=std::lround(b.bottom*360.0/768.0))
@@ -1605,6 +1849,12 @@ static LRESULT CALLBACK winProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
       }
       EndPaint(hwnd,&ps);return 0;}
     case WM_KEYDOWN:{
+      if(g_routeMenu.open){
+        if(wp==VK_ESCAPE)closeRouteMenu();
+        else if(wp==VK_RETURN)confirmRouteMenu();
+        else if(wp==VK_UP||wp==VK_DOWN)moveRouteMenu(wp==VK_UP?-1:1);
+        return 0;
+      }
       int count=apiCountTracks?apiCountTracks(nullptr):0;
       if(wp==VK_RIGHT)g_bank=std::min(std::max(0,count-1),g_bank+16);
       else if(wp==VK_LEFT)g_bank=std::max(0,g_bank-16);
@@ -1616,7 +1866,7 @@ static LRESULT CALLBACK winProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
       else return DefWindowProc(hwnd,msg,wp,lp);
       for(auto w:g_windows)if(w)InvalidateRect(w,nullptr,FALSE);
       return 0;}
-    case WM_CLOSE:ShowWindow(hwnd,SW_HIDE);return 0;
+    case WM_CLOSE:closeRouteMenu();ShowWindow(hwnd,SW_HIDE);return 0;
     case WM_DESTROY:KillTimer(hwnd,1);releaseFrameBuffer((int)GetWindowLongPtr(hwnd,GWLP_USERDATA));return 0;
   }
   return DefWindowProc(hwnd,msg,wp,lp);
@@ -1694,7 +1944,7 @@ static bool ensureWindows(){
   }
   return true;
 }
-static void closeWindows(){for(HWND &w:g_windows){if(w){DestroyWindow(w);w=nullptr;}}for(int i=0;i<2;++i)releaseFrameBuffer(i);clearArtCache();releaseDrawObjects();}
+static void closeWindows(){closeRouteMenu();for(HWND &w:g_windows){if(w){DestroyWindow(w);w=nullptr;}}for(int i=0;i<2;++i)releaseFrameBuffer(i);clearArtCache();releaseDrawObjects();}
 // Hardware bank: two individually connected MCU-compliant eight-fader QCons.
 class ILP2Surface final:public IReaperControlSurface{
   struct Unit {
@@ -1954,7 +2204,12 @@ class ILP2Surface final:public IReaperControlSurface{
     }
   }
   void changeEncoder(int unit,int strip,int ticks){
-    if(!ticks||(!g_focus&&(g_routingMode||g_rackPreviewMode)))return;
+    if(!ticks)return;
+    if(g_routeMenu.open){
+      if(g_routeMenu.panel==unit&&g_routeMenu.strip==strip)moveRouteMenu(ticks);
+      return;
+    }
+    if(!g_focus&&(g_routingMode||g_rackPreviewMode))return;
     const int index=unit*8+strip;
     MediaTrack* track=g_focus?focusedTrack():trackAt(g_bank+index);
     if(!track)return;
@@ -2024,6 +2279,7 @@ class ILP2Surface final:public IReaperControlSurface{
       for(HWND w:g_windows)if(w)InvalidateRect(w,nullptr,FALSE);
       return true;
     }
+    if(down&&g_routeMenu.open&&((note>=0x28&&note<=0x31)))closeRouteMenu();
     if(note==0x28){ // MCU TRACK = Routing, ALT+TRACK = Pre preview
       if(down){
         g_routingMode=!isAltHeld();g_rackPreviewMode=isAltHeld();
@@ -2099,7 +2355,19 @@ class ILP2Surface final:public IReaperControlSurface{
     // Standard MCU VPOT push buttons: note 0x20..0x27.
     // Inline switch is associated with the current Fairlight page/layer.
     if((status==0x90||status==0x80)&&m[1]>=0x20&&m[1]<=0x27){
-      if(!g_focus&&(g_routingMode||g_rackPreviewMode))return;
+      const int strip=m[1]-0x20;
+      if(g_routeMenu.open){
+        if(status==0x90&&m[2]!=0&&g_routeMenu.panel==unit&&g_routeMenu.strip==strip)confirmRouteMenu();
+        return;
+      }
+      if(!g_focus&&g_routingMode){
+        if(status==0x90&&m[2]!=0){
+          if(isAltHeld()){openNuageRack(RackRouting);openRouteMenu(unit,strip,g_routingPage);}
+          else if(g_routingPage>0)toggleRouteMute(trackAt(g_bank+unit*8+strip),g_routingPage+7);
+        }
+        return;
+      }
+      if(!g_focus&&g_rackPreviewMode)return;
       if(status==0x90&&m[2]!=0&&!g_focus&&g_auxMode){
         MediaTrack* track=trackAt(g_bank+unit*8+(m[1]-0x20));
         if(track)pressInlineAux(track);
@@ -2249,7 +2517,9 @@ public:
           processTransport(event);
       }
     }
+    if(g_routeMenu.open&&!routeMenuValid())closeRouteMenu();
     if(refreshMixerTracks()){
+      if(g_routeMenu.open&&!routeMenuValid())closeRouteMenu();
       // A hidden or reordered track must never inherit the prior channel's
       // fader-touch lock or cached motor position.
       for(auto& unit:units)for(int strip=0;strip<8;++strip){
@@ -2337,6 +2607,13 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
   apiGetTrackName=(GetTrackName_t)load("GetTrackName");
   apiGetTrackColor=(GetTrackColor_t)load("GetTrackColor");
   apiInputChannelName=(GetInputChannelName_t)load("GetInputChannelName");
+  apiNumAudioInputs=(int(*)())load("GetNumAudioInputs");
+  apiCreateSend=(int(*)(MediaTrack*,MediaTrack*))load("CreateTrackSend");
+  apiRemoveSend=(bool(*)(MediaTrack*,int,int))load("RemoveTrackSend");
+  apiValidatePtr2=(bool(*)(ReaProject*,void*,const char*))load("ValidatePtr2");
+  apiUndoBegin=(void(*)(ReaProject*))load("Undo_BeginBlock2");
+  apiUndoEnd=(void(*)(ReaProject*,const char*,int))load("Undo_EndBlock2");
+  apiProjectChangeCount=(int(*)(ReaProject*))load("GetProjectStateChangeCount");
   apiThemeColor=(GetThemeColor_t)load("GetThemeColor");
   apiGetMasterTrack=(GetMasterTrack_t)load("GetMasterTrack");
   apiMasterVisibility=(GetMasterTrackVisibility_t)load("GetMasterTrackVisibility");
