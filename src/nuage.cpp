@@ -1206,15 +1206,8 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
     rect(dc,x+2,names,w-4,std::max(1,meters-names-Y(2)),tr?trackCol:header);
     if(tr)label(dc,trackName(tr,index),x+6,names,w-12,meters-names,font(12),contrastInk(trackCol),false,true);
     const int graphSide=std::max(10,std::min(w-14,Y(88))),gx=x+(w-graphSide)/2,gy=meters+Y(5);
-    rect(dc,gx,gy,graphSide,graphSide,recess);
-    for(int j=1;j<5;++j){
-      const int d=j*graphSide/5;
-      line(dc,gx+d,gy,gx+d,gy+graphSide,shade(base,-8));
-      line(dc,gx,gy+d,gx+graphSide,gy+d,shade(base,-8));
-    }
     const int mTop=gy+graphSide+Y(12),mBottom=encoder-Y(25),mH=std::max(1,mBottom-mTop);
-    // One recessed meter well for the entire section, not separate dark
-    // troughs behind each leg. Keep a theme-derived tint even on light themes.
+    // Shared, theme-tinted dark palette for the pan and meter wells.
     const int meterMax=std::max({1,(int)GetRValue(recess),(int)GetGValue(recess),(int)GetBValue(recess)});
     const double meterTint=std::min(1.0,55.0/meterMax);
     const COLORREF meterBg=rgb((int)std::lround(GetRValue(recess)*meterTint),
@@ -1222,7 +1215,15 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
                              (int)std::lround(GetBValue(recess)*meterTint));
     const COLORREF meterInk=contrastInk(meterBg);
     const int wellTop=mTop-Y(6);
+    const int panTop=meters+Y(2),panBottom=wellTop-Y(2);
+    rect(dc,x+2,panTop,w-4,std::max(1,panBottom-panTop),meterBg);
     rect(dc,x+2,wellTop,w-4,std::max(1,encoder-Y(3)-wellTop),meterBg);
+    // Draw the spatial grid directly over the full-width pan well.
+    for(int j=1;j<5;++j){
+      const int d=j*graphSide/5;
+      line(dc,gx+d,gy,gx+d,gy+graphSide,shade(meterBg,22));
+      line(dc,gx,gy+d,gx+graphSide,gy+d,shade(meterBg,22));
+    }
     if(tr){
       const int panFX=surroundPanFX(tr);
       double lr=apiGetVal?clamp01((apiGetVal(tr,"D_PAN")+1.0)*0.5):0.5,fr=0.5;
@@ -1230,7 +1231,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
         lr=1.0-clamp01(apiFXNormalized(tr,panFX,3));fr=1.0-clamp01(apiFXNormalized(tr,panFX,4));
       }
       const int dotX=gx+3+(int)std::lround(lr*std::max(0,graphSide-6)),dotY=gy+3+(int)std::lround(fr*std::max(0,graphSide-6));
-      rect(dc,dotX-2,dotY-2,5,5,contrastInk(recess));
+      rect(dc,dotX-2,dotY-2,5,5,meterInk);
       // Fill the entire available meter lane between the dB scale and
       // the fader. Distribute leftover pixels across the channel legs;
       // no fixed maximum bar width, and no trailing inter-leg gap.
