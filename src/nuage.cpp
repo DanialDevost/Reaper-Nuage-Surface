@@ -209,8 +209,13 @@ static bool g_auxMode=false;     // MCU Aux sends 1..8
 static bool g_auxPanMode=false;  // Alt+MCU Aux pan and pre/post
 static int g_auxPage=0;         // four pairs, logical send slots 1..8
 static int g_eqPage = 0;         // 0..7: four Fairlight dual pages, split into two
-static bool g_altHeld[3]{};       // Press state for QCon 1, QCon 2, Artist Transport
-static bool isAltHeld(){return g_altHeld[0]||g_altHeld[1]||g_altHeld[2];}
+static bool g_altHeld[3]{},g_altUsed[3]{};
+static DWORD g_altStart[3]{};
+static bool g_altLatched=false;
+static constexpr DWORD AltTapMs=250;
+static bool isAltPhysical(){return g_altHeld[0]||g_altHeld[1]||g_altHeld[2];}
+static bool isAltHeld(){return g_altLatched||isAltPhysical();}
+static void markAltUsed(){for(int i=0;i<3;++i)if(g_altHeld[i])g_altUsed[i]=true;}
 // The two original Dual Controller pan encoder/switch pairs are split
 // into one-encoder inline pages. Elevation and LFE remain as extensions.
 static int inlinePanBaseParam(){return g_panPage==0?3:g_panPage==1?4:g_panPage==2?5:10;}
@@ -2041,6 +2046,7 @@ class ILP2Surface final:public IReaperControlSurface{
     bool touched[8]{};
     bool altTouchUnity[8]{}; // one unity action per physical fader contact
     int lastFader[8]{-1,-1,-1,-1,-1,-1,-1,-1};
+    int lastAlt=-1;
     int lastLights[8][4]{};
     std::string lcd[2][8]{};
     Unit(){for(auto &v:lastLights)for(int &x:v)x=-1;}
@@ -2184,9 +2190,12 @@ class ILP2Surface final:public IReaperControlSurface{
     for(int &led:transportLEDs)led=-1;
   }
   void sync(){
+    // Shared ALT indicator, cached to avoid MIDI floods.
     for(int unit=0;unit<2;++unit){
       Unit &u=units[unit];
-      if(!u.output)continue;
+      if(!u.output){u.lastAlt=-1;continue;}
+      const int alt=isAltHeld()?127:0;
+      if(u.lastAlt!=alt){u.output->Send(0x90,0x49,(unsigned char)alt,-1);u.lastAlt=alt;}
       for(int strip=0;strip<8;++strip){
         MediaTrack* t=trackAt(g_bank+unit*8+strip);
         if(!t){
@@ -2220,7 +2229,7 @@ class ILP2Surface final:public IReaperControlSurface{
     }
   }
   void applyAltTouchUnity(int unit,int strip){
-    if(unit<0||unit>=2||strip<0||strip>=8||!isAltHeld())return;
+    if(unit<0||unit>=2||strip<0||strip>=8||!isAltPhysical())return;
     Unit &u=units[unit];
     if(!u.touched[strip]||u.altTouchUnity[strip])return;
     MediaTrack* track=trackAt(g_bank+unit*8+strip);
@@ -2229,6 +2238,7 @@ class ILP2Surface final:public IReaperControlSurface{
     // calculated surface volume, and needn't commit it by itself.
     // D_VOL is linear gain, so exactly 1.0 is 0.0 dB.
     if(!apiSetVal||!apiSetVal(track,"D_VOL",1.0))return;
+    markAltUsed();
     u.altTouchUnity[strip]=true;
     u.lastFader[strip]=-1; // Force motor reposition when touch releases
     OutputDebugStringA("[ReaNuage] ALT+fader touch: D_VOL=1.0 (unity)\\n");
@@ -2276,7 +2286,7 @@ class ILP2Surface final:public IReaperControlSurface{
       else if(value==64||value==65)delta=1;
       else if(value>0&&value<64)delta=value;
       else if(value>65)delta=-(value-64);
-      if(delta&&apiScrubAmt)apiScrubAmt((double)-delta);
+      if(delta){markAltUsed();if(apiScrubAmt)apiScrubAmt((double)-delta);}
       return;
     }
     if(status!=0x90&&status!=0x80)return;
@@ -2293,6 +2303,7 @@ class ILP2Surface final:public IReaperControlSurface{
   }
   void changeEncoder(int unit,int strip,int ticks){
     if(!ticks)return;
+    markAltUsed();
     if(g_routeMenu.open){
       if(g_routeMenu.panel==unit&&g_routeMenu.strip==strip)moveRouteMenu(ticks);
       return;
@@ -2353,16 +2364,25 @@ class ILP2Surface final:public IReaperControlSurface{
     const bool down=kind==0x90&&m[2]!=0;
     const int note=m[1];
     if(note==0x49){
-      const bool previouslyHeld=isAltHeld();
-      g_altHeld[source]=down;
-      // The chord works regardless of button order: touching an
-      // already-held fader and THEN pressing ALT also sets unity.
-      if(!previouslyHeld&&isAltHeld())
-        for(int u=0;u<2;++u)
-          for(int strip=0;strip<8;++strip)applyAltTouchUnity(u,strip);
-      for(HWND w:g_windows)if(w)InvalidateRect(w,nullptr,FALSE);
+      if(source<0||source>=3)return true;
+      if(down&&!g_altHeld[source]){
+        const bool alreadyPhysical=isAltPhysical();
+        if(alreadyPhysical)markAltUsed();
+        g_altHeld[source]=true;g_altStart[source]=GetTickCount();
+        g_altUsed[source]=alreadyPhysical;
+        // Unity reset remains a physical hold chord, never a latched action.
+        if(!alreadyPhysical)
+          for(int u=0;u<2;++u)
+            for(int strip=0;strip<8;++strip)applyAltTouchUnity(u,strip);
+      }else if(!down&&g_altHeld[source]){
+        const bool tap=!g_altUsed[source]&&GetTickCount()-g_altStart[source]<AltTapMs;
+        g_altHeld[source]=false;
+        if(tap&&!isAltPhysical())g_altLatched=!g_altLatched;
+      }
+      redrawNuageRacks();
       return true;
     }
+    if(down)markAltUsed();
     if(down&&g_routeMenu.open&&((note>=0x28&&note<=0x31)))closeRouteMenu();
     if(note==0x28){ // MCU TRACK = Routing, ALT+TRACK = Pre preview
       if(down){
@@ -2555,6 +2575,8 @@ public:
       ShowWindow(w,IsZoomed(w)?SW_SHOWMAXIMIZED:SW_SHOWNORMAL);
   }
   ~ILP2Surface() override{
+    g_altLatched=false;
+    for(int i=0;i<3;++i){g_altHeld[i]=g_altUsed[i]=false;g_altStart[i]=0;}
     // Capture both ILP2 placements while the HWNDs are still valid.
     saveWindowPositions();
     // Clear all three MCU surfaces before closing their MIDI ports.
