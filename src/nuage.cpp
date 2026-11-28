@@ -230,8 +230,12 @@ static bool g_cueMode=false,g_stripMode=false;
 static int g_stripPage=0;
 static int g_auxPage=0;         // 8 send pages or 4 cue pages
 static int g_eqPage = 0;         // 0..3: one page per Nuage EQ band
-static bool g_altHeld[3]{},g_altUsed[3]{},g_shiftHeld[3]{};
+static bool g_altHeld[3]{},g_altUsed[3]{},g_shiftHeld[3]{},g_ctrlHeld[3]{};
 static bool isShiftHeld(){return g_shiftHeld[0]||g_shiftHeld[1]||g_shiftHeld[2];}
+static bool isCtrlHeld(){return g_ctrlHeld[0]||g_ctrlHeld[1]||g_ctrlHeld[2];}
+// Keyboard modifiers apply only to track selection, not knobset paging.
+static bool selectionShift(){return isShiftHeld()||(GetAsyncKeyState(VK_SHIFT)&0x8000)!=0;}
+static bool selectionCtrl(){return isCtrlHeld()||(GetAsyncKeyState(VK_CONTROL)&0x8000)!=0;}
 static DWORD g_altStart[3]{};
 static bool g_altLatched=false;
 static constexpr DWORD AltTapMs=250;
@@ -686,6 +690,21 @@ static std::string focusGuid(MediaTrack* tr){
   char b[128]{};return tr&&apiTrackString&&apiTrackString(tr,"GUID",b,false)?std::string(b):std::string{};
 }
 static bool routeValid(MediaTrack* tr);
+// Keep the range anchor and the primary edit channel separate from bank
+// indices: banking, visibility and reordering must not change their identity.
+struct SelectionIdentity {
+  MediaTrack* track=nullptr;std::string guid;
+  void set(MediaTrack* t){track=routeValid(t)?t:nullptr;guid=track?focusGuid(track):std::string{};}
+  MediaTrack* get()const{return routeValid(track)&&(guid.empty()||focusGuid(track)==guid)?track:nullptr;}
+};
+static SelectionIdentity g_selectionAnchor,g_primarySelection;
+static bool g_surfaceSelectionBusy=false;
+static bool trackIsSelected(MediaTrack* t){return routeValid(t)&&apiGetVal&&apiGetVal(t,"I_SELECTED")>.5;}
+static int mixerSelectionIndex(MediaTrack* t){
+  if(!routeValid(t))return -1;
+  const auto it=std::find(g_mixerTracks.begin(),g_mixerTracks.end(),t);
+  return it==g_mixerTracks.end()?-1:(int)(it-g_mixerTracks.begin());
+}
 static MediaTrack* unitFocusTrack(int unit){
   if(!unitFocused(unit))return nullptr;
   auto& f=g_unitFocus[unit];
@@ -704,6 +723,9 @@ static int focusOwnerFor(MediaTrack* tr){
   return -1;
 }
 static MediaTrack* channelSettingsSelection(){
+  // Multi-selection does not force the editor onto the first project track.
+  // Prefer the most recently explicitly selected channel, while selected.
+  if(MediaTrack* primary=g_primarySelection.get())if(trackIsSelected(primary))return primary;
   MediaTrack* tr=focusedTrack();
   if(routeValid(tr)&&apiGetVal&&apiGetVal(tr,"I_SELECTED")>.5)return tr;
   // GetSelectedTrack omits the master; consider any selected banked track
@@ -3602,7 +3624,7 @@ class ILP2Surface final:public IReaperControlSurface{
     bool touched[8]{};
     bool altTouchUnity[8]{}; // one unity action per physical fader contact
     int lastFader[8]{-1,-1,-1,-1,-1,-1,-1,-1};
-    int lastAlt=-1,lastShift=-1;
+    int lastAlt=-1,lastShift=-1,lastCtrl=-1;
     int lastKnobsetLED[16]{};
     FlipBinding flipTouch[8]{};
     bool blockedTouch[8]{};
@@ -3615,8 +3637,8 @@ class ILP2Surface final:public IReaperControlSurface{
   midi_Output* transportOutput=nullptr;
   int transportLEDs[4]{-1,-1,-1,-1};
   int transportKnobsetLED[16]{-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
-  int lastSelectTrack=-1;
-  DWORD lastSelectTime=0,lastFeedbackTick=0;
+  DWORD lastFeedbackTick=0;
+  int transportLastCtrl=-1,transportLastShift=-1;
   char configString[80]{};
   static std::string field(const std::string& text){
     std::string v;
@@ -3765,11 +3787,13 @@ class ILP2Surface final:public IReaperControlSurface{
     for(int unit=0;unit<2;++unit){
       Unit &u=units[unit];
       syncKnobsetLEDs(u.output,u.lastKnobsetLED,unit);
-      if(!u.output){u.lastAlt=u.lastShift=-1;continue;}
+      if(!u.output){u.lastAlt=u.lastShift=u.lastCtrl=-1;continue;}
       const int alt=isAltHeld()?127:0;
       if(u.lastAlt!=alt){u.output->Send(0x90,0x49,(unsigned char)alt,-1);u.lastAlt=alt;}
       const int shift=isShiftHeld()?127:0;
       if(u.lastShift!=shift){u.output->Send(0x90,0x46,(unsigned char)shift,-1);u.lastShift=shift;}
+      const int ctrl=isCtrlHeld()?127:0;
+      if(u.lastCtrl!=ctrl){u.output->Send(0x90,0x48,(unsigned char)ctrl,-1);u.lastCtrl=ctrl;}
       for(int strip=0;strip<8;++strip){
         MediaTrack* t=trackAt(g_bank+unit*8+strip);
         const auto binding=g_flip?flipBinding(unit,strip):FlipBinding{};
@@ -3846,6 +3870,9 @@ class ILP2Surface final:public IReaperControlSurface{
     PerfScope perf(PerfFeedback);
     syncKnobsetLEDs(transportOutput,transportKnobsetLED,-1);
     if(!transportOutput)return;
+    const int ctrl=isCtrlHeld()?127:0,shift=isShiftHeld()?127:0;
+    if(transportLastCtrl!=ctrl){transportOutput->Send(0x90,0x48,(unsigned char)ctrl,-1);transportLastCtrl=ctrl;}
+    if(transportLastShift!=shift){transportOutput->Send(0x90,0x46,(unsigned char)shift,-1);transportLastShift=shift;}
     const int state=apiPlayState?apiPlayState():0;
     transportLight(0,0x56,apiRepeat&&apiRepeat(-1)!=0);
     transportLight(1,0x5D,(state&1)==0);
@@ -3946,6 +3973,11 @@ class ILP2Surface final:public IReaperControlSurface{
       if(down)markAltUsed();
       redrawNuageRacks();return true;
     }
+    if(note==0x48){ // Standard MCU CONTROL, momentary and shared across ports.
+      if(source>=0&&source<3)g_ctrlHeld[source]=down;
+      if(down)markAltUsed();
+      return true;
+    }
     if(note==0x49){
       if(source<0||source>=3)return true;
       if(down&&!g_altHeld[source]){
@@ -4035,31 +4067,53 @@ class ILP2Surface final:public IReaperControlSurface{
     return true;
   }
   void selectStrip(int unit,int strip){
-    const int trackIndex=g_bank+unit*8+strip;
-    MediaTrack* track=trackAt(trackIndex);
-    if(!track)return;
-    if(g_channelSettings){
-      closeRouteMenu();
+    const int target=g_bank+unit*8+strip;
+    MediaTrack* track=trackAt(target);
+    if(!routeValid(track)||!apiGetVal)return;
+    const bool shift=selectionShift(),ctrl=selectionCtrl();
+    // Use the current physical bank map, not project track numbers.
+    // A range includes all visible mixer tracks between the anchor and
+    // target, even when the endpoints span different hardware banks.
+    int anchor=mixerSelectionIndex(g_selectionAnchor.get());
+    if(anchor<0)anchor=mixerSelectionIndex(g_primarySelection.get());
+    if(anchor<0)anchor=mixerSelectionIndex(focusedTrack());
+    if(anchor<0)anchor=target;
+    if(g_routeMenu.open)closeRouteMenu();
+    // Ignore synchronous host notifications caused by our own batch.
+    g_surfaceSelectionBusy=true;
+    auto set=[&](MediaTrack* t,bool on){
+      if(!routeValid(t)||trackIsSelected(t)==on)return;
+      if(apiSetTrackSelected)apiSetTrackSelected(t,on);
+      else if(apiSelectedChange)apiSelectedChange(t,on?1:0);
+    };
+    auto clearAll=[&](){
+      // Clear hidden tracks and master too, not just the bankable list.
+      if(apiGetMasterTrack)set(apiGetMasterTrack(nullptr),false);
+      for(int i=0,n=apiCountTracks?apiCountTracks(nullptr):0;i<n;++i)
+        if(apiGetTrack)set(apiGetTrack(nullptr,i),false);
+    };
+    if(shift){
+      if(!ctrl)clearAll();
+      for(int i=std::min(anchor,target);i<=std::max(anchor,target);++i)set(trackAt(i),true);
+      // Keep the starting anchor fixed for successive Shift presses.
+      g_selectionAnchor.set(trackAt(anchor));
+    }else if(ctrl){
+      set(track,!trackIsSelected(track));
+      if(trackIsSelected(track))g_selectionAnchor.set(track);
+    }else{
       if(apiSetOnlySelected)apiSetOnlySelected(track);
-      else if(apiSetTrackSelected){for(int i=0,n=surfaceTrackCount();i<n;++i)if(MediaTrack* t=trackAt(i))apiSetTrackSelected(t,t==track);}
-      reconcileChannelSettings();
-      redrawNuageRacks();return;
+      else{clearAll();set(track,true);}
+      g_selectionAnchor.set(track);
     }
-    const DWORD now=GetTickCount();
-    const bool twice=lastSelectTrack==trackIndex&&(now-lastSelectTime)<=350;
-    lastSelectTrack=trackIndex;
-    lastSelectTime=now;
-    if(twice){
-      if(apiSetOnlySelected)apiSetOnlySelected(track);
-      else if(apiSetTrackSelected){
-        const int n=surfaceTrackCount();
-        for(int i=0;i<n;++i)if(MediaTrack* t=trackAt(i))
-          apiSetTrackSelected(t,t==track);
-      }
-      lastSelectTrack=-1; // Third press starts a new sequence
-    }else if(apiSetTrackSelected)apiSetTrackSelected(track,true);
-    else if(apiSelectedChange)apiSelectedChange(track,1);
-    for(HWND w:g_windows)if(w)InvalidateRect(w,nullptr,FALSE);
+    g_surfaceSelectionBusy=false;
+    if(trackIsSelected(track))g_primarySelection.set(track);
+    else if(!trackIsSelected(g_primarySelection.get())){
+      g_primarySelection.set(nullptr);
+      // Prefer a remaining selected channel in either currently banked unit.
+      for(int i=0;i<16;++i){MediaTrack* t=trackAt(g_bank+i);if(trackIsSelected(t)){g_primarySelection.set(t);break;}}
+    }
+    if(g_channelSettings)reconcileChannelSettings();
+    redrawNuageRacks();
   }
   void process(int unit,const MIDI_event_t* event){
     if(!event || event->size<3)return;
@@ -4201,7 +4255,9 @@ public:
   ILP2Surface(){
     OutputDebugStringA("[ReaNuage] MCU surface constructor\n");
     // Procedural ReaNuage drawing: no external artwork loaded.
-    g_flip=false;readMidiSettings();startPerfLog();g_folderCollapse.clear();
+    g_flip=false;g_primarySelection.set(nullptr);g_selectionAnchor.set(nullptr);g_surfaceSelectionBusy=false;
+    for(int i=0;i<3;++i)g_ctrlHeld[i]=false;
+    readMidiSettings();startPerfLog();g_folderCollapse.clear();
     for(int i=0;i<2;++i){
       // Input and output are distinct MIDI devices, selected independently.
       if(g_midiPorts[i*2]>=0 && apiCreateMIDIInput){
@@ -4227,8 +4283,8 @@ public:
   }
   ~ILP2Surface() override{
     reportPerf(true);g_folderCollapse.clear();
-    g_flip=false;g_altLatched=false;closeChannelSettings();
-    for(int i=0;i<3;++i){g_altHeld[i]=g_altUsed[i]=g_shiftHeld[i]=false;g_altStart[i]=0;}
+    g_flip=false;g_altLatched=false;closeChannelSettings();g_primarySelection.set(nullptr);g_selectionAnchor.set(nullptr);g_surfaceSelectionBusy=false;
+    for(int i=0;i<3;++i){g_altHeld[i]=g_altUsed[i]=g_shiftHeld[i]=g_ctrlHeld[i]=false;g_altStart[i]=0;}
     // Capture both ILP2 placements while the HWNDs are still valid.
     saveWindowPositions();
     // Clear all three MCU surfaces before closing their MIDI ports.
@@ -4261,7 +4317,13 @@ public:
     g_folderCollapse.clear();g_lastMixerMapScan=0;
     for(auto &u:units)for(int i=0;i<8;++i)u.lastFader[i]=-1;
   }
-  void OnTrackSelection(MediaTrack*) override {}
+  void OnTrackSelection(MediaTrack* tr) override{
+    // Native mouse/keyboard selection also establishes an anchor when
+    // REAPER reports a selected track. Never reset it inside our batch.
+    if(g_surfaceSelectionBusy||!trackIsSelected(tr))return;
+    g_primarySelection.set(tr);g_selectionAnchor.set(tr);
+    redrawNuageRacks();
+  }
   bool GetTouchState(MediaTrack* tr,int isPan) override{
     if(isPan!=0||g_flip)return false;
     for(int u=0;u<2;++u)for(int i=0;i<8;++i)
