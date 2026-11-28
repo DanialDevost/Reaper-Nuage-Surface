@@ -184,7 +184,7 @@ static bool g_routingMode=false,g_rackPreviewMode=false;
 static int g_previewRack=RackPre;
 static int g_routingPage=0;
 static const char* g_rackNames[RackCount]={"Routing","Pre","Inserts","EQ","Strip","Sends","Cues","Quick"};
-static int rackSlots(int rack){return rack==RackRouting?9:1;}
+static int rackSlots(int rack){return rack==RackRouting?9:rack==RackPre?6:1;}
 static int rackContentHeight(int rack){return rackSlots(rack)*21;}
 static int rackHeaderTop(int rack){
   return 3+rack*20+(g_openRack>=0&&g_openRack<rack?rackContentHeight(g_openRack):0);
@@ -203,7 +203,8 @@ static void openNuageRack(int rack){g_openRack=rack;redrawNuageRacks();}
 static int g_panPage = 0;          // Dual ILP2 pair 1: L-R/Div; 2: F-B/Rotate; 3/4: B-T/LFE extension
 static bool g_panMode = true;     // The initial MCU encoder assignment
 static bool g_eqMode = false;     // MCU EQ assignment, also owns filters graph
-static bool g_filterMode = false; // ALT+MCU EQ selects original Dual Controller Filters
+static bool g_filterMode = false; // Nuage Pre knobset
+static int g_prePage=0;
 static bool g_auxMode=false;     // MCU Aux sends 1..8
 static bool g_auxPanMode=false;  // Alt+MCU Aux pan and pre/post
 static int g_auxPage=0;         // four pairs, logical send slots 1..8
@@ -1093,20 +1094,90 @@ static int filterParam(MediaTrack* tr,int fx,bool alternate,bool switchParam){
   if(switchParam)return alternate?b.shape:b.in;
   return alternate?b.gain:b.freq;
 }
-static Param getInlineFilter(MediaTrack* tr){
-  const int fx=airEQFX(tr);
-  if(fx<0)return {"FILT OFF","--",0.5};
-  return inlinePanParam(tr,fx,filterParam(tr,fx,isAltHeld(),false),
-                        isAltHeld()?"GAIN":"FREQ");
+// Exact host-visible parameter names from our Channel Strip VST3.
+struct NuagePreSpec{const char* name;const char* title;const char* press;};
+static const NuagePreSpec preSpecs[]={
+ {"Pre Low Cut","LC","Pre Low Cut Enabled"},
+ {"Pre High Cut","HC","Pre High Cut Enabled"},
+ {"Pre Low Cut Slope","LC SLOPE","Pre Low Cut Enabled"},
+ {"Pre High Cut Slope","HC SLOPE","Pre High Cut Enabled"},
+ {"Pre Gain","GAIN",nullptr},
+ {"Pre Polarity Invert","PHASE","Pre Polarity Invert"}
+};
+static int preIndex(){return g_prePage*2+(isAltHeld()?1:0);}
+static int channelStripFX(MediaTrack* tr){
+  if(!tr||!apiFXCount||!apiFXGetName)return -1;
+  for(int i=0;i<apiFXCount(tr);++i){
+    char name[256]{};
+    if(!apiFXGetName(tr,i,name,sizeof(name)))continue;
+    std::string low(name);
+    for(char& c:low)c=(char)std::tolower((unsigned char)c);
+    if(low.find("channel strip")!=std::string::npos&&low.find("independent audio tools")!=std::string::npos)return i;
+    // Accept renamed/default display name only when the expected PRE signature exists.
+    if(low.find("channel strip")==std::string::npos||!apiFXName||!apiFXNumParams)continue;
+    bool gain=false,phase=false,lc=false,hc=false;
+    for(int p=0;p<apiFXNumParams(tr,i);++p){
+      char n[128]{};if(!apiFXName(tr,i,p,n,sizeof(n)))continue;
+      gain|=std::strcmp(n,"Pre Gain")==0;phase|=std::strcmp(n,"Pre Polarity Invert")==0;
+      lc|=std::strcmp(n,"Pre Low Cut")==0;hc|=std::strcmp(n,"Pre High Cut")==0;
+    }
+    if(gain&&phase&&lc&&hc)return i;
+  }
+  return -1;
+}
+static int preParam(MediaTrack* tr,int fx,const char* name){
+  if(!tr||fx<0||!name||!apiFXName||!apiFXNumParams)return -1;
+  for(int p=0;p<apiFXNumParams(tr,fx);++p){
+    char n[128]{};if(apiFXName(tr,fx,p,n,sizeof(n))&&std::strcmp(n,name)==0)return p;
+  }
+  return -1;
+}
+static Param preRead(MediaTrack* tr,int fx,int index){
+  const auto& spec=preSpecs[index];
+  const int p=preParam(tr,fx,spec.name);
+  if(p<0||!apiFXNormalized)return {spec.title,"--",0.0};
+  const double v=clamp01(apiFXNormalized(tr,fx,p));
+  if(index==5)return {spec.title,v>=0.5?"180 deg":"0 deg",v};
+  char text[64]{};
+  if(index==2||index==3){
+    const int slopes[]={6,12,24,36,48};
+    std::snprintf(text,sizeof(text),"%d dB/Oct",slopes[std::clamp((int)std::lround(v*4),0,4)]);
+  }else if(apiFXParam){
+    double lo=0,hi=0;const double raw=apiFXParam(tr,fx,p,&lo,&hi);
+    // VST3 may expose normalized raw values; prefer formatted text unless
+    // the raw range is genuinely in physical units.
+    if(index<2&&hi>1000){
+      if(raw>=1000)std::snprintf(text,sizeof(text),"%.2f kHz",raw/1000);
+      else std::snprintf(text,sizeof(text),"%.1f Hz",raw);
+    }else if(index==4&&hi>1)std::snprintf(text,sizeof(text),"%+.1f dB",raw);
+  }
+  if(!text[0]&&apiFXFormatted)apiFXFormatted(tr,fx,p,text,sizeof(text));
+  return {spec.title,text[0]?text:"--",v};
+}
+static bool preActive(MediaTrack* tr,int fx,int index){
+  if(fx<0||!apiFXNormalized)return false;
+  const int global=preParam(tr,fx,"Pre Enabled");
+  if(global>=0&&apiFXNormalized(tr,fx,global)<.5)return false;
+  const int p=preParam(tr,fx,preSpecs[index].press);
+  return index==4|| (p>=0&&apiFXNormalized(tr,fx,p)>=.5);
+}
+static Param getInlineFilter(MediaTrack* tr){return preRead(tr,channelStripFX(tr),preIndex());}
+static void changeInlinePre(MediaTrack* tr,int ticks){
+  const int fx=channelStripFX(tr),index=preIndex(),p=preParam(tr,fx,preSpecs[index].name);
+  if(p<0||index==5||!apiFXNormalized||!apiFXSetNormalized)return;
+  const double v=clamp01(apiFXNormalized(tr,fx,p));
+  if(index==2||index==3){
+    const int next=std::clamp((int)std::lround(v*4)+ticks,0,4);
+    apiFXSetNormalized(tr,fx,p,next/4.0);
+  }else if(index==4)apiFXSetNormalized(tr,fx,p,clamp01(v+ticks*(0.5/48.0)));
+  else apiFXSetNormalized(tr,fx,p,clamp01(v+ticks*.005));
 }
 static void pressInlineFilter(MediaTrack* tr){
-  const int fx=airEQFX(tr);
+  const int fx=channelStripFX(tr),index=preIndex();
   if(fx<0||!apiFXNormalized||!apiFXSetNormalized)return;
-  const int param=filterParam(tr,fx,isAltHeld(),true);
-  if(param<0)return;
-  const double now=clamp01(apiFXNormalized(tr,fx,param));
-  // Both Band In and HP/LP Filter Type are two-state parameters.
-  apiFXSetNormalized(tr,fx,param,now>=0.5?0.0:1.0);
+  if(index==4){const int p=preParam(tr,fx,"Pre Gain");if(p>=0)apiFXSetNormalized(tr,fx,p,.5);return;}
+  const int p=preParam(tr,fx,preSpecs[index].press);
+  if(p>=0)apiFXSetNormalized(tr,fx,p,apiFXNormalized(tr,fx,p)>=.5?0.:1.);
 }
 // MCU SEND (0x29): six inline pages for 12 native REAPER sends.
 // Pages 1/2 select Aux 1/2, ALT selects Aux 3/4; repeat for 5..12.
@@ -1592,6 +1663,16 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
           label(dc,title,x+7,sy,22,sh,font(10),slotInk,false,true);
           label(dc,value,x+30,sy,w-49,sh,font(11),value.empty()?slotInk:(value=="No Bus"?slotInk:fg));
           if(tr)label(dc,"v",right-18,sy,12,sh,font(10),slotInk,true);
+        }else if(r==RackPre){
+          const int fx=channelStripFX(tr);const Param p=preRead(tr,fx,slot);
+          // Original N8 mixer-racks.filter and mixer-racks.gain colors.
+          const COLORREF accent=slot<4?rgb(47,191,47):rgb(133,171,191);
+          const bool active=preActive(tr,fx,slot);
+          const COLORREF color=active?shade(accent,-80):recess;
+          rect(dc,x+4,sy,w-8,sh,color);
+          if(g_filterMode&&preIndex()==slot)rect(dc,x+4,sy,2,sh,accent);
+          label(dc,p.title,x+8,sy,w/2-7,sh,font(10),contrastInk(color),false,true);
+          label(dc,p.value,x+w/2,sy,w/2-6,sh,font(10),contrastInk(color),true);
         }else{
           rect(dc,x+4,sy,w-8,sh,recess);
           label(dc,"Not implemented",x+8,sy,w-16,sh,font(10),contrastInk(recess),true);
@@ -1691,7 +1772,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
       else if(g_eqMode)p=getInlineEQ(tr);
       else p=getInlinePan(tr);
     }
-    const COLORREF accent=g_routingMode?nuageInputRouteColor():g_auxMode?rgb(58,119,88):(g_eqMode||g_filterMode)?rgb(78,145,79):rgb(129,61,65);
+    const COLORREF accent=g_routingMode?nuageInputRouteColor():g_filterMode?(g_prePage<2?rgb(47,191,47):rgb(133,171,191)):g_auxMode?rgb(58,119,88):g_eqMode?rgb(78,145,79):rgb(129,61,65);
     if(tr||g_focus){
       rect(dc,x+5,encoder+Y(4),w-10,std::max(2,Y(4)),accent);
       label(dc,p.title,x+5,encoder+Y(10),w-10,Y(20),font(12),ink,true,true);
@@ -2223,11 +2304,7 @@ class ILP2Surface final:public IReaperControlSurface{
     if(!g_focus&&g_auxMode){
       changeAuxEncoder(track,ticks);
     }else if(!g_focus&&g_filterMode){
-      const int fx=airEQFX(track);
-      const int param=filterParam(track,fx,isAltHeld(),false);
-      if(fx<0||param<0||!apiFXNormalized||!apiFXSetNormalized)return;
-      apiFXSetNormalized(track,fx,
-        param,clamp01(apiFXNormalized(track,fx,param)+ticks*0.01));
+      changeInlinePre(track,ticks);
     }else if(!g_focus&&g_eqMode){
       const int fx=airEQFX(track);
       const int param=isAltHeld()?eqAltIndex():eqNormalIndex();
@@ -2289,9 +2366,9 @@ class ILP2Surface final:public IReaperControlSurface{
     if(down&&g_routeMenu.open&&((note>=0x28&&note<=0x31)))closeRouteMenu();
     if(note==0x28){ // MCU TRACK = Routing, ALT+TRACK = Pre preview
       if(down){
-        g_routingMode=!isAltHeld();g_rackPreviewMode=isAltHeld();
-        g_panMode=g_eqMode=g_filterMode=g_auxMode=g_focus=false;
-        g_routingPage=0;g_previewRack=RackPre;openNuageRack(g_routingMode?RackRouting:RackPre);
+        g_routingMode=!isAltHeld();g_rackPreviewMode=false;
+        g_panMode=g_eqMode=g_auxMode=g_focus=false;g_filterMode=isAltHeld();
+        g_routingPage=0;g_prePage=0;openNuageRack(g_routingMode?RackRouting:RackPre);
       }
     }else if(note==0x29){ // Standard MCU SEND / AUX assignment
       if(down){g_routingMode=g_rackPreviewMode=false;g_panMode=false;g_eqMode=false;g_filterMode=false;
@@ -2306,7 +2383,7 @@ class ILP2Surface final:public IReaperControlSurface{
         openNuageRack(g_previewRack);
       }
     }else if(note==0x2C){ // Standard MCU EQ assignment
-      if(down){g_routingMode=g_rackPreviewMode=false;g_panMode=false;g_eqMode=true;g_filterMode=isAltHeld();g_auxMode=false;g_focus=false;g_eqPage=0;
+      if(down){g_routingMode=g_rackPreviewMode=false;g_panMode=false;g_eqMode=true;g_filterMode=isAltHeld();g_auxMode=false;g_focus=false;g_eqPage=0;g_prePage=0;
         openNuageRack(g_filterMode?RackPre:RackEQ);}
     }else if(note==0x30||note==0x31){ // MCU Channel left/right = inline page navigation
       if(down&&g_routingMode&&!g_focus)
@@ -2315,7 +2392,7 @@ class ILP2Surface final:public IReaperControlSurface{
       else if(down&&g_auxMode&&!g_focus)
         g_auxPage=std::clamp(g_auxPage+(note==0x30?-1:1),0,3);
       else if(down&&g_filterMode&&!g_focus)
-        g_eqPage=std::clamp(g_eqPage+(note==0x30?-1:1),0,1);
+        g_prePage=std::clamp(g_prePage+(note==0x30?-1:1),0,2);
       else if(down&&g_eqMode&&!g_focus)
         g_eqPage=std::clamp(g_eqPage+(note==0x30?-1:1),0,7);
       else if(down&&g_panMode&&!g_focus)
