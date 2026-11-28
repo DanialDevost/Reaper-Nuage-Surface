@@ -2380,7 +2380,7 @@ static void paintFocusStrip(HDC dc,MediaTrack* tr,int active,int x,int y,int w,i
   const COLORREF bg=rgb(17,21,24),grid=rgb(43,51,56),axis=rgb(76,87,94);
   const COLORREF accent=stripColor(),muted=rgb(108,121,129),grColor=rgb(220,177,46);
   const char* titles[]={"Noise Gate","Standard Compressor","De-Esser","Tube Saturation","True Peak Limiter"};
-  const int titleH=std::clamp(h/10,12,29),small=std::clamp(h/24,8,12);
+  const int titleH=std::clamp(h/10,12,29),tickFont=std::clamp(h/24,8,12);
   const int footH=std::clamp(h/9,13,32);
   auto value=[&](const char* name,double def,double lo,double hi,double skew=1.){
     return nuageGraphValue(tr,fx,preParam(tr,fx,name),def,lo,hi,skew);
@@ -2396,7 +2396,7 @@ static void paintFocusStrip(HDC dc,MediaTrack* tr,int active,int x,int y,int w,i
     rect(dc,cx+1,cy+3,cw-2,titleH,selected?shade(accent,-70):shade(base,8));
     const int lamp=std::max(5,std::min(10,titleH-5));
     rect(dc,cx+5,cy+3+(titleH-lamp)/2,lamp,lamp,enabled?accent:bg);
-    label(dc,titles[m],cx+lamp+9,cy+3,cw-lamp-12,titleH,small,ink,true,selected);
+    label(dc,titles[m],cx+lamp+9,cy+3,cw-lamp-12,titleH,tickFont,ink,true,selected);
     const bool sat=m==3,hasGR=stripSpecs[m].meter!=nullptr;
     const int labelW=cw>=100?26:15;
     const int meterW=hasGR?std::clamp(cw/7,9,27):0;
@@ -2416,13 +2416,13 @@ static void paintFocusStrip(HDC dc,MediaTrack* tr,int active,int x,int y,int w,i
         char tick[20]{};
         if(sat)std::snprintf(tick,sizeof(tick),"%.0f",n*2.-1.);
         else std::snprintf(tick,sizeof(tick),"%.0f",minDB+n*(maxDB-minDB));
-        label(dc,tick,cx+2,yy-small/2,labelW-3,small,small-1,muted,true);
-        label(dc,tick,xx-15,gy+gh+2,30,small+2,small-1,muted,true);
+        label(dc,tick,cx+2,yy-tickFont/2,labelW-3,tickFont,tickFont-1,muted,true);
+        label(dc,tick,xx-15,gy+gh+2,30,tickFont+2,tickFont-1,muted,true);
       }
     }
     line(dc,gx,gy+gh-1,gx+gw-1,gy,axis);
     if(!available){
-      label(dc,"NO MODULE",gx,gy,gw,gh,small,muted,true,true);
+      label(dc,"NO MODULE",gx,gy,gw,gh,tickFont,muted,true,true);
     }else{
       double threshold=0,range=0,ratio=1,knee=0,makeup=0,drive=1,mix=1,outGain=1,inputGain=0,ceiling=0;
       if(m==0){threshold=value("GATE Threshold",-45,-80,0);range=value("GATE Range",60,0,80);}
@@ -2473,8 +2473,8 @@ static void paintFocusStrip(HDC dc,MediaTrack* tr,int active,int x,int y,int w,i
       char readout[32]{};
       if(meterAvailable)std::snprintf(readout,sizeof(readout),"GR %.1f dB",gr);
       else std::snprintf(readout,sizeof(readout),"GR --");
-      label(dc,readout,cx+3,cy+ch-footH,cw-6,footH,small,meterAvailable?ink:muted,true,true);
-    }else label(dc,"TRANSFER CURVE",cx+3,cy+ch-footH,cw-6,footH,small,muted,true);
+      label(dc,readout,cx+3,cy+ch-footH,cw-6,footH,tickFont,meterAvailable?ink:muted,true,true);
+    }else label(dc,"TRANSFER CURVE",cx+3,cy+ch-footH,cw-6,footH,tickFont,muted,true);
   }
 }
 static double nuageMeterDepth(double db){return 1.0-clamp01((db+60.0)/63.0);}
