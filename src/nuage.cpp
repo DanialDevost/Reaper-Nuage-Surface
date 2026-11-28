@@ -2821,8 +2821,15 @@ static void paintNuendoMeter(HDC dc,int x,int bottom,int w,int h,int fullH){
   BITMAPINFO info{};info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
   info.bmiHeader.biWidth=1;info.bmiHeader.biHeight=-256;
   info.bmiHeader.biPlanes=1;info.bmiHeader.biBitCount=32;info.bmiHeader.biCompression=BI_RGB;
-  const int samples=std::clamp((int)std::lround(256.*h/fullH),1,256);
-  StretchDIBits(dc,x,bottom-h,w,h,0,256-samples,1,samples,ramp.data(),&info,DIB_RGB_COLORS,SRCCOPY);
+  // Always map the entire DIB onto the entire meter well. GDI's source
+  // Y-coordinate convention must not determine which part of the ramp is
+  // visible. Clip the destination instead, so each dB has a fixed colour.
+  h=std::min(h,fullH);
+  const int saved=SaveDC(dc);
+  if(saved==0)return;
+  IntersectClipRect(dc,x,bottom-h,x+w,bottom);
+  StretchDIBits(dc,x,bottom-fullH,w,fullH,0,0,1,256,ramp.data(),&info,DIB_RGB_COLORS,SRCCOPY);
+  RestoreDC(dc,saved);
 }
 static void paintLiveMeter(HDC dc,const LiveMeterLayout& l,int panel,int strip){
   if(!routeValid(l.tr)||l.bottom<=l.top)return;
