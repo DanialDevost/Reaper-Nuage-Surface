@@ -3252,14 +3252,6 @@ class ILP2Surface final:public IReaperControlSurface{
     }
     if(down&&note>=0x28&&note<=0x31&&g_eqDrag.hwnd)finishEQDrag();
     if(down&&g_routeMenu.open&&((note>=0x28&&note<=0x31)))closeRouteMenu();
-    if(note>=0x28&&note<=0x2D&&unitFocused(source)){
-      if(down){
-        auto& f=g_unitFocus[source];const bool alt=isAltPhysical();
-        f.rack=note==0x28?(alt?RackPre:RackRouting):note==0x29?(alt?RackCues:RackSends):note==0x2A?-1:note==0x2B?(alt?RackStrip:RackInserts):note==0x2C?(alt?RackPre:RackEQ):(alt?RackVCA:RackStrip);
-        f.page=0;redrawNuageRacks();
-      }
-      return true;
-    }
     if(down&&note>=0x28&&note<=0x2D){g_stripMode=g_insertMode=g_vcaMode=false;}
     if(note==0x28){ // MCU TRACK = Routing, ALT+TRACK = Pre preview
       if(down){
@@ -3306,6 +3298,13 @@ class ILP2Surface final:public IReaperControlSurface{
     }else if(note==0x2E||note==0x2F){ // Bank 16 tracks
       if(down)bankBy(note==0x2E?-16:16);
     }else return false;
+    // Assignment buttons are global, even in Channel Settings. The focused
+    // unit uses its own expanded layout and local page for the same knobset.
+    if(down&&note>=0x28&&note<=0x2D&&unitFocused(g_focusOwner)){
+      auto& focus=g_unitFocus[g_focusOwner];
+      focus.rack=currentInlineRack();
+      focus.page=0;
+    }
     if(down)for(HWND w:g_windows)if(w)InvalidateRect(w,nullptr,FALSE);
     return true;
   }
