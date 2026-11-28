@@ -178,6 +178,28 @@ static void releaseFrameBuffer(int panel){
 static int g_bank = 0;  // zero-based first strip in common 16-channel bank
 static bool g_focus = false;
 static int g_page = 0;
+enum NuageRack {RackRouting,RackPre,RackInserts,RackEQ,RackStrip,RackSends,RackCues,RackQuick,RackCount};
+static int g_openRack=-1; // shared across both aligned MixConsole banks
+static bool g_routingMode=false,g_rackPreviewMode=false;
+static int g_previewRack=RackPre;
+static int g_routingPage=0;
+static const char* g_rackNames[RackCount]={"Routing","Pre","Inserts","EQ","Strip","Sends","Cues","Quick"};
+static int rackSlots(int rack){return rack==RackRouting?9:1;}
+static int rackContentHeight(int rack){return rackSlots(rack)*21;}
+static int rackHeaderTop(int rack){
+  return 3+rack*20+(g_openRack>=0&&g_openRack<rack?rackContentHeight(g_openRack):0);
+}
+static int rackHit(int y,int height){
+  if(height<1)return -1;
+  auto Y=[height](int p){return (int)std::lround(p*height/768.0);};
+  for(int r=0;r<RackCount;++r){
+    const int top=rackHeaderTop(r);
+    if(y>=Y(top)&&y<Y(top+18))return r;
+  }
+  return -1;
+}
+static void redrawNuageRacks(){for(HWND w:g_windows)if(w)InvalidateRect(w,nullptr,FALSE);}
+static void openNuageRack(int rack){g_openRack=rack;redrawNuageRacks();}
 static int g_panPage = 0;          // Dual ILP2 pair 1: L-R/Div; 2: F-B/Rotate; 3/4: B-T/LFE extension
 static bool g_panMode = true;     // The initial MCU encoder assignment
 static bool g_eqMode = false;     // MCU EQ assignment, also owns filters graph
@@ -228,6 +250,8 @@ static CountTracks_t apiCountTracks{};
 static GetTrack_t apiGetTrack{};
 static GetTrackName_t apiGetTrackName{};
 static GetTrackColor_t apiGetTrackColor{};
+using GetInputChannelName_t=const char* (*)(int);
+static GetInputChannelName_t apiInputChannelName{};
 using GetThemeColor_t=int (*)(const char*,int);
 static GetThemeColor_t apiThemeColor{};
 static GetMasterTrack_t apiGetMasterTrack{};
@@ -1257,6 +1281,38 @@ static void nuagePanDot(HDC dc,int gx,int gy,int side,double nx,double ny,COLORR
   Ellipse(dc,px-radius,py-radius,px+radius+1,py+radius+1);
   SelectObject(dc,op);SelectObject(dc,ob);
 }
+// Nuendo 8 UserPreferences.xml: mixer-racks.routing = 0xff85abbf;
+// mixer-racks.directRouting = 0xff1f343f. ARGB -> Windows COLORREF.
+static COLORREF nuageInputRouteColor(){return rgb(133,171,191);}
+static COLORREF nuageOutputRouteColor(){return rgb(31,52,63);}
+static std::string nuageAudioInputName(int channel){
+  const char* name=apiInputChannelName?apiInputChannelName(channel):nullptr;
+  return name&&name[0]?std::string(name):"Input "+std::to_string(channel+1);
+}
+static std::string nuageInputRoute(MediaTrack* tr){
+  if(!tr||!apiGetVal||isSurfaceMaster(tr))return "No Bus";
+  const int in=(int)apiGetVal(tr,"I_RECINPUT");
+  if(in<0)return "No Bus";
+  if(in&4096){
+    const int dev=(in>>5)&63,channel=in&31;
+    std::string source=dev==63?"All MIDI inputs":"MIDI "+std::to_string(dev+1);
+    char name[256]{};
+    if(dev!=63&&apiMIDIInputName&&apiMIDIInputName(dev,name,sizeof(name))&&name[0])source=name;
+    return source+(channel?" / Ch "+std::to_string(channel):" / All");
+  }
+  const int channel=in&1023;
+  if(in&2048)return nuageAudioInputName(channel)+" / Multichannel";
+  if(in&1024)return nuageAudioInputName(channel)+" / "+nuageAudioInputName(channel+1);
+  return nuageAudioInputName(channel);
+}
+static std::string nuageOutputRoute(MediaTrack* tr,int send){
+  return auxSendValid(tr,send)?auxDestinationName(tr,send):"No Bus";
+}
+static Param getInlineRouting(MediaTrack* tr){
+  if(g_routingPage==0)return {"INPUT",nuageInputRoute(tr),0.0};
+  return {"OUTPUT "+std::to_string(g_routingPage),
+          nuageOutputRoute(tr,g_routingPage+7),0.0};
+}
 static double nuageMeterDepth(double db){return 1.0-clamp01((db+60.0)/63.0);}
 static void paintPanel(HDC dc,HWND hwnd,int panel){
   RECT bounds{};GetClientRect(hwnd,&bounds);
@@ -1268,31 +1324,54 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
   const COLORREF edge=shade(base,-20),recess=shade(base,-28),header=shade(base,12),orange=rgb(220,132,35);
   static COLORREF prevBase=CLR_INVALID,prevInk=CLR_INVALID;
   if(base!=prevBase||ink!=prevInk){releaseDrawObjects();prevBase=base;prevInk=ink;}
-  const int overview=Y(28),names=Y(386),meters=Y(412),encoder=Y(690);
+  // No overview bar. Reclaim 26 design pixels for the meter area.
+  const int overview=0,names=Y(360),meters=Y(386),encoder=Y(690);
   rect(dc,0,0,width,height,base);
-  rect(dc,0,0,width,overview,recess);
-  const int total=surfaceTrackCount(),groups=std::min(total,std::max(1,width/4));
-  for(int k=0;k<groups;++k){
-    const int first=k*total/groups,last=(k+1)*total/groups;
-    const int a=k*width/groups,b=(k+1)*width/groups;
-    const bool inBank=last>g_bank+panel*8&&first<g_bank+panel*8+8;
-    rect(dc,a+1,Y(3),std::max(1,b-a-2),std::max(1,overview-Y(6)),inBank?shade(base,35):header);
-    MediaTrack* t=trackAt(first);
-    const double peak=t&&apiGetTrackUIPeak?apiGetTrackUIPeak(t,0):0.0;
-    const int h=(int)std::lround((overview-Y(8))*(1.0-nuageMeterDepth(ampDB(peak))));
-    if(h>0)rect(dc,a+1,overview-Y(4)-h,std::max(1,b-a-2),h,orange);
-  }
-  const char* rackNames[]={"Routing","Pre","Inserts","EQ","Strip","Sends","Cues","Quick"};
   MediaTrack* focus=focusedTrack();
   for(int i=0;i<8;++i){
     const int x=i*width/8,right=(i+1)*width/8,w=right-x,index=g_bank+panel*8+i;
     MediaTrack* tr=trackAt(index);
     const bool selected=tr&&apiGetVal&&apiGetVal(tr,"I_SELECTED")>0.5;
     rect(dc,x+1,overview,w-2,height-overview,selected?shade(base,18):shade(base,i%2?-4:0));
-    for(int r=0;r<8;++r){
-      const int top=overview+Y(3+r*20);
-      rect(dc,x+3,top,w-6,Y(18),header);
-      label(dc,rackNames[r],x+12,top,w-16,Y(18),font(11),ink);
+    for(int r=0;r<RackCount;++r){
+      const int designTop=rackHeaderTop(r),top=Y(designTop);
+      const bool expanded=g_openRack==r;
+      rect(dc,x+3,top,w-6,std::max(1,Y(designTop+18)-top),expanded?shade(header,8):header);
+      label(dc,expanded?"-":"+",x+5,top,10,Y(18),font(11),ink,true,true);
+      label(dc,g_rackNames[r],x+18,top,w-22,Y(18),font(11),ink,false,expanded);
+      if(!expanded)continue;
+      const int start=designTop+20;
+      for(int slot=0;slot<rackSlots(r);++slot){
+        const int sy=Y(start+slot*21),sh=std::max(1,Y(start+slot*21+19)-sy);
+        COLORREF bg=recess,fg=ink;
+        std::string value;
+        if(r==RackRouting){
+          if(tr){
+            if(slot==0){
+              value=nuageInputRoute(tr);
+              if(value!="No Bus"){bg=nuageInputRouteColor();fg=contrastInk(bg);}
+            }else{
+              const int send=slot+7; // slots 1..8 -> REAPER send indices 8..15
+              value=nuageOutputRoute(tr,send);
+              if(auxSendValid(tr,send)){
+                bg=nuageOutputRouteColor();
+                if(auxValue(tr,send,"B_MUTE",0.0)>=0.5)bg=shade(bg,-12);
+                fg=contrastInk(bg);
+              }
+            }
+          }
+          const bool current=g_routingMode&&g_routingPage==slot;
+          rect(dc,x+4,sy,w-8,sh,bg);
+          if(current)rect(dc,x+4,sy,2,sh,nuageInputRouteColor());
+          const std::string title=slot==0?"IN":"O"+std::to_string(slot);
+          const COLORREF slotInk=contrastInk(bg);
+          label(dc,title,x+7,sy,22,sh,font(10),slotInk,false,true);
+          label(dc,value,x+30,sy,w-35,sh,font(11),value.empty()?slotInk:(value=="No Bus"?slotInk:fg));
+        }else{
+          rect(dc,x+4,sy,w-8,sh,recess);
+          label(dc,"Not implemented",x+8,sy,w-16,sh,font(10),contrastInk(recess),true);
+        }
+      }
     }
     const int native=tr&&apiGetTrackColor?apiGetTrackColor(tr):0;
     const COLORREF trackCol=native?(COLORREF)(native&0xffffff):shade(base,25);
@@ -1380,12 +1459,14 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
     Param p{"","--",0.0};
     if(g_focus)p=getFocusParam(focus,g_page*16+panel*8+i);
     else if(tr){
-      if(g_auxMode)p=getInlineAux(tr);
+      if(g_routingMode)p=getInlineRouting(tr);
+      else if(g_rackPreviewMode)p={g_rackNames[g_previewRack],"--",0.0};
+      else if(g_auxMode)p=getInlineAux(tr);
       else if(g_filterMode)p=getInlineFilter(tr);
       else if(g_eqMode)p=getInlineEQ(tr);
       else p=getInlinePan(tr);
     }
-    const COLORREF accent=g_auxMode?rgb(58,119,88):(g_eqMode||g_filterMode)?rgb(78,145,79):rgb(129,61,65);
+    const COLORREF accent=g_routingMode?nuageInputRouteColor():g_auxMode?rgb(58,119,88):(g_eqMode||g_filterMode)?rgb(78,145,79):rgb(129,61,65);
     if(tr||g_focus){
       rect(dc,x+5,encoder+Y(4),w-10,std::max(2,Y(4)),accent);
       label(dc,p.title,x+5,encoder+Y(10),w-10,Y(20),font(12),ink,true,true);
@@ -1488,9 +1569,18 @@ static LRESULT CALLBACK winProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
     case WM_CAPTURECHANGED:
       endILP2Drag(hwnd);
       return 0;
-    case WM_LBUTTONDBLCLK:
-      toggleILP2Maximize(hwnd);
+    case WM_LBUTTONDOWN:{
+      RECT b{};GetClientRect(hwnd,&b);
+      const int rack=rackHit((short)HIWORD(lp),(int)b.bottom);
+      if(rack>=0){openNuageRack(g_openRack==rack?-1:rack);return 0;}
+      break;
+    }
+    case WM_LBUTTONDBLCLK:{
+      RECT b{};GetClientRect(hwnd,&b);
+      if((short)HIWORD(lp)>=std::lround(b.bottom*360.0/768.0))
+        toggleILP2Maximize(hwnd);
       return 0;
+    }
     case WM_SYSKEYDOWN:
       if(wp==VK_RETURN&&(GetKeyState(VK_MENU)&0x8000)){
         toggleILP2Maximize(hwnd);
@@ -1864,7 +1954,7 @@ class ILP2Surface final:public IReaperControlSurface{
     }
   }
   void changeEncoder(int unit,int strip,int ticks){
-    if(!ticks)return;
+    if(!ticks||(!g_focus&&(g_routingMode||g_rackPreviewMode)))return;
     const int index=unit*8+strip;
     MediaTrack* track=g_focus?focusedTrack():trackAt(g_bank+index);
     if(!track)return;
@@ -1934,15 +2024,32 @@ class ILP2Surface final:public IReaperControlSurface{
       for(HWND w:g_windows)if(w)InvalidateRect(w,nullptr,FALSE);
       return true;
     }
-    if(note==0x29){ // Standard MCU SEND / AUX assignment
-      if(down){g_panMode=false;g_eqMode=false;g_filterMode=false;
-        g_auxMode=true;g_auxPanMode=isAltHeld();g_focus=false;g_auxPage=0;}
+    if(note==0x28){ // MCU TRACK = Routing, ALT+TRACK = Pre preview
+      if(down){
+        g_routingMode=!isAltHeld();g_rackPreviewMode=isAltHeld();
+        g_panMode=g_eqMode=g_filterMode=g_auxMode=g_focus=false;
+        g_routingPage=0;g_previewRack=RackPre;openNuageRack(g_routingMode?RackRouting:RackPre);
+      }
+    }else if(note==0x29){ // Standard MCU SEND / AUX assignment
+      if(down){g_routingMode=g_rackPreviewMode=false;g_panMode=false;g_eqMode=false;g_filterMode=false;
+        g_auxMode=true;g_auxPanMode=isAltHeld();g_focus=false;g_auxPage=0;openNuageRack(RackSends);}
     }else if(note==0x2A){ // Standard MCU Pan/Surround assignment
-      if(down){g_panMode=true;g_eqMode=false;g_filterMode=false;g_auxMode=false;g_focus=false;g_panPage=0;}
+      if(down){g_routingMode=g_rackPreviewMode=false;g_panMode=true;g_eqMode=false;g_filterMode=false;g_auxMode=false;g_focus=false;g_panPage=0;}
+    }else if(note==0x2B||note==0x2D){ // MCU PLUG-IN / INSTRUMENT: future racks
+      if(down){
+        g_routingMode=false;g_rackPreviewMode=true;
+        g_panMode=g_eqMode=g_filterMode=g_auxMode=g_focus=false;
+        g_previewRack=note==0x2B?(isAltHeld()?RackStrip:RackInserts):(isAltHeld()?RackCues:RackQuick);
+        openNuageRack(g_previewRack);
+      }
     }else if(note==0x2C){ // Standard MCU EQ assignment
-      if(down){g_panMode=false;g_eqMode=true;g_filterMode=isAltHeld();g_auxMode=false;g_focus=false;g_eqPage=0;}
+      if(down){g_routingMode=g_rackPreviewMode=false;g_panMode=false;g_eqMode=true;g_filterMode=isAltHeld();g_auxMode=false;g_focus=false;g_eqPage=0;
+        openNuageRack(g_filterMode?RackPre:RackEQ);}
     }else if(note==0x30||note==0x31){ // MCU Channel left/right = inline page navigation
-      if(down&&g_auxMode&&!g_focus)
+      if(down&&g_routingMode&&!g_focus)
+        g_routingPage=std::clamp(g_routingPage+(note==0x30?-1:1),0,8);
+      else if(down&&g_rackPreviewMode&&!g_focus){}
+      else if(down&&g_auxMode&&!g_focus)
         g_auxPage=std::clamp(g_auxPage+(note==0x30?-1:1),0,5);
       else if(down&&g_filterMode&&!g_focus)
         g_eqPage=std::clamp(g_eqPage+(note==0x30?-1:1),0,1);
@@ -1992,6 +2099,7 @@ class ILP2Surface final:public IReaperControlSurface{
     // Standard MCU VPOT push buttons: note 0x20..0x27.
     // Inline switch is associated with the current Fairlight page/layer.
     if((status==0x90||status==0x80)&&m[1]>=0x20&&m[1]<=0x27){
+      if(!g_focus&&(g_routingMode||g_rackPreviewMode))return;
       if(status==0x90&&m[2]!=0&&!g_focus&&g_auxMode){
         MediaTrack* track=trackAt(g_bank+unit*8+(m[1]-0x20));
         if(track)pressInlineAux(track);
@@ -2228,6 +2336,7 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
   apiGetTrack=(GetTrack_t)load("GetTrack");
   apiGetTrackName=(GetTrackName_t)load("GetTrackName");
   apiGetTrackColor=(GetTrackColor_t)load("GetTrackColor");
+  apiInputChannelName=(GetInputChannelName_t)load("GetInputChannelName");
   apiThemeColor=(GetThemeColor_t)load("GetThemeColor");
   apiGetMasterTrack=(GetMasterTrack_t)load("GetMasterTrack");
   apiMasterVisibility=(GetMasterTrackVisibility_t)load("GetMasterTrackVisibility");
