@@ -220,6 +220,40 @@ static constexpr DWORD AltTapMs=250;
 static bool isAltPhysical(){return g_altHeld[0]||g_altHeld[1]||g_altHeld[2];}
 static bool isAltHeld(){return g_altLatched||isAltPhysical();}
 static void markAltUsed(){for(int i=0;i<3;++i)if(g_altHeld[i])g_altUsed[i]=true;}
+// One canonical page/selector description drives direct access and MIDI LEDs.
+struct KnobsetInfo {int* page;int count,selector;};
+static KnobsetInfo activeKnobset(){
+  if(g_focus)return {nullptr,0,-1};
+  if(g_routingMode)return {&g_routingPage,9,0x28};
+  if(g_vcaMode)return {&g_vcaPage,4,0x2D};
+  if(g_insertMode)return {&g_insertPage,16,0x2B};
+  if(g_stripMode)return {&g_stripPage,5,0x2D};
+  if(g_auxMode)return {&g_auxPage,g_cueMode?4:8,0x29};
+  if(g_filterMode)return {&g_prePage,3,0x28};
+  if(g_eqMode)return {&g_eqPage,4,0x2C};
+  if(g_panMode)return {&g_panPage,4,0x2A};
+  return {nullptr,0,-1};
+}
+static bool selectKnobsetPage(int key){
+  const auto k=activeKnobset();
+  const int page=key+(isShiftHeld()?8:0);
+  if(!k.page||page<0||page>=k.count)return false;
+  *k.page=page;redrawNuageRacks();return true;
+}
+static int knobsetLED(int note){
+  const auto k=activeKnobset();
+  if(note>=0x28&&note<=0x2D){
+    if(note!=k.selector)return 0;
+    // Alternate assignments blink on their shared MCU selector.
+    return g_filterMode||g_vcaMode||(g_auxMode&&g_cueMode)?1:127;
+  }
+  if(note>=0x36&&note<=0x3D&&k.page){
+    const int p=note-0x36;
+    if(*k.page==p)return 127;
+    if(*k.page==p+8)return 1; // upper bank; MCU blinking LED
+  }
+  return 0;
+}
 // The two original Dual Controller pan encoder/switch pairs are split
 // into one-encoder inline pages. Elevation and LFE remain as extensions.
 static int inlinePanBaseParam(){return g_panPage==0?3:g_panPage==1?4:g_panPage==2?5:10;}
@@ -2069,6 +2103,60 @@ static bool beginExtraRack(HWND hwnd,int panel,int px,int py,int width,int heigh
   finishEQDrag();g_eqDrag={hwnd,tr,panel,strip,-1,slot,px,pan,false,p.norm,rack,nuageSendDest(tr,send)};
   SetCapture(hwnd);return true;
 }
+struct EncoderSwitch {std::string label;bool available=false,on=false;};
+static EncoderSwitch encoderSwitch(MediaTrack* tr,int panel,int strip){
+  if(!tr||g_focus)return {};
+  const bool menu=g_routeMenu.open&&g_routeMenu.panel==panel&&g_routeMenu.strip==strip;
+  if(g_routingMode){
+    if(isAltHeld())return {"SELECT",true,menu};
+    if(g_routingPage==0)return {};
+    const int send=nuageRouteSend(tr,g_routingPage+7);
+    return {"ON",auxSendValid(tr,send),auxSendValid(tr,send)&&auxValue(tr,send,"B_MUTE",0)<.5};
+  }
+  if(g_vcaMode){
+    const int group=vcaGroup(tr);
+    if(g_vcaPage==0)return {"GROUP",!isSurfaceMaster(tr),menu||group>0};
+    return {"FOLLOW",group>0,vcaOn(tr,g_vcaPage-1,group)};
+  }
+  if(g_insertMode){
+    const int fx=insertFX(tr,g_insertPage);
+    if(isShiftHeld()||fx<0)return {"SELECT",true,menu};
+    if(isAltHeld())return {"EDIT",apiFXShow!=nullptr,apiFXGetOpen&&apiFXGetOpen(tr,fx)};
+    return {"ON",apiFXGetEnabled!=nullptr,apiFXGetEnabled&&apiFXGetEnabled(tr,fx)};
+  }
+  if(g_stripMode){
+    const int fx=channelStripFX(tr);
+    return {"IN",preParam(tr,fx,stripSpecs[g_stripPage].enabled)>=0,stripOn(tr,fx,g_stripPage)};
+  }
+  if(g_auxMode){
+    const int send=nuageRouteSend(tr,auxSendIndex());
+    const bool valid=auxSendValid(tr,send);
+    if(isShiftHeld()){
+      const bool pre=valid&&auxValue(tr,send,"I_SENDMODE",0)!=0;
+      return {pre?"PRE":"POST",valid,pre};
+    }
+    if(isAltHeld())return {"SELECT",true,menu};
+    return {"ON",valid,valid&&auxValue(tr,send,"B_MUTE",0)<.5};
+  }
+  if(g_filterMode){
+    const int fx=channelStripFX(tr),i=preIndex();
+    if(i==4){
+      const int p=preParam(tr,fx,"Pre Gain");
+      return {"RESET",p>=0,false};
+    }
+    const int p=preParam(tr,fx,preSpecs[i].press);
+    return {i==5?"PHASE":"IN",p>=0,p>=0&&apiFXNormalized&&apiFXNormalized(tr,fx,p)>=.5};
+  }
+  if(g_eqMode){
+    const int fx=channelStripFX(tr);
+    return {"IN",nuageEQParam(tr,fx,g_eqPage,"Enabled")>=0,nuageEQBandOn(tr,fx,g_eqPage)};
+  }
+  if(g_panMode){
+    const int fx=surroundPanFX(tr),p=inlinePanSwitchParam(tr,fx);
+    return {isAltHeld()?"DIV":"DEFEAT",p>=0,p>=0&&apiFXNormalized&&apiFXNormalized(tr,fx,p)>=.5};
+  }
+  return {};
+}
 static double nuageMeterDepth(double db){return 1.0-clamp01((db+60.0)/63.0);}
 static void paintPanel(HDC dc,HWND hwnd,int panel){
   RECT bounds{};GetClientRect(hwnd,&bounds);
@@ -2305,7 +2393,15 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
     const COLORREF accent=g_routingMode||g_vcaMode?nuageInputRouteColor():g_insertMode?rgb(47,191,191):g_filterMode?(g_prePage<2?rgb(47,191,47):rgb(133,171,191)):g_stripMode?stripColor():g_auxMode?sendColor(g_cueMode,false):g_eqMode?nuageEQColor():rgb(129,61,65);
     if(tr||g_focus){
       rect(dc,x+5,encoder+Y(4),w-10,std::max(2,Y(4)),accent);
-      label(dc,p.title,x+5,encoder+Y(10),w-10,Y(20),font(12),ink,true,true);
+      const auto sw=encoderSwitch(tr,panel,i);
+      const int swW=sw.available?std::min(w/3,std::max(32,Y(48))):0;
+      label(dc,p.title,x+5,encoder+Y(10),std::max(1,w-10-swW-(swW?3:0)),Y(20),font(12),ink,true,true);
+      if(swW){
+        const int sx=right-5-swW,sy=encoder+Y(10),sh=Y(20);
+        const COLORREF sbg=sw.on?accent:recess;
+        rect(dc,sx,sy,swW,sh,sbg);
+        label(dc,sw.label,sx+1,sy,swW-2,sh,font(10),contrastInk(sbg),true,true);
+      }
       const int bx=x+5,bw=w-10,by=encoder+Y(32),bh=Y(32);
       rect(dc,bx,by,bw,bh,recess);
       if(p.value!="--"){
@@ -2583,14 +2679,16 @@ class ILP2Surface final:public IReaperControlSurface{
     bool altTouchUnity[8]{}; // one unity action per physical fader contact
     int lastFader[8]{-1,-1,-1,-1,-1,-1,-1,-1};
     int lastAlt=-1,lastShift=-1;
+    int lastKnobsetLED[14]{};
     int lastLights[8][4]{};
     std::string lcd[2][8]{};
-    Unit(){for(auto &v:lastLights)for(int &x:v)x=-1;}
+    Unit(){for(auto &v:lastLights)for(int &x:v)x=-1;for(int &x:lastKnobsetLED)x=-1;}
   };
   Unit units[2];
   midi_Input* transportInput=nullptr;
   midi_Output* transportOutput=nullptr;
   int transportLEDs[4]{-1,-1,-1,-1};
+  int transportKnobsetLED[14]{-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
   int lastSelectTrack=-1;
   DWORD lastSelectTime=0;
   char configString[80]{};
@@ -2725,10 +2823,19 @@ class ILP2Surface final:public IReaperControlSurface{
     transportOutput->SendMsg(message,-1);
     for(int &led:transportLEDs)led=-1;
   }
+  static void syncKnobsetLEDs(midi_Output* output,int (&cache)[14]){
+    if(!output){for(int& v:cache)v=-1;return;}
+    for(int i=0;i<14;++i){
+      const int note=i<6?0x28+i:0x36+i-6;
+      const int value=knobsetLED(note);
+      if(cache[i]!=value){output->Send(0x90,(unsigned char)note,(unsigned char)value,-1);cache[i]=value;}
+    }
+  }
   void sync(){
     // Shared ALT indicator, cached to avoid MIDI floods.
     for(int unit=0;unit<2;++unit){
       Unit &u=units[unit];
+      syncKnobsetLEDs(u.output,u.lastKnobsetLED);
       if(!u.output){u.lastAlt=u.lastShift=-1;continue;}
       const int alt=isAltHeld()?127:0;
       if(u.lastAlt!=alt){u.output->Send(0x90,0x49,(unsigned char)alt,-1);u.lastAlt=alt;}
@@ -2802,6 +2909,7 @@ class ILP2Surface final:public IReaperControlSurface{
     transportOutput->Send(0x90,(unsigned char)note,(unsigned char)value,-1);
   }
   void syncTransport(){
+    syncKnobsetLEDs(transportOutput,transportKnobsetLED);
     if(!transportOutput)return;
     const int state=apiPlayState?apiPlayState():0;
     transportLight(0,0x56,apiRepeat&&apiRepeat(-1)!=0);
@@ -2930,6 +3038,14 @@ class ILP2Surface final:public IReaperControlSurface{
       return true;
     }
     if(down)markAltUsed();
+    if(note>=0x36&&note<=0x3D){
+      if(down){
+        if(g_eqDrag.hwnd)finishEQDrag();
+        if(g_routeMenu.open)closeRouteMenu();
+        selectKnobsetPage(note-0x36);
+      }
+      return true;
+    }
     if(down&&note>=0x28&&note<=0x31&&g_eqDrag.hwnd)finishEQDrag();
     if(down&&g_routeMenu.open&&((note>=0x28&&note<=0x31)))closeRouteMenu();
     if(down&&note>=0x28&&note<=0x2D)g_stripMode=g_insertMode=g_vcaMode=false;
