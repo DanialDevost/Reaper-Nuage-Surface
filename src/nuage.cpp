@@ -167,6 +167,17 @@ static HDC g_frameDCs[2]{};
 static HGDIOBJ g_frameOld[2]{};
 static int g_frameW[2]{},g_frameH[2]{};
 static DWORD g_lastFullPaint[2]{};
+// Diagnostic switches are session-only. Defaults preserve normal operation.
+static bool g_perfDisplay=true,g_perfMap=true,g_perfFeedback=true;
+enum PerfBucket {PerfRun,PerfInput,PerfMixer,PerfChunk,PerfSelection,PerfFeedback,PerfFull,PerfLive,PerfBlit,PerfCount};
+struct PerfStat {long long ticks=0,max=0;unsigned long long calls=0;};
+static PerfStat g_perf[PerfCount]{};
+static long long perfNow(){LARGE_INTEGER t{};QueryPerformanceCounter(&t);return t.QuadPart;}
+struct PerfScope {
+  PerfBucket bucket;long long start;
+  explicit PerfScope(PerfBucket b):bucket(b),start(perfNow()){}
+  ~PerfScope(){const auto d=perfNow()-start;auto& p=g_perf[bucket];p.ticks+=d;p.max=std::max(p.max,d);++p.calls;}
+};
 static bool g_livePaintPending[2]{};
 static void releaseFrameBuffer(int panel){
   if(g_frameDCs[panel]){
@@ -433,6 +444,44 @@ static std::string midiSettingsPath(){
   const size_t slash=file.find_last_of("\\/");
   return (slash==std::string::npos?std::string():file.substr(0,slash+1))+"ReaNuage_MIDI.ini";
 }
+static std::string perfLogPath(){
+  std::string p=midiSettingsPath();
+  const auto slash=p.find_last_of("\\/");
+  return (slash==std::string::npos?std::string():p.substr(0,slash+1))+"ReaNuage_Performance.log";
+}
+static DWORD g_perfLastReport=0;
+static unsigned long long g_perfLastCPU=0;
+static unsigned long long processCPU100ns(){
+  FILETIME a{},b{},k{},u{};
+  if(!GetProcessTimes(GetCurrentProcess(),&a,&b,&k,&u))return 0;
+  auto ticks=[](FILETIME t){return (static_cast<unsigned long long>(t.dwHighDateTime)<<32)|t.dwLowDateTime;};
+  return ticks(k)+ticks(u);
+}
+static void startPerfLog(){
+  g_perfDisplay=g_perfMap=g_perfFeedback=true;
+  for(auto& p:g_perf)p=PerfStat{};
+  g_perfLastReport=GetTickCount();g_perfLastCPU=processCPU100ns();
+  FILE* out=std::fopen(perfLogPath().c_str(),"w");
+  if(out){std::fprintf(out,"ReaNuage v0.3h performance diagnostics (wall time; nested buckets are not additive)\nCtrl+F9 display, Ctrl+F10 mixer scans, Ctrl+F11 MIDI feedback; session-only switches.\n");std::fclose(out);}
+}
+static void reportPerf(bool force=false){
+  const DWORD now=GetTickCount(),elapsed=now-g_perfLastReport;
+  if(!force&&elapsed<5000)return;
+  if(elapsed<1)return;
+  LARGE_INTEGER freq{};QueryPerformanceFrequency(&freq);
+  const double ms=1000./std::max(1LL,freq.QuadPart);
+  const auto cpu=processCPU100ns();SYSTEM_INFO si{};GetSystemInfo(&si);
+  const double cores=cpu>=g_perfLastCPU?(cpu-g_perfLastCPU)/10000./elapsed:0.;
+  FILE* out=std::fopen(perfLogPath().c_str(),"a");
+  if(out){
+    std::fprintf(out,"\n%lu ms | display=%d map=%d feedback=%d | REAPER process CPU=%.2f%% (%lu logical CPUs; %.3f cores)\n",(unsigned long)elapsed,(int)g_perfDisplay,(int)g_perfMap,(int)g_perfFeedback,100.*cores/std::max(1UL,si.dwNumberOfProcessors),(unsigned long)si.dwNumberOfProcessors,cores);
+    const char* names[]={"Run total","MIDI input + actions","Mixer scan","Folder state chunks","Focus selection","MIDI feedback","Full display paint","Live display paint","Bitmap blit"};
+    for(int i=0;i<PerfCount;++i){const auto& p=g_perf[i];std::fprintf(out,"%-22s calls=%llu total=%.2f ms rate=%.2f ms/s max=%.3f ms\n",names[i],p.calls,p.ticks*ms,p.ticks*ms*1000./elapsed,p.max*ms);}
+    std::fclose(out);
+  }
+  for(auto& p:g_perf)p=PerfStat{};
+  g_perfLastReport=now;g_perfLastCPU=cpu;
+}
 static void readMidiSettings(){
   const std::string path=midiSettingsPath();
   for(int i=0;i<6;++i){
@@ -541,8 +590,16 @@ static bool masterOnRight(){
   }
   return (readMixerInt("mixrowflags")&4)!=0;
 }
+struct FolderCollapseCache {DWORD checked=0;bool collapsed=false;std::string guid;};
+static std::map<MediaTrack*,FolderCollapseCache> g_folderCollapse;
 static bool mixerFolderCollapsed(MediaTrack* tr){
   if(!tr||!apiGetTrackStateChunk)return false;
+  auto& cached=g_folderCollapse[tr];
+  const DWORD now=GetTickCount();
+  char guid[128]{};if(apiTrackString)apiTrackString(tr,"GUID",guid,false);
+  if(cached.checked&&cached.guid==guid&&now-cached.checked<2000)return cached.collapsed;
+  PerfScope perf(PerfChunk);cached.checked=now;cached.guid=guid;
+  cached.collapsed=false;
   // BUSCOMP's second field is the MCP folder's own collapsed state.
   // Query only folder parents; the field is usually near the start of
   // the chunk. If the chunk is unavailable, do not invent a state.
@@ -551,13 +608,15 @@ static bool mixerFolderCollapsed(MediaTrack* tr){
   const char* p=std::strstr(text.data(),"BUSCOMP ");
   if(!p)return false;
   int tcp=0,mcp=0;
-  return std::sscanf(p,"BUSCOMP %d %d",&tcp,&mcp)==2&&mcp!=0;
+  cached.collapsed=std::sscanf(p,"BUSCOMP %d %d",&tcp,&mcp)==2&&mcp!=0;
+  return cached.collapsed;
 }
 static DWORD g_lastMixerMapScan=0;
 static bool refreshMixerTracks(bool force=false){
   const DWORD now=GetTickCount();
-  if(!force&&now-g_lastMixerMapScan<200)return false;
-  g_lastMixerMapScan=now;
+  if(!force&&(!g_perfMap||now-g_lastMixerMapScan<500))return false;
+  PerfScope perf(PerfMixer);g_lastMixerMapScan=now;
+  if(g_folderCollapse.size()>2048)g_folderCollapse.clear();
   const int flags=readMixerInt("mixeruiflag",1|2|8);
   const bool showTop=(flags&1)!=0,showFolders=(flags&2)!=0;
   const bool showReceives=(flags&8)!=0,showInside=(flags&32)==0;
@@ -660,6 +719,7 @@ static void closeChannelSettings(){
 }
 static void reconcileChannelSettings(){
   if(!g_channelSettings)return;
+  PerfScope perf(PerfSelection);
   MediaTrack* tr=channelSettingsSelection();
   const int owner=focusOwnerFor(tr);
   if(owner<0){closeChannelSettings();return;}
@@ -2607,7 +2667,7 @@ static void paintLiveMeter(HDC dc,const LiveMeterLayout& l){
   label(dc,gain,x+3,l.bottom+Y(3),w-6,Y(17),std::max(8,Y(11)),l.ink,true);
 }
 static void paintLivePanel(HDC dc,int panel){
-  RenderCacheScope scope;
+  PerfScope perf(PerfLive);RenderCacheScope scope;
   for(int i=0;i<8;++i){
     const auto& l=g_liveMeters[panel][i];
     if(l.tr==trackAt(g_bank+panel*8+i))paintLiveMeter(dc,l);
@@ -2627,7 +2687,7 @@ static void invalidateLivePanel(HWND hwnd,int panel,int w,int h){
 }
 
 static void paintPanel(HDC dc,HWND hwnd,int panel){
-  RenderCacheScope cacheScope;
+  PerfScope perf(PerfFull);RenderCacheScope cacheScope;
   g_liveGR[panel].clear();for(auto& m:g_liveMeters[panel])m=LiveMeterLayout{};
   RECT bounds{};GetClientRect(hwnd,&bounds);
   const int width=std::max(1,(int)bounds.right),height=std::max(1,(int)bounds.bottom);
@@ -2924,7 +2984,7 @@ static LRESULT CALLBACK winProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
   switch(msg){
     case WM_CREATE:SetTimer(hwnd,1,50,nullptr);return 0;
     case WM_TIMER:{
-      if(!IsWindowVisible(hwnd)||IsIconic(hwnd))return 0;
+      if(!g_perfDisplay||!IsWindowVisible(hwnd)||IsIconic(hwnd))return 0;
       const int panel=(int)GetWindowLongPtr(hwnd,GWLP_USERDATA);
       if(panel<0||panel>1)return 0;
       const DWORD now=GetTickCount();
@@ -3059,13 +3119,27 @@ static LRESULT CALLBACK winProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         const bool fullRegion=ps.rcPaint.left==0&&ps.rcPaint.top==0&&ps.rcPaint.right>=w&&ps.rcPaint.bottom>=h;
         const bool fast=g_livePaintPending[panel]&&!fullRegion&&g_lastFullPaint[panel]!=0&&!g_routeMenu.open;
         g_livePaintPending[panel]=false;
-        if(fast)paintLivePanel(g_frameDCs[panel],panel);
-        else{paintPanel(g_frameDCs[panel],hwnd,panel);g_lastFullPaint[panel]=GetTickCount();}
+        if(g_perfDisplay||!g_lastFullPaint[panel]){
+          if(fast)paintLivePanel(g_frameDCs[panel],panel);
+          else{paintPanel(g_frameDCs[panel],hwnd,panel);g_lastFullPaint[panel]=GetTickCount();}
+        }
         const RECT& dirty=ps.rcPaint;
-        BitBlt(dc,dirty.left,dirty.top,dirty.right-dirty.left,dirty.bottom-dirty.top,g_frameDCs[panel],dirty.left,dirty.top,SRCCOPY);
+        {PerfScope perf(PerfBlit);BitBlt(dc,dirty.left,dirty.top,dirty.right-dirty.left,dirty.bottom-dirty.top,g_frameDCs[panel],dirty.left,dirty.top,SRCCOPY);}
       }
       EndPaint(hwnd,&ps);return 0;}
     case WM_KEYDOWN:{
+      if((GetKeyState(VK_CONTROL)&0x8000)&&wp>=VK_F9&&wp<=VK_F11){
+        if(lp&(1LL<<30))return 0;
+        reportPerf(true);
+        if(wp==VK_F9)g_perfDisplay=!g_perfDisplay;
+        else if(wp==VK_F10)g_perfMap=!g_perfMap;
+        else g_perfFeedback=!g_perfFeedback;
+        const std::string status=std::string("ReaNuage diagnostics: Display ")+(g_perfDisplay?"ON":"OFF")+" | Mixer scans "+(g_perfMap?"ON":"OFF")+" | MIDI feedback "+(g_perfFeedback?"ON":"OFF");
+        OutputDebugStringA((status+"\n").c_str());
+        // Freeze mode deliberately keeps the last bitmap visible.
+        if(g_perfDisplay)redrawNuageRacks();
+        return 0;
+      }
       if(g_routeMenu.open){
         if(wp==VK_ESCAPE)closeRouteMenu();
         else if(wp==VK_RETURN)confirmRouteMenu();
@@ -3323,6 +3397,8 @@ class ILP2Surface final:public IReaperControlSurface{
     }
   }
   void sync(){
+    if(!g_perfFeedback)return;
+    PerfScope perf(PerfFeedback);
     // Shared ALT indicator, cached to avoid MIDI floods.
     for(int unit=0;unit<2;++unit){
       Unit &u=units[unit];
@@ -3402,6 +3478,8 @@ class ILP2Surface final:public IReaperControlSurface{
     transportOutput->Send(0x90,(unsigned char)note,(unsigned char)value,-1);
   }
   void syncTransport(){
+    if(!g_perfFeedback)return;
+    PerfScope perf(PerfFeedback);
     syncKnobsetLEDs(transportOutput,transportKnobsetLED,-1);
     if(!transportOutput)return;
     const int state=apiPlayState?apiPlayState():0;
@@ -3725,7 +3803,7 @@ public:
   ILP2Surface(){
     OutputDebugStringA("[ReaNuage] MCU surface constructor\n");
     // Procedural ReaNuage drawing: no external artwork loaded.
-    readMidiSettings();
+    readMidiSettings();startPerfLog();g_folderCollapse.clear();
     for(int i=0;i<2;++i){
       // Input and output are distinct MIDI devices, selected independently.
       if(g_midiPorts[i*2]>=0 && apiCreateMIDIInput){
@@ -3750,6 +3828,7 @@ public:
       ShowWindow(w,IsZoomed(w)?SW_SHOWMAXIMIZED:SW_SHOWNORMAL);
   }
   ~ILP2Surface() override{
+    reportPerf(true);g_folderCollapse.clear();
     g_altLatched=false;closeChannelSettings();
     for(int i=0;i<3;++i){g_altHeld[i]=g_altUsed[i]=g_shiftHeld[i]=false;g_altStart[i]=0;}
     // Capture both ILP2 placements while the HWNDs are still valid.
@@ -3769,6 +3848,7 @@ public:
   const char* GetDescString() override{return "ReaNuage + dual QCon MCU + Artist Transport";}
   const char* GetConfigString() override{return configString;}
   void SetTrackListChange() override{
+    g_folderCollapse.clear();g_lastMixerMapScan=0;
     for(auto &u:units)for(int i=0;i<8;++i)u.lastFader[i]=-1;
   }
   void OnTrackSelection(MediaTrack*) override {}
@@ -3779,8 +3859,10 @@ public:
     return false;
   }
   void Run() override{
+    reportPerf();PerfScope total(PerfRun);
     bool midiActivity=false;
     reconcileChannelSettings();
+    {PerfScope input(PerfInput);
     for(int i=0;i<2;++i){
       midi_Input* in=units[i].input;
       if(!in)continue;
@@ -3799,6 +3881,7 @@ public:
         for(MIDI_event_t *event=items->EnumItems(&pos);event;event=items->EnumItems(&pos))
           {midiActivity=true;processTransport(event);}
       }
+    }
     }
     if(g_routeMenu.open&&!routeMenuValid())closeRouteMenu();
     if(refreshMixerTracks()){
