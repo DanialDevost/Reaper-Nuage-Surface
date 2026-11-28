@@ -1494,8 +1494,8 @@ static bool routeWouldLoop(MediaTrack* source,MediaTrack* destination){
   }
   return false;
 }
-// VCA rack uses native group membership; selecting a group is a UI cursor,
-// not a reassignment. Other groups and all lead flags remain untouched.
+// VCA rack assigns all three native follow flags when a group is selected.
+// Only the previous displayed group is cleared; unrelated groups and lead flags remain untouched.
 static const char* vcaFlags[]={"VOLUME_VCA_FOLLOW","SOLO_FOLLOW","MUTE_FOLLOW"};
 static const char* vcaLabels[]={"VCA FOLLOW","SOLO FOLLOW","MUTE FOLLOW"};
 static unsigned int vcaMask(MediaTrack* tr,int flag,int group){
@@ -1531,8 +1531,25 @@ static std::string vcaGroupName(int group){
 }
 static void selectVCAGroup(MediaTrack* tr,int group){
   if(!routeValid(tr)||isSurfaceMaster(tr)||!apiTrackString||group<0||group>64)return;
+  const int previous=vcaGroup(tr);
+  auto oldFn=previous>32?apiGroupHigh:apiGroupLow;
+  auto newFn=group>32?apiGroupHigh:apiGroupLow;
+  if((previous>0&&!oldFn)||(group>0&&!newFn))return;
+  const bool undo=apiUndoBegin&&apiUndoEnd;
+  if(undo)apiUndoBegin(nullptr);
   char b[32]{};std::snprintf(b,sizeof(b),"%d",group);
-  apiTrackString(tr,"P_EXT:ReaNuage_VCA_Group",b,true);
+  if(apiTrackString(tr,"P_EXT:ReaNuage_VCA_Group",b,true)){
+    if(previous>0&&previous!=group){
+      const unsigned int bit=1u<<((previous-1)%32);
+      for(const auto* flag:vcaFlags)oldFn(tr,flag,bit,0u);
+    }
+    if(group>0){
+      const unsigned int bit=1u<<((group-1)%32);
+      for(const auto* flag:vcaFlags)newFn(tr,flag,bit,bit);
+    }
+  }
+  if(undo)apiUndoEnd(nullptr,"ReaNuage VCA group assignment",-1);
+  redrawNuageRacks();
 }
 static void toggleVCA(MediaTrack* tr,int flag){
   const int group=vcaGroup(tr);
@@ -1616,7 +1633,7 @@ static void openVCAMenu(int panel,int strip){
   RouteMenu m;m.open=true;m.panel=panel;m.strip=strip;m.rack=RackVCA;m.track=tr;
   m.state=apiProjectChangeCount?apiProjectChangeCount(nullptr):-1;
   const int current=vcaGroup(tr);
-  m.options.push_back({"No group selected",0,nullptr});
+  m.options.push_back({"No VCA",0,nullptr});
   for(int g=1;g<=64;++g)m.options.push_back({vcaGroupName(g),g,nullptr});
   m.selected=current;
   g_routeMenu=std::move(m);redrawNuageRacks();
