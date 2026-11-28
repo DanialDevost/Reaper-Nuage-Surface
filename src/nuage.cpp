@@ -231,16 +231,30 @@ static int g_stripPage=0;
 static int g_auxPage=0;         // 8 send pages or 4 cue pages
 static int g_eqPage = 0;         // 0..3: one page per Nuage EQ band
 static bool g_altHeld[3]{},g_altUsed[3]{},g_shiftHeld[3]{},g_ctrlHeld[3]{};
-static bool isShiftHeld(){return g_shiftHeld[0]||g_shiftHeld[1]||g_shiftHeld[2];}
-static bool isCtrlHeld(){return g_ctrlHeld[0]||g_ctrlHeld[1]||g_ctrlHeld[2];}
-// Keyboard modifiers apply only to track selection, not knobset paging.
-static bool selectionShift(){return isShiftHeld()||(GetAsyncKeyState(VK_SHIFT)&0x8000)!=0;}
-static bool selectionCtrl(){return isCtrlHeld()||(GetAsyncKeyState(VK_CONTROL)&0x8000)!=0;}
+// Sample keyboard modifiers once per surface Run, rather than querying
+// Windows for every encoder cell, graph, or motor feedback value.
+struct KeyboardModifiers {bool shift=false,ctrl=false,alt=false;};
+static KeyboardModifiers g_keyboardMods{};
+static bool updateKeyboardModifiers(){
+  const KeyboardModifiers next{
+    (GetAsyncKeyState(VK_SHIFT)&0x8000)!=0,
+    (GetAsyncKeyState(VK_CONTROL)&0x8000)!=0,
+    (GetAsyncKeyState(VK_MENU)&0x8000)!=0};
+  const bool changed=next.shift!=g_keyboardMods.shift||next.ctrl!=g_keyboardMods.ctrl||next.alt!=g_keyboardMods.alt;
+  g_keyboardMods=next;return changed;
+}
+static bool isShiftHeld(){return g_keyboardMods.shift||g_shiftHeld[0]||g_shiftHeld[1]||g_shiftHeld[2];}
+static bool isCtrlHeld(){return g_keyboardMods.ctrl||g_ctrlHeld[0]||g_ctrlHeld[1]||g_ctrlHeld[2];}
+static bool selectionShift(){return isShiftHeld();}
+static bool selectionCtrl(){return isCtrlHeld();}
 static DWORD g_altStart[3]{};
 static bool g_altLatched=false;
 static constexpr DWORD AltTapMs=250;
+// Keep MCU-only physical ALT for the latch gesture and fader unity reset.
+// Momentary keyboard ALT participates in assignments but never latches.
 static bool isAltPhysical(){return g_altHeld[0]||g_altHeld[1]||g_altHeld[2];}
-static bool isAltHeld(){return g_altLatched||isAltPhysical();}
+static bool isAltMomentary(){return isAltPhysical()||g_keyboardMods.alt;}
+static bool isAltHeld(){return g_altLatched||isAltMomentary();}
 static void markAltUsed(){for(int i=0;i<3;++i)if(g_altHeld[i])g_altUsed[i]=true;}
 // One canonical page/selector description drives direct access and MIDI LEDs.
 struct KnobsetInfo {int* page;int count,selector;};
@@ -4231,7 +4245,7 @@ class ILP2Surface final:public IReaperControlSurface{
     if(!apiJogCommand)return;
     // Momentary surface modifiers, not the latched QCon ALT knobset layer.
     const bool shift=selectionShift(),ctrl=selectionCtrl();
-    const bool alt=isAltPhysical()||(GetAsyncKeyState(VK_MENU)&0x8000)!=0;
+    const bool alt=isAltMomentary();
     int in=1012,out=1011; // horizontal
     if(alt&&shift){in=40155;out=40156;} // waveform display only
     else if(alt&&ctrl){in=41325;out=41326;} // selected track heights
@@ -4670,7 +4684,7 @@ class ILP2Surface final:public IReaperControlSurface{
         const bool alreadyPhysical=isAltPhysical();
         if(alreadyPhysical)markAltUsed();
         g_altHeld[source]=true;g_altStart[source]=GetTickCount();
-        g_altUsed[source]=alreadyPhysical;
+        g_altUsed[source]=alreadyPhysical||g_keyboardMods.alt;
         // Unity reset remains a physical hold chord, never a latched action.
         if(!alreadyPhysical)
           for(int u=0;u<2;++u)
@@ -4678,7 +4692,7 @@ class ILP2Surface final:public IReaperControlSurface{
       }else if(!down&&g_altHeld[source]){
         const bool tap=!g_altUsed[source]&&GetTickCount()-g_altStart[source]<AltTapMs;
         g_altHeld[source]=false;
-        if(tap&&!isAltPhysical())g_altLatched=!g_altLatched;
+        if(tap&&!isAltMomentary())g_altLatched=!g_altLatched;
       }
       redrawNuageRacks();
       return true;
@@ -4712,27 +4726,27 @@ class ILP2Surface final:public IReaperControlSurface{
     if(down&&note>=0x28&&note<=0x2D){g_stripMode=g_insertMode=g_vcaMode=false;}
     if(note==0x28){ // MCU TRACK = Routing, ALT+TRACK = Pre preview
       if(down){
-        g_routingMode=!isAltPhysical();g_rackPreviewMode=false;
-        g_panMode=g_eqMode=g_auxMode=false;g_filterMode=isAltPhysical();
+        g_routingMode=!isAltMomentary();g_rackPreviewMode=false;
+        g_panMode=g_eqMode=g_auxMode=false;g_filterMode=isAltMomentary();
         g_routingPage=0;g_prePage=0;openNuageRack(g_routingMode?RackRouting:RackPre);
       }
     }else if(note==0x29){ // Standard MCU SEND / AUX assignment
       if(down){g_routingMode=g_rackPreviewMode=false;g_panMode=false;g_eqMode=false;g_filterMode=false;
-        g_auxMode=true;g_cueMode=isAltPhysical();g_auxPage=0;openNuageRack(g_cueMode?RackCues:RackSends);}
+        g_auxMode=true;g_cueMode=isAltMomentary();g_auxPage=0;openNuageRack(g_cueMode?RackCues:RackSends);}
     }else if(note==0x2A){ // Standard MCU Pan/Surround assignment
       if(down){g_routingMode=g_rackPreviewMode=false;g_panMode=true;g_eqMode=false;g_filterMode=false;g_auxMode=false;g_panPage=0;openNuageRack(-1);}
     }else if(note==0x2B||note==0x2D){ // PLUG-IN = Inserts; INSTRUMENT/DYN = Strip; physical ALT+INSTRUMENT = VCA
       if(down){
         g_routingMode=false;g_rackPreviewMode=true;
         g_panMode=g_eqMode=g_filterMode=g_auxMode=false;
-        g_previewRack=note==0x2B?(isAltPhysical()?RackStrip:RackInserts):(isAltPhysical()?RackVCA:RackStrip);
+        g_previewRack=note==0x2B?(isAltMomentary()?RackStrip:RackInserts):(isAltMomentary()?RackVCA:RackStrip);
         if(g_previewRack==RackStrip){g_stripMode=true;g_stripPage=0;g_rackPreviewMode=false;}
         if(g_previewRack==RackVCA){g_vcaMode=true;g_vcaPage=0;g_rackPreviewMode=false;}
         if(g_previewRack==RackInserts){g_insertMode=true;g_insertPage=0;g_rackPreviewMode=false;}
         openNuageRack(g_previewRack);
       }
     }else if(note==0x2C){ // Standard MCU EQ assignment
-      if(down){g_routingMode=g_rackPreviewMode=false;g_panMode=false;g_eqMode=true;g_filterMode=isAltPhysical();g_auxMode=false;g_eqPage=0;g_prePage=0;
+      if(down){g_routingMode=g_rackPreviewMode=false;g_panMode=false;g_eqMode=true;g_filterMode=isAltMomentary();g_auxMode=false;g_eqPage=0;g_prePage=0;
         openNuageRack(g_filterMode?RackPre:RackEQ);}
     }else if(note==0x30||note==0x31){ // Shared knobset page navigation
       if(down){
@@ -4942,6 +4956,7 @@ public:
     OutputDebugStringA("[ReaNuage] MCU surface constructor\n");
     // Procedural ReaNuage drawing: no external artwork loaded.
     g_flip=false;g_primarySelection.set(nullptr);g_selectionAnchor.set(nullptr);g_surfaceSelectionBusy=false;
+    g_keyboardMods=KeyboardModifiers{};updateKeyboardModifiers();
     for(int i=0;i<3;++i)g_ctrlHeld[i]=false;
     readMidiSettings();startPerfLog();g_folderCollapse.clear();
     for(int i=0;i<2;++i){
@@ -4971,6 +4986,7 @@ public:
   ~ILP2Surface() override{
     reportPerf(true);g_folderCollapse.clear();
     g_flip=false;g_altLatched=false;closeChannelSettings();g_primarySelection.set(nullptr);g_selectionAnchor.set(nullptr);g_surfaceSelectionBusy=false;
+    g_keyboardMods=KeyboardModifiers{};
     for(int i=0;i<3;++i){g_altHeld[i]=g_altUsed[i]=g_shiftHeld[i]=g_ctrlHeld[i]=false;g_altStart[i]=0;}
     // Capture both ILP2 placements while the HWNDs are still valid.
     saveWindowPositions();
@@ -5019,7 +5035,13 @@ public:
   }
   void Run() override{
     reportPerf();PerfScope total(PerfRun);
-    bool midiActivity=false;
+    const bool keyboardChanged=updateKeyboardModifiers();
+    bool midiActivity=keyboardChanged;
+    if(keyboardChanged){
+      // Refresh parameter labels and FLIP motor targets on both edges,
+      // even if no MIDI event arrives while a keyboard key is held.
+      markAltUsed();redrawNuageRacks();
+    }
     reconcileChannelSettings();
     {PerfScope input(PerfInput);
     for(int i=0;i<2;++i){
