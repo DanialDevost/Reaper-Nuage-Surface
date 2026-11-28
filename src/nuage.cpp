@@ -2364,6 +2364,119 @@ static COLORREF focusAccent(int unit){
   const int r=g_unitFocus[unit].rack;
   return r==RackEQ?nuageEQColor():r==RackStrip?stripColor():r==RackSends||r==RackCues?sendColor(r==RackCues,false):rgb(133,171,191);
 }
+// Static processor response previews use the same equations as the
+// Channel Strip VST3 (StripDSP.h / ChannelStrip.cpp). The GR meters, in
+// contrast, read actual measured attenuation exported by the plug-in.
+static double stripCompReduction(double level,double threshold,double ratio,double knee){
+  const double over=level-threshold,slope=1.-1./std::max(1.,ratio);
+  if(knee<=0.)return std::max(0.,over)*slope;
+  if(over<=-knee*.5)return 0.;
+  if(over>=knee*.5)return over*slope;
+  const double v=over+knee*.5;return slope*v*v/(2.*knee);
+}
+static void paintFocusStrip(HDC dc,MediaTrack* tr,int active,int x,int y,int w,int h,COLORREF base,COLORREF ink){
+  if(w<60||h<35)return;
+  const int fx=channelStripFX(tr);
+  const COLORREF bg=rgb(17,21,24),grid=rgb(43,51,56),axis=rgb(76,87,94);
+  const COLORREF accent=stripColor(),muted=rgb(108,121,129),grColor=rgb(220,177,46);
+  const char* titles[]={"Noise Gate","Standard Compressor","De-Esser","Tube Saturation","True Peak Limiter"};
+  const int titleH=std::clamp(h/10,12,29),small=std::clamp(h/24,8,12);
+  const int footH=std::clamp(h/9,13,32);
+  auto value=[&](const char* name,double def,double lo,double hi,double skew=1.){
+    return nuageGraphValue(tr,fx,preParam(tr,fx,name),def,lo,hi,skew);
+  };
+  for(int m=0;m<5;++m){
+    const int left=x+m*w/5,right=x+(m+1)*w/5,cw=right-left-5;
+    if(cw<12)continue;
+    const int cx=left+2,cy=y+2,ch=h-4;
+    const bool selected=m==active,available=fx>=0&&preParam(tr,fx,stripSpecs[m].enabled)>=0;
+    const bool enabled=available&&stripOn(tr,fx,m)&&(!apiFXGetEnabled||apiFXGetEnabled(tr,fx));
+    rect(dc,cx,cy,cw,ch,shade(base,-8));
+    rect(dc,cx,cy,cw,2,selected?accent:shade(base,12));
+    rect(dc,cx+1,cy+3,cw-2,titleH,selected?shade(accent,-70):shade(base,8));
+    const int lamp=std::max(5,std::min(10,titleH-5));
+    rect(dc,cx+5,cy+3+(titleH-lamp)/2,lamp,lamp,enabled?accent:bg);
+    label(dc,titles[m],cx+lamp+9,cy+3,cw-lamp-12,titleH,small,ink,true,selected);
+    const bool sat=m==3,hasGR=stripSpecs[m].meter!=nullptr;
+    const int labelW=cw>=100?26:15;
+    const int meterW=hasGR?std::clamp(cw/7,9,27):0;
+    const int gx=cx+labelW,gy=cy+titleH+10;
+    const int gw=cw-labelW-meterW-(hasGR?15:7),gh=ch-titleH-footH-23;
+    if(gw<6||gh<6)continue;
+    rect(dc,gx,gy,gw,gh,bg);
+    const double minDB=m==0?-80.:-60.,maxDB=0.;
+    auto plotX=[&](double n){return gx+(int)std::lround(clamp01(n)*(gw-1));};
+    auto plotY=[&](double n){return gy+(int)std::lround((1.-clamp01(n))*(gh-1));};
+    for(int i=0;i<=4;++i){
+      const double n=i/4.;
+      const int xx=plotX(n),yy=plotY(n);
+      line(dc,xx,gy,xx,gy+gh-1,i==2?axis:grid);
+      line(dc,gx,yy,gx+gw-1,yy,i==2?axis:grid);
+      if(i==0||i==2||i==4){
+        char tick[20]{};
+        if(sat)std::snprintf(tick,sizeof(tick),"%.0f",n*2.-1.);
+        else std::snprintf(tick,sizeof(tick),"%.0f",minDB+n*(maxDB-minDB));
+        label(dc,tick,cx+2,yy-small/2,labelW-3,small,small-1,muted,true);
+        label(dc,tick,xx-15,gy+gh+2,30,small+2,small-1,muted,true);
+      }
+    }
+    line(dc,gx,gy+gh-1,gx+gw-1,gy,axis);
+    if(!available){
+      label(dc,"NO MODULE",gx,gy,gw,gh,small,muted,true,true);
+    }else{
+      double threshold=0,range=0,ratio=1,knee=0,makeup=0,drive=1,mix=1,outGain=1,inputGain=0,ceiling=0;
+      if(m==0){threshold=value("GATE Threshold",-45,-80,0);range=value("GATE Range",60,0,80);}
+      else if(m==1){threshold=value("COMP Threshold",-18,-60,0);ratio=value("COMP Ratio",4,1,20,.5);knee=value("COMP Knee",6,0,24);makeup=value("COMP Makeup",0,-12,24);}
+      else if(m==2){threshold=value("TOOLS Threshold",-25,-60,0);range=value("TOOLS Range",12,0,24);}
+      else if(m==3){drive=std::pow(10.,value("SAT Drive",6,0,30)/20.);mix=clamp01(value("SAT Mix",100,0,100)/100.);outGain=std::pow(10.,value("SAT Output",0,-24,12)/20.);}
+      else {inputGain=value("LIMIT Input",0,-12,24);ceiling=value("LIMIT Ceiling",-1,-12,0);}
+      auto response=[&](double n){
+        if(sat){
+          const double in=n*2.-1.,origin=std::tanh(.18);
+          const double wet=(std::tanh(in*drive+.18)-origin)/(1.-origin*origin);
+          return ((in*(1.-mix)+wet*mix)*outGain+1.)*.5;
+        }
+        const double in=minDB+n*(maxDB-minDB);
+        double out=in;
+        if(m==0)out=in-(in<threshold?range:0.);
+        else if(m==1)out=in-stripCompReduction(in,threshold,ratio,knee)+makeup;
+        else if(m==2)out=in-std::min(range,std::max(0.,in-threshold));
+        else if(m==4)out=std::min(ceiling,in+inputGain);
+        return (out-minDB)/(maxDB-minDB);
+      };
+      // Gate threshold is a discontinuity: include both sides explicitly
+      // so the plotted step does not depend on graph pixel spacing.
+      std::vector<double> points;points.reserve(132);
+      for(int i=0;i<=128;++i)points.push_back(i/128.);
+      if(m==0){
+        const double t=clamp01((threshold-minDB)/(maxDB-minDB));
+        if(t>0.)points.push_back(std::max(0.,t-1e-7));points.push_back(t);
+        std::sort(points.begin(),points.end());
+      }
+      int px=plotX(0),py=plotY(response(0));
+      const COLORREF curve=enabled?accent:muted;
+      for(double n:points){const int xx=plotX(n),yy=plotY(response(n));line(dc,px,py,xx,yy,curve,2);px=xx;py=yy;}
+    }
+    if(hasGR){
+      const int p=preParam(tr,fx,stripSpecs[m].meter);
+      const double maxGR=m==0?80.:24.;
+      const bool meterAvailable=available&&p>=0&&apiFXNormalized;
+      const double gr=meterAvailable&&enabled?clamp01(apiFXNormalized(tr,fx,p))*maxGR:0.;
+      const int mx=gx+gw+6,mw=std::max(3,meterW-5);
+      rect(dc,mx,gy,mw,gh,bg);
+      const int fill=(int)std::lround(gh*clamp01(gr/maxGR));
+      rect(dc,mx,gy,mw,fill,grColor);
+      for(int i=0;i<=4;++i){
+        const int yy=gy+(gh-1)*i/4;
+        line(dc,mx+mw,yy,mx+mw+3,yy,muted);
+      }
+      char readout[32]{};
+      if(meterAvailable)std::snprintf(readout,sizeof(readout),"GR %.1f dB",gr);
+      else std::snprintf(readout,sizeof(readout),"GR --");
+      label(dc,readout,cx+3,cy+ch-footH,cw-6,footH,small,meterAvailable?ink:muted,true,true);
+    }else label(dc,"TRANSFER CURVE",cx+3,cy+ch-footH,cw-6,footH,small,muted,true);
+  }
+}
 static double nuageMeterDepth(double db){return 1.0-clamp01((db+60.0)/63.0);}
 static void paintPanel(HDC dc,HWND hwnd,int panel){
   RECT bounds{};GetClientRect(hwnd,&bounds);
@@ -2627,6 +2740,9 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
     rect(dc,5,Y(5),width-10,Y(32),header);
     rect(dc,5,Y(5),6,Y(32),tc?tc:rgb(133,171,191));
     label(dc,std::string("CHANNEL FOCUS  |  ")+(focus?trackName(focus,0):"No channel selected")+"  |  "+focusModeName(panel),16,Y(5),width-32,Y(32),font(17),ink,false,true);
+    if(g_unitFocus[panel].rack==RackStrip){
+      paintFocusStrip(dc,focus,g_unitFocus[panel].page,8,Y(42),width-16,Y(310),base,ink);
+    }else{
     const bool eqFocus=g_unitFocus[panel].rack==RackEQ;
     const int graphH=eqFocus?Y(154):0;
     if(eqFocus)paintNuageEQGraph(dc,focus,channelStripFX(focus),10,Y(42),width-20,graphH);
@@ -2642,6 +2758,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
       paintEQSlider(dc,p,x+6,by,w-12,bh,false,true,font(13),focusAccent(panel));
       const auto sw=focusSwitch(focus,c,panel,j);
       if(sw.available&&h>Y(63))label(dc,sw.label+(sw.on?"  ON":"  OFF"),x+6,by+bh,w-12,Y(19),font(11),sw.on?rgb(133,171,191):ink,true);
+    }
     }
   }
   line(dc,0,names,width,names,edge);line(dc,0,meters,width,meters,edge);line(dc,0,encoder,width,encoder,edge);
