@@ -184,7 +184,7 @@ static bool g_routingMode=false,g_rackPreviewMode=false;
 static int g_previewRack=RackPre;
 static int g_routingPage=0;
 static const char* g_rackNames[RackCount]={"Routing","Pre","Inserts","EQ","Strip","Sends","Cues","Quick"};
-static int rackSlots(int rack){return rack==RackRouting?9:rack==RackPre?6:1;}
+static int rackSlots(int rack){return rack==RackRouting?9:rack==RackPre?6:rack==RackEQ?4:1;}
 static int rackContentHeight(int rack){return rackSlots(rack)*21;}
 static int rackHeaderTop(int rack){
   return 3+rack*20+(g_openRack>=0&&g_openRack<rack?rackContentHeight(g_openRack):0);
@@ -208,7 +208,7 @@ static int g_prePage=0;
 static bool g_auxMode=false;     // MCU Aux sends 1..8
 static bool g_auxPanMode=false;  // Alt+MCU Aux pan and pre/post
 static int g_auxPage=0;         // four pairs, logical send slots 1..8
-static int g_eqPage = 0;         // 0..7: four Fairlight dual pages, split into two
+static int g_eqPage = 0;         // 0..3: one page per Nuage EQ band
 static bool g_altHeld[3]{},g_altUsed[3]{};
 static DWORD g_altStart[3]{};
 static bool g_altLatched=false;
@@ -783,67 +783,11 @@ static int airEQFX(MediaTrack* tr){
   }
   return -1;
 }
-static int eqBand(){return g_eqPage/2;}
-static bool eqSecondControl(){return (g_eqPage&1)!=0;}
-static int eqNormalIndex(){
-  const int base=(eqBand()+1)*5; // plugin bands 2..5; 1 and 6 are filters
-  return eqSecondControl()?base:base+1; // Frequency or Gain
-}
-static int eqAltIndex(){
-  return eqSecondControl()?30:(eqBand()+1)*5+2; // EQ Output Gain or band Q
-}
-static int eqSwitchIndex(){
-  return eqSecondControl()?(isAltHeld()?31:-1):
-    (eqBand()+1)*5+(isAltHeld()?4:3); // range absent in AIR EQ
-}
-static const char* eqNormalTitle(){return eqSecondControl()?"FREQ":"GAIN";}
-static const char* eqAltTitle(){return eqSecondControl()?"EQ LVL":"Q";}
-static const char* eqSwitchTitle(){
-  if(eqSecondControl())return isAltHeld()?"EQ IN":"RANGE";
-  return isAltHeld()?"SHAPE":"BAND IN";
-}
-static Param getInlineEQ(MediaTrack* tr){
-  const int fx=airEQFX(tr);
-  if(fx<0)return {"EQ OFF","--",0.5};
-  return inlinePanParam(tr,fx,isAltHeld()?eqAltIndex():eqNormalIndex(),
-                        isAltHeld()?eqAltTitle():eqNormalTitle());
-}
 // Read discrete plugin stepping rather than assuming the number of EQ shapes.
 using TrackFX_GetParam_t=double (*)(MediaTrack*,int,int,double*,double*);
 using TrackFX_GetParameterStepSizes_t=bool (*)(MediaTrack*,int,int,double*,double*,double*,bool*);
 static TrackFX_GetParam_t apiFXParam{};
 static TrackFX_GetParameterStepSizes_t apiFXSteps{};
-static void pressInlineEQ(MediaTrack* tr){
-  const int fx=airEQFX(tr);
-  const int param=eqSwitchIndex();
-  if(fx<0||param<0||!apiFXNormalized||!apiFXSetNormalized)return;
-  const double current=clamp01(apiFXNormalized(tr,fx,param));
-  // EQ-In / Band-In are binary, while Shape is a stepped enum.
-  if(param==31||param%5==3){
-    apiFXSetNormalized(tr,fx,param,current>=0.5?0.0:1.0);
-    return;
-  }
-  // Four AIR EQ parametric shapes: Bell, Low Shelf, High Shelf, Notch.
-  // The custom VST3 currently exposes these as a four-position enum.
-  // Query its native discrete step when available, falling back to 1/3
-  // normalized increments (not the previous no-op for missing step info).
-  double normStep=1.0/3.0;
-  double lo=0.0,hi=1.0,step=0.0,fineStep=0.0,coarseStep=0.0;
-  bool toggle=false;
-  if(apiFXParam&&apiFXSteps&&
-     apiFXSteps(tr,fx,param,&step,&fineStep,&coarseStep,&toggle)&&
-     step>0.0){
-    apiFXParam(tr,fx,param,&lo,&hi);
-    if(hi>lo)normStep=step/(hi-lo);
-  }
-  if(!(normStep>0.0&&normStep<=1.0))normStep=1.0/3.0;
-  // Quantize to the discrete shape positions and wrap to Bell.
-  const int positions=std::max(2,(int)std::lround(1.0/normStep)+1);
-  const int currentPosition=std::clamp((int)std::lround(current*(positions-1)),0,positions-1);
-  const int nextPosition=(currentPosition+1)%positions;
-  apiFXSetNormalized(tr,fx,param,(double)nextPosition/(positions-1));
-}
-
 struct AirEQCoeffs {double b0=1,b1=0,b2=0,a1=0,a2=0;};
 struct AirEQSettings {double hz=1000,gain=0,q=0.9;int shape=0;bool enabled=false;};
 // Coefficients copied mathematically from the custom Dream II AIR EQ
@@ -1136,6 +1080,56 @@ static int preParam(MediaTrack* tr,int fx,const char* name){
     char n[128]{};if(apiFXName(tr,fx,p,n,sizeof(n))&&std::strcmp(n,name)==0)return p;
   }
   return -1;
+}
+// Multi-channel EQ: one page per band, with no Q/type or global bypass
+// assignments. Focus mode retains its independent parameter navigation.
+static const char* nuageEQNames[]={"Low","Low Mid","High Mid","High"};
+static const char* nuageEQShort[]={"LOW","LOW MID","HIGH MID","HIGH"};
+static int nuageEQParam(MediaTrack* tr,int fx,int band,const char* suffix){
+  if(band<0||band>=4)return -1;
+  const std::string name=std::string(nuageEQNames[band])+" "+suffix;
+  return preParam(tr,fx,name.c_str());
+}
+// N8 UserPreferences.xml: mixer-racks.eq (ARGB -14447581).
+static COLORREF nuageEQColor(){return rgb(35,140,35);}
+static Param nuageEQRead(MediaTrack* tr,int fx,int band,bool freq){
+  const std::string title=std::string(nuageEQShort[band])+(freq?" FREQ":" GAIN");
+  const int p=nuageEQParam(tr,fx,band,freq?"Frequency":"Gain");
+  if(p<0||!apiFXNormalized)return {title,"--",0.0};
+  const double v=clamp01(apiFXNormalized(tr,fx,p));
+  char value[80]{};
+  if(apiFXParam){
+    double lo=0,hi=0;const double raw=apiFXParam(tr,fx,p,&lo,&hi);
+    if(freq&&hi>1000){
+      if(raw>=1000)std::snprintf(value,sizeof(value),"%.2f kHz",raw/1000);
+      else std::snprintf(value,sizeof(value),"%.1f Hz",raw);
+    }else if(!freq&&hi>1)std::snprintf(value,sizeof(value),"%+.1f dB",raw);
+  }
+  if(!value[0]&&apiFXFormatted)apiFXFormatted(tr,fx,p,value,sizeof(value));
+  return {title,value[0]?value:"--",v};
+}
+static bool nuageEQBandOn(MediaTrack* tr,int fx,int band){
+  const int p=nuageEQParam(tr,fx,band,"Enabled");
+  return p>=0&&apiFXNormalized&&apiFXNormalized(tr,fx,p)>=.5;
+}
+static bool nuageEQGlobalOn(MediaTrack* tr,int fx){
+  const int p=preParam(tr,fx,"EQ Enabled");
+  return p>=0&&apiFXNormalized&&apiFXNormalized(tr,fx,p)>=.5;
+}
+static Param getInlineEQ(MediaTrack* tr){
+  return nuageEQRead(tr,channelStripFX(tr),g_eqPage,isAltHeld());
+}
+static void changeInlineEQ(MediaTrack* tr,int ticks){
+  const int fx=channelStripFX(tr);const bool freq=isAltHeld();
+  const int p=nuageEQParam(tr,fx,g_eqPage,freq?"Frequency":"Gain");
+  if(p<0||!apiFXNormalized||!apiFXSetNormalized)return;
+  const double v=clamp01(apiFXNormalized(tr,fx,p));
+  apiFXSetNormalized(tr,fx,p,clamp01(v+ticks*(freq?.005:0.5/48.0)));
+}
+static void pressInlineEQ(MediaTrack* tr){
+  const int fx=channelStripFX(tr),p=nuageEQParam(tr,fx,g_eqPage,"Enabled");
+  if(p<0||!apiFXNormalized||!apiFXSetNormalized)return;
+  apiFXSetNormalized(tr,fx,p,nuageEQBandOn(tr,fx,g_eqPage)?0.:1.);
 }
 static Param preRead(MediaTrack* tr,int fx,int index){
   const auto& spec=preSpecs[index];
@@ -1678,6 +1672,18 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
           if(g_filterMode&&preIndex()==slot)rect(dc,x+4,sy,2,sh,accent);
           label(dc,p.title,x+8,sy,w/2-7,sh,font(10),contrastInk(color),false,true);
           label(dc,p.value,x+w/2,sy,w/2-6,sh,font(10),contrastInk(color),true);
+        }else if(r==RackEQ){
+          const int fx=channelStripFX(tr);
+          const Param gain=nuageEQRead(tr,fx,slot,false),freq=nuageEQRead(tr,fx,slot,true);
+          const bool on=nuageEQBandOn(tr,fx,slot),active=on&&nuageEQGlobalOn(tr,fx);
+          const COLORREF accent=nuageEQColor(),color=active?accent:recess;
+          rect(dc,x+4,sy,w-8,sh,color);
+          if(g_eqMode&&!g_filterMode&&!g_focus&&g_eqPage==slot)rect(dc,x+4,sy,2,sh,rgb(133,171,191));
+          const int labelW=std::max(25,w/4);
+          label(dc,"B"+std::to_string(slot+1),x+8,sy,labelW-5,sh,font(10),contrastInk(color),false,true);
+          const int valX=x+labelW,remain=std::max(1,right-5-valX);
+          label(dc,gain.value,valX,sy,remain/2,sh,font(10),contrastInk(color),true);
+          label(dc,freq.value,valX+remain/2,sy,remain-remain/2,sh,font(10),contrastInk(color),true);
         }else{
           rect(dc,x+4,sy,w-8,sh,recess);
           label(dc,"Not implemented",x+8,sy,w-16,sh,font(10),contrastInk(recess),true);
@@ -1777,7 +1783,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
       else if(g_eqMode)p=getInlineEQ(tr);
       else p=getInlinePan(tr);
     }
-    const COLORREF accent=g_routingMode?nuageInputRouteColor():g_filterMode?(g_prePage<2?rgb(47,191,47):rgb(133,171,191)):g_auxMode?rgb(58,119,88):g_eqMode?rgb(78,145,79):rgb(129,61,65);
+    const COLORREF accent=g_routingMode?nuageInputRouteColor():g_filterMode?(g_prePage<2?rgb(47,191,47):rgb(133,171,191)):g_auxMode?rgb(58,119,88):g_eqMode?nuageEQColor():rgb(129,61,65);
     if(tr||g_focus){
       rect(dc,x+5,encoder+Y(4),w-10,std::max(2,Y(4)),accent);
       label(dc,p.title,x+5,encoder+Y(10),w-10,Y(20),font(12),ink,true,true);
@@ -2317,12 +2323,7 @@ class ILP2Surface final:public IReaperControlSurface{
     }else if(!g_focus&&g_filterMode){
       changeInlinePre(track,ticks);
     }else if(!g_focus&&g_eqMode){
-      const int fx=airEQFX(track);
-      const int param=isAltHeld()?eqAltIndex():eqNormalIndex();
-      if(fx<0||!apiFXNormalized||!apiFXSetNormalized||!apiFXNumParams||
-         param>=apiFXNumParams(track,fx))return;
-      const double current=apiFXNormalized(track,fx,param);
-      apiFXSetNormalized(track,fx,param,clamp01(current+ticks*0.01));
+      changeInlineEQ(track,ticks);
     }else if(!g_focus&&g_panMode){
       const int fx=surroundPanFX(track);
       const int parameter=isAltHeld()&&g_panPage<2?
@@ -2403,7 +2404,7 @@ class ILP2Surface final:public IReaperControlSurface{
         openNuageRack(g_previewRack);
       }
     }else if(note==0x2C){ // Standard MCU EQ assignment
-      if(down){g_routingMode=g_rackPreviewMode=false;g_panMode=false;g_eqMode=true;g_filterMode=isAltHeld();g_auxMode=false;g_focus=false;g_eqPage=0;g_prePage=0;
+      if(down){g_routingMode=g_rackPreviewMode=false;g_panMode=false;g_eqMode=true;g_filterMode=isAltPhysical();g_auxMode=false;g_focus=false;g_eqPage=0;g_prePage=0;
         openNuageRack(g_filterMode?RackPre:RackEQ);}
     }else if(note==0x30||note==0x31){ // MCU Channel left/right = inline page navigation
       if(down&&g_routingMode&&!g_focus)
@@ -2414,7 +2415,7 @@ class ILP2Surface final:public IReaperControlSurface{
       else if(down&&g_filterMode&&!g_focus)
         g_prePage=std::clamp(g_prePage+(note==0x30?-1:1),0,2);
       else if(down&&g_eqMode&&!g_focus)
-        g_eqPage=std::clamp(g_eqPage+(note==0x30?-1:1),0,7);
+        g_eqPage=std::clamp(g_eqPage+(note==0x30?-1:1),0,3);
       else if(down&&g_panMode&&!g_focus)
         g_panPage=std::clamp(g_panPage+(note==0x30?-1:1),0,3);
       else if(down)bankBy(note==0x30?-1:1);
