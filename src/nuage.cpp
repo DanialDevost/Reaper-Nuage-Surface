@@ -1503,7 +1503,8 @@ static const StripSpec stripSpecs[]={
  {"LIMIT","TP Brickwall Enabled",{"LIMIT Input","LIMIT Ceiling"},{"IN","CEIL"},{"dB","dBTP"},{-12,-12},{24,0},{1,1},"Limiter Gain Reduction"}
 };
 static COLORREF stripColor(){return rgb(191,95,47);}
-static COLORREF sendColor(bool cue,bool pre){return cue?(pre?rgb(47,191,95):rgb(47,191,167)):(pre?rgb(47,119,191):rgb(47,191,191));}
+// Use the N8 pre-send blue for all ordinary sends; keep cue colours distinct.
+static COLORREF sendColor(bool cue,bool pre){return cue?(pre?rgb(47,191,95):rgb(47,191,167)):rgb(47,119,191);}
 static bool stripOn(MediaTrack* tr,int fx,int page){
   int p=preParam(tr,fx,stripSpecs[page].enabled);
   return p>=0&&apiFXNormalized&&apiFXNormalized(tr,fx,p)>=.5;
