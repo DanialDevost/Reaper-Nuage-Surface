@@ -1569,7 +1569,7 @@ struct NuagePanMap {
   DWORD checked=0;
   std::map<int,NuagePanAxes> axes;
 };
-static NuagePanMap g_nuagePanMaps[16];
+static NuagePanMap g_nuagePanMaps[17]; // 16 surface strips + independent Master graph
 static int nuagePanInputCount(MediaTrack* tr,int fx){
   char value[64]{};
   if(apiFXNamedConfig&&apiFXNamedConfig(tr,fx,"NUMCHANNELS",value,sizeof(value))){
@@ -2711,7 +2711,7 @@ static void paintLiveGR(HDC dc,const LiveGR& m){
     rect(dc,m.x+m.w-fill,m.y,fill,m.h,m.fill);
   }
 }
-static void paintFocusStrip(HDC dc,MediaTrack* tr,int panel,int active,int x,int y,int w,int h,COLORREF base,COLORREF ink){
+static void paintFocusStrip(HDC dc,MediaTrack* tr,int panel,int active,int x,int y,int w,int h,COLORREF base,COLORREF ink,bool single=false){
   if(w<60||h<35)return;
   const int fx=channelStripFX(tr);
   const COLORREF bg=rgb(17,21,24),grid=rgb(43,51,56),axis=rgb(76,87,94);
@@ -2723,12 +2723,13 @@ static void paintFocusStrip(HDC dc,MediaTrack* tr,int panel,int active,int x,int
     return nuageGraphValue(tr,fx,preParam(tr,fx,name),def,lo,hi,skew);
   };
   for(int m=0;m<5;++m){
+    if(single&&m!=active)continue;
     // Two rows use the expanded editor canvas without tall, narrow plots.
-    const bool large=h>=w/3;
+    const bool large=!single&&h>=w/3;
     const int row=large&&m>=3?1:0;
-    const int n=large?(row?2:3):5;
-    const int col=large&&row?m-3:m;
-    const int cardW=large?w/3:w/5;
+    const int n=single?1:large?(row?2:3):5;
+    const int col=single?0:large&&row?m-3:m;
+    const int cardW=single?w:large?w/3:w/5;
     const int offset=(w-n*cardW)/2;
     const int left=x+offset+col*cardW,right=left+cardW,cw=right-left-5;
     if(cw<12)continue;
@@ -2805,7 +2806,8 @@ static void paintFocusStrip(HDC dc,MediaTrack* tr,int panel,int active,int x,int
     if(hasGR){
       const int mx=gx+gw+6,mw=std::max(3,meterW-5);
       LiveGR mtr{tr,m,mx,gy,mw,gh,true,cx+3,cy+ch-footH,cw-6,footH,tickFont,bg,grColor,shade(base,-8),ink};
-      g_liveGR[panel].push_back(mtr);paintLiveGR(dc,mtr);
+      if(panel>=0&&panel<2)g_liveGR[panel].push_back(mtr);
+      paintLiveGR(dc,mtr);
       for(int i=0;i<=4;++i){
         const int yy=gy+(gh-1)*i/4;
         line(dc,mx+mw,yy,mx+mw+3,yy,muted);
@@ -3718,14 +3720,22 @@ static void clickBinding(const Binding& b){
  else if(b.kind==BSend&&b.sw){if(GetKeyState(VK_SHIFT)&0x8000)toggleSendPre(b.track,b.logical);else toggleRouteMute(b.track,b.logical);}
  else if(b.kind==BInsert){if(b.sw)toggleInsert(b.track,b.logical);else openInsertEditor(b.track,b.logical);}
 }
+static bool graphPage(){return page==0&&(sub==1||sub==2||sub==5);}
 static void parameterCard(int i,const Param& p,const Binding& b,const Binding& sw,COLORREF c,const std::string& switchLabel="IN"){
  const int x=12+(i%4)*195,y=140+(i/4)*126;
  const bool has=b.kind!=BNone,hasSw=sw.kind!=BNone;
  if(has)bindings[600+i]=b;
  if(hasSw)bindings[620+i]=sw;
- add(x,y,190,hasSw?88:118,p.title,p.value,has?600+i:0,false,c);
- if(hasSw)add(x,y+89,190,29,switchLabel,"",620+i,active(sw),c);
- bottom(i,p.title,p.value,has?600+i:hasSw?620+i:0,false,c);
+ if(graphPage()){
+  // The label pane is the sole parameter editor on graph pages.
+  const int bx=3+i*99;
+  add(bx,411,97,hasSw?44:66,p.title,p.value,has?600+i:0,false,c);
+  if(hasSw)add(bx,456,97,21,switchLabel,"",620+i,active(sw),c);
+ }else{
+  add(x,y,190,hasSw?88:118,p.title,p.value,has?600+i:0,false,c);
+  if(hasSw)add(x,y+89,190,29,switchLabel,"",620+i,active(sw),c);
+  bottom(i,p.title,p.value,has?600+i:hasSw?620+i:0,false,c);
+ }
 }
 static void model(){
  RenderCacheScope cache;
@@ -3855,9 +3865,42 @@ static void model(){
   for(int i=0;i<12;++i)add(12+(i%4)*195,85+(i/4)*104,190,96,"U"+std::to_string(12*sub+i+1),"Unassigned");
  }
 }
+
+// Include the graph's complete live state, not just the currently visible
+// parameter bank. A change on a QCon or plug-in GUI must refresh the MFD
+// even when its corresponding parameter is not in the bottom eight cells.
+static void graphSignature(std::string& sig){
+ if(!graphPage())return;
+ RenderCacheScope cache;
+ MediaTrack* tr=selected();sig+="|graph:"+std::to_string(sub)+":"+std::to_string(processingPage)+":"+focusGuid(tr);
+ if(!routeValid(tr)||!apiFXNormalized)return;
+ const int fx=sub==5?surroundPanFX(tr):channelStripFX(tr);
+ sig+=":"+std::to_string(fx);
+ if(fx<0)return;
+ if(apiFXGUID){if(const GUID* id=apiFXGUID(tr,fx))sig.append(reinterpret_cast<const char*>(id),sizeof(GUID));}
+ sig+=apiFXGetEnabled&&!apiFXGetEnabled(tr,fx)?"off":"on";
+ auto append=[&](int p){if(p>=0){sig+=":"+std::to_string(apiFXNormalized(tr,fx,p));}};
+ if(sub==1){
+  append(preParam(tr,fx,"EQ Enabled"));append(preParam(tr,fx,"Pre Enabled"));
+  for(const auto& pre:preSpecs){append(preParam(tr,fx,pre.name));append(preParam(tr,fx,pre.press));}
+  for(int band=0;band<4;++band)for(const char* suffix:{"Enabled","Gain","Frequency","Type","Q"})append(nuageEQParam(tr,fx,band,suffix));
+  sig+=":"+std::to_string(airEQSampleRate());
+ }else if(sub==2){
+  const int mod=std::clamp(processingPage,0,4);
+  append(preParam(tr,fx,stripSpecs[mod].enabled));
+  append(preParam(tr,fx,stripSpecs[mod].meter));
+  for(const char* name:focusStripNames[mod])append(preParam(tr,fx,name));
+ }else{
+  const auto& map=nuagePanMap(16,tr,fx);
+  sig+=":"+std::to_string(map.inputs)+":"+std::to_string(map.axes.size());
+  for(const auto& pair:map.axes){sig+=":"+std::to_string(pair.first);append(pair.second.x);append(pair.second.y);append(pair.second.z);}
+  append(exactPanParam(tr,fx,"pan defeat"));
+ }
+}
 static void refresh(bool force=false){
  if(!window||!IsWindowVisible(window)||IsIconic(window))return;
  model();std::string sig;for(const auto& c:cells){sig+=c.name;sig+='|';sig+=c.value;sig+=c.on?'1':'0';sig+=std::to_string(c.action);sig+=std::to_string(c.color);}
+ graphSignature(sig);
  if(force||sig!=fingerprint){fingerprint=std::move(sig);InvalidateRect(window,nullptr,FALSE);}
 }
 static void invoke(int a){
@@ -3894,13 +3937,52 @@ static void invoke(int a){
 }
 static void freeBuffer(){if(buffer&&oldBitmap)SelectObject(buffer,oldBitmap);if(bitmap)DeleteObject(bitmap);if(buffer)DeleteDC(buffer);buffer=nullptr;bitmap=nullptr;oldBitmap=nullptr;bw=bh=0;}
 static void save(){if(!window)return;WINDOWPLACEMENT wp{};wp.length=sizeof(wp);if(!GetWindowPlacement(window,&wp))return;auto ini=windowSettingsPath();auto set=[&](const char* key,int v){auto str=std::to_string(v);WritePrivateProfileStringA("Master",key,str.c_str(),ini.c_str());};set("Left",wp.rcNormalPosition.left);set("Top",wp.rcNormalPosition.top);set("Right",wp.rcNormalPosition.right);set("Bottom",wp.rcNormalPosition.bottom);set("Maximized",IsZoomed(window)?1:0);}
+static void paintGraphs(HDC dc){
+ if(!graphPage())return;
+ RenderCacheScope cache;
+ MediaTrack* tr=selected();
+ const COLORREF ink=rgb(225,225,225),bg=rgb(17,21,24),muted=rgb(147,160,169),base=rgb(52,57,63);
+ rect(dc,12,134,776,263,base);
+ if(!routeValid(tr)){label(dc,"Select a channel",12,134,776,263,18,muted,true);return;}
+ if(sub==1){
+  const int fx=channelStripFX(tr);
+  label(dc,"EQUALIZER",23,138,754,23,14,ink,false,true);
+  const int gx=55,gy=166,gw=712,gh=202;
+  paintNuageEQGraph(dc,tr,fx,gx,gy,gw,gh);
+  for(int db=-24;db<=24;db+=12){int yy=gy+3+(int)std::lround((.5-db/48.)*(gh-7));label(dc,(db>0?"+":"")+std::to_string(db),15,yy-7,36,14,11,muted,true);}
+  const double hz[]={20,100,1000,10000,20000};
+  const char* names[]={"20 Hz","100","1 k","10 k","20 kHz"};
+  for(int i=0;i<5;++i){int xx=gx+3+(int)std::lround(nuageCurve::hzToX(hz[i])*(gw-7));label(dc,names[i],xx-25,370,50,19,11,muted,true);}
+  if(fx>=0&&apiFXGetEnabled&&!apiFXGetEnabled(tr,fx))label(dc,"FX BYPASSED",gx+gw-130,139,130,22,12,muted,true,true);
+ }else if(sub==2){
+  // Reuse the existing transfer curve and actual plug-in GR reader.
+  // panel=-1 prevents the Master from touching either QCon meter list.
+  const int mod=std::clamp(processingPage,0,4);
+  paintFocusStrip(dc,tr,-1,mod,119,138,562,255,base,ink,true);
+ }else{
+  const int fx=surroundPanFX(tr);
+  if(fx<0){label(dc,"No surround panner",12,134,776,263,18,muted,true);return;}
+  const auto& map=nuagePanMap(16,tr,fx);
+  const int viewW=364,viewH=224;
+  for(int i=0;i<2;++i){
+   const int x=29+i*378;
+   rect(dc,x,139,viewW,252,bg);
+   label(dc,i==0?"TOP VIEW   /   L-R - F-R":"ELEVATION   /   L-R - B-T",x,142,viewW,20,13,ink,true,true);
+   bool available=false;
+   for(const auto& pair:map.axes){const auto& a=pair.second;if(a.x>=0&&(i==0?a.y:a.z)>=0){available=true;break;}}
+   if(available)paintChannelPanView(dc,tr,2,x,163,viewW,viewH,i==1,ink);
+   else label(dc,"View unavailable",x,163,viewW,viewH,15,muted,true);
+  }
+ }
+}
 static void paint(HDC dc,int w,int h){
  const int saved=SaveDC(dc);SetMapMode(dc,MM_ANISOTROPIC);SetWindowExtEx(dc,800,480,nullptr);SetViewportExtEx(dc,w,h,nullptr);
  rect(dc,0,0,800,480,rgb(0,0,0));rect(dc,5,43,790,360,rgb(94,94,94));line(dc,5,43,795,43,rgb(149,149,149));line(dc,4,405,796,405,rgb(160,160,160),2);
+ paintGraphs(dc);
  for(const auto& c:cells){
   COLORREF bg=c.on?c.color:rgb(17,17,17);rect(dc,c.x,c.y,c.w,c.h,bg);
   line(dc,c.x,c.y,c.x+c.w,c.y,c.on?rgb(180,180,180):rgb(100,100,100));line(dc,c.x,c.y,c.x,c.y+c.h,rgb(80,80,80));
-  if(c.y>=140&&c.y<400&&c.w<=195&&!c.value.empty())rect(dc,c.x,c.y,4,c.h,c.color);
+  if(((c.y>=140&&c.y<400)||(graphPage()&&c.y==411))&&c.w<=195&&!c.value.empty())rect(dc,c.x,c.y,3,c.h,c.color);
   COLORREF fg=c.action||c.on?rgb(230,230,230):rgb(177,177,177);
   bool two=!c.value.empty();int ts=c.y<80?13:c.y>=411?12:14;
   if(two){int hh=std::min(23,c.h/2);label(dc,c.name,c.x+5,c.y+2,c.w-10,hh,ts,fg,false,true);label(dc,c.value,c.x+5,c.y+hh,c.w-10,c.h-hh-1,c.y>=411?13:c.h>=65?22:13,rgb(226,226,226),true);}
