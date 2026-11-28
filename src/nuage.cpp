@@ -325,6 +325,7 @@ static bool (*apiValidatePtr2)(ReaProject*,void*,const char*)=nullptr;
 static void (*apiUndoBegin)(ReaProject*)=nullptr;
 static void (*apiUndoEnd)(ReaProject*,const char*,int)=nullptr;
 static int (*apiProjectChangeCount)(ReaProject*)=nullptr;
+static GUID* (*apiFXGUID)(MediaTrack*,int)=nullptr;
 using GetThemeColor_t=int (*)(const char*,int);
 static GetThemeColor_t apiThemeColor{};
 static GetMasterTrack_t apiGetMasterTrack{};
@@ -688,7 +689,57 @@ static int surroundPanFX(MediaTrack* tr);
 // Each boundary scales independently when the display is resized.
 // Never instantiate, move or silently substitute a missing ReaSurroundPan.
 // Look up by the FX's reported name, regardless of which slot it occupies.
-static int surroundPanFX(MediaTrack* tr){
+// Render-only caches: MIDI and mouse edits resolve current parameter
+// identities directly, never write through a potentially stale display map.
+static bool g_renderingPanel=false;
+static unsigned long long g_renderGeneration=0;
+struct RenderParamMap {
+  unsigned long long generation=0;DWORD checked=0;int count=-1;
+  GUID guid{};bool hasGuid=false;
+  std::map<std::string,int> exact,lower;
+};
+static std::map<std::pair<MediaTrack*,int>,RenderParamMap> g_renderParams;
+static std::map<MediaTrack*,int> g_renderStripFX,g_renderPanFX;
+static std::map<MediaTrack*,std::map<int,int>> g_renderSendSlots;
+static std::string lowerParam(std::string s){for(char& c:s)c=(char)std::tolower((unsigned char)c);return s;}
+static int renderParam(MediaTrack* tr,int fx,const char* name,bool insensitive){
+  if(!tr||fx<0||!name||!apiFXName||!apiFXNumParams)return -1;
+  if(!g_renderingPanel){
+    const int count=apiFXNumParams(tr,fx);
+    const std::string wanted=insensitive?lowerParam(name):std::string(name);
+    for(int i=0;i<count;++i){
+      char b[256]{};if(!apiFXName(tr,fx,i,b,sizeof(b)))continue;
+      if((insensitive?lowerParam(b):std::string(b))==wanted)return i;
+    }
+    return -1;
+  }
+  auto& entry=g_renderParams[{tr,fx}];
+  if(entry.generation!=g_renderGeneration){
+    const int count=apiFXNumParams(tr,fx);
+    const GUID* guid=apiFXGUID?apiFXGUID(tr,fx):nullptr;
+    const DWORD now=GetTickCount();
+    if(!guid||!entry.hasGuid||std::memcmp(guid,&entry.guid,sizeof(GUID))!=0||
+       count!=entry.count||now-entry.checked>=1000){
+      entry.exact.clear();entry.lower.clear();entry.count=count;entry.checked=now;
+      entry.hasGuid=guid!=nullptr;if(guid)entry.guid=*guid;
+      for(int i=0;i<count;++i){char b[256]{};if(!apiFXName(tr,fx,i,b,sizeof(b)))continue;
+        entry.exact.emplace(b,i);entry.lower.emplace(lowerParam(b),i);}
+    }
+    entry.generation=g_renderGeneration;
+  }
+  const auto& names=insensitive?entry.lower:entry.exact;
+  const auto it=names.find(insensitive?lowerParam(name):std::string(name));
+  return it==names.end()?-1:it->second;
+}
+struct RenderCacheScope {
+  RenderCacheScope(){
+    ++g_renderGeneration;g_renderingPanel=true;
+    if(g_renderParams.size()>128)g_renderParams.clear();
+    g_renderStripFX.clear();g_renderPanFX.clear();g_renderSendSlots.clear();
+  }
+  ~RenderCacheScope(){g_renderingPanel=false;}
+};
+static int scanSurroundPanFX(MediaTrack* tr){
   if(!tr||!apiFXCount||!apiFXGetName)return -1;
   const int count=apiFXCount(tr);
   for(int fx=0;fx<count;++fx){
@@ -699,6 +750,11 @@ static int surroundPanFX(MediaTrack* tr){
     if(low.find("reasurroundpan")!=std::string::npos)return fx;
   }
   return -1;
+}
+static int surroundPanFX(MediaTrack* tr){
+  if(!g_renderingPanel)return scanSurroundPanFX(tr);
+  auto it=g_renderPanFX.find(tr);if(it!=g_renderPanFX.end())return it->second;
+  return g_renderPanFX.emplace(tr,scanSurroundPanFX(tr)).first->second;
 }
 // Keep each display slot's detected pan FX identity. When an instance is
 // inserted/replaced, the next repaint reads its *existing* REAPER values,
@@ -834,14 +890,7 @@ static const NuagePanSpec panSpecs[9][2]={
  {{"B-T PAN",{"scene Z","Bottom-Top Pan","B-T Pan","Elevation"},1},{"", {nullptr,nullptr,nullptr,nullptr},1}}
 };
 static int exactPanParam(MediaTrack* t,int fx,const char* wanted){
-  if(!t||fx<0||!wanted||!apiFXName||!apiFXNumParams)return -1;
-  std::string needle(wanted);for(char& ch:needle)ch=(char)std::tolower((unsigned char)ch);
-  for(int p=0,n=apiFXNumParams(t,fx);p<n;++p){
-    char b[256]{};if(!apiFXName(t,fx,p,b,sizeof(b)))continue;
-    std::string name(b);for(char& ch:name)ch=(char)std::tolower((unsigned char)ch);
-    if(name==needle)return p;
-  }
-  return -1;
+  return renderParam(t,fx,wanted,true);
 }
 static int nuagePanInputCount(MediaTrack* tr,int fx);
 static int nuageInlinePanParam(MediaTrack* t,int fx){
@@ -1158,7 +1207,7 @@ static const NuagePreSpec preSpecs[]={
  {"Pre Polarity Invert","PHASE","Pre Polarity Invert"}
 };
 static int preIndex(){return g_prePage*2+(isAltHeld()?1:0);}
-static int channelStripFX(MediaTrack* tr){
+static int scanChannelStripFX(MediaTrack* tr){
   if(!tr||!apiFXCount||!apiFXGetName)return -1;
   for(int i=0;i<apiFXCount(tr);++i){
     char name[256]{};
@@ -1178,12 +1227,13 @@ static int channelStripFX(MediaTrack* tr){
   }
   return -1;
 }
+static int channelStripFX(MediaTrack* tr){
+  if(!g_renderingPanel)return scanChannelStripFX(tr);
+  auto it=g_renderStripFX.find(tr);if(it!=g_renderStripFX.end())return it->second;
+  return g_renderStripFX.emplace(tr,scanChannelStripFX(tr)).first->second;
+}
 static int preParam(MediaTrack* tr,int fx,const char* name){
-  if(!tr||fx<0||!name||!apiFXName||!apiFXNumParams)return -1;
-  for(int p=0;p<apiFXNumParams(tr,fx);++p){
-    char n[128]{};if(apiFXName(tr,fx,p,n,sizeof(n))&&std::strcmp(n,name)==0)return p;
-  }
-  return -1;
+  return renderParam(tr,fx,name,false);
 }
 // Multi-channel EQ: one page per band, with no Q/type or global bypass
 // assignments. Focus mode retains its independent parameter navigation.
@@ -1553,6 +1603,11 @@ static std::map<int,int> nuageSendSlots(MediaTrack* tr){
   return slots;
 }
 static int nuageRouteSend(MediaTrack* tr,int slot){
+  if(g_renderingPanel){
+    auto i=g_renderSendSlots.find(tr);
+    if(i==g_renderSendSlots.end())i=g_renderSendSlots.emplace(tr,nuageSendSlots(tr)).first;
+    auto it=i->second.find(slot);return it==i->second.end()?-1:it->second;
+  }
   auto slots=nuageSendSlots(tr);auto it=slots.find(slot);
   return it==slots.end()?-1:it->second;
 }
@@ -2028,16 +2083,36 @@ static void paintNuageEQGraph(HDC dc,MediaTrack* tr,int fx,int x,int y,int w,int
       nuageGraphValue(tr,fx,nuageEQParam(tr,fx,band,"Gain"),0,-24,24),
       nuageGraphValue(tr,fx,nuageEQParam(tr,fx,band,"Q"),.707,.1,10,.45),shape},sr);
   }
-  int prevY=gy+gh/2;
-  for(int i=0;i<gw;++i){
-    const double hz=nuageCurve::xToHz((double)i/(gw-1));double db=0;
-    for(const auto& coeff:c)db+=nuageCurve::response(coeff,hz,sr);
-    const int yy=gy+(int)std::lround((.5-std::clamp(db,-24.,24.)/48.)*(gh-1));
-    const int mid=gy+gh/2;
-    if(yy!=mid)line(dc,gx+i,std::min(mid,yy),gx+i,std::max(mid,yy),rgb(30,60,35));
-    if(i>0)line(dc,gx+i-1,prevY,gx+i,yy,rgb(116,184,90));
-    prevY=yy;
+  // Recompute only when the actual coefficients, sample rate or graph
+  // resolution change. Limit sampling to 512 points even on wide displays.
+  struct CurveCache {std::array<nuageCurve::Coeff,12> coeff{};double sr=0.;int count=0;std::vector<double> samples;};
+  static std::map<std::pair<MediaTrack*,int>,CurveCache> caches;
+  if(caches.size()>64)caches.clear();
+  auto& cache=caches[{tr,fx}];
+  const int n=std::min(gw,512);
+  bool changed=cache.count!=n||cache.sr!=sr;
+  for(size_t j=0;j<c.size()&&!changed;++j){
+    const auto& a=c[j];const auto& b=cache.coeff[j];
+    changed=a.b0!=b.b0||a.b1!=b.b1||a.b2!=b.b2||a.a1!=b.a1||a.a2!=b.a2;
   }
+  if(changed){
+    cache.coeff=c;cache.sr=sr;cache.count=n;cache.samples.resize(n);
+    for(int i=0;i<n;++i){
+      const double hz=nuageCurve::xToHz((double)i/(n-1));double db=0;
+      for(const auto& k:c)if(k.b0!=1.||k.b1!=0.||k.b2!=0.||k.a1!=0.||k.a2!=0.)
+        db+=nuageCurve::response(k,hz,sr);
+      cache.samples[i]=.5-std::clamp(db,-24.,24.)/48.;
+    }
+  }
+  std::vector<POINT> points;points.reserve(n+2);
+  for(int i=0;i<n;++i)points.push_back({gx+(LONG)std::lround(i*(gw-1.)/(n-1)),gy+(LONG)std::lround(cache.samples[i]*(gh-1))});
+  // Batched GDI path instead of hundreds of individual line/pen selections.
+  points.push_back({gx+gw-1,gy+gh/2});points.push_back({gx,gy+gh/2});
+  auto oldBrush=SelectObject(dc,cachedBrush(rgb(30,60,35)));
+  auto oldPen=SelectObject(dc,GetStockObject(NULL_PEN));
+  Polygon(dc,points.data(),(int)points.size());
+  SelectObject(dc,oldBrush);SelectObject(dc,cachedPen(rgb(116,184,90),1));
+  Polyline(dc,points.data(),n);SelectObject(dc,oldPen);
 }
 struct NuageEQRow {int enableX,enableW,gainX,gainW,freqX,freqW;};
 static NuageEQRow eqRowGeometry(int x,int w){
@@ -2453,9 +2528,10 @@ static void paintFocusStrip(HDC dc,MediaTrack* tr,int active,int x,int y,int w,i
         if(t>0.)points.push_back(std::max(0.,t-1e-7));points.push_back(t);
         std::sort(points.begin(),points.end());
       }
-      int px=plotX(0),py=plotY(response(0));
-      const COLORREF curve=enabled?accent:muted;
-      for(double n:points){const int xx=plotX(n),yy=plotY(response(n));line(dc,px,py,xx,yy,curve,2);px=xx;py=yy;}
+      std::vector<POINT> path;path.reserve(points.size());
+      for(double n:points)path.push_back({plotX(n),plotY(response(n))});
+      auto pen=SelectObject(dc,cachedPen(enabled?accent:muted,2));
+      Polyline(dc,path.data(),(int)path.size());SelectObject(dc,pen);
     }
     if(hasGR){
       const int p=preParam(tr,fx,stripSpecs[m].meter);
@@ -2479,6 +2555,7 @@ static void paintFocusStrip(HDC dc,MediaTrack* tr,int active,int x,int y,int w,i
 }
 static double nuageMeterDepth(double db){return 1.0-clamp01((db+60.0)/63.0);}
 static void paintPanel(HDC dc,HWND hwnd,int panel){
+  RenderCacheScope cacheScope;
   RECT bounds{};GetClientRect(hwnd,&bounds);
   const int width=std::max(1,(int)bounds.right),height=std::max(1,(int)bounds.bottom);
   auto Y=[height](int y){return (int)std::lround(y*height/768.0);};
@@ -2797,7 +2874,7 @@ static void toggleILP2Maximize(HWND hwnd){
 static LRESULT CALLBACK winProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
   switch(msg){
     case WM_CREATE:SetTimer(hwnd,1,50,nullptr);return 0;
-    case WM_TIMER:InvalidateRect(hwnd,nullptr,FALSE);return 0;
+    case WM_TIMER:if(IsWindowVisible(hwnd)&&!IsIconic(hwnd))InvalidateRect(hwnd,nullptr,FALSE);return 0;
     case WM_ERASEBKGND:return 1;
     // Retain a true edge-to-edge client area with invisible sizing borders.
     case WM_NCCALCSIZE:if(wp)return 0;break;
@@ -3821,6 +3898,7 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
   apiFXNamedConfig=(TrackFX_GetNamedConfigParm_t)load("TrackFX_GetNamedConfigParm");
   apiFXIOSize=(TrackFX_GetIOSize_t)load("TrackFX_GetIOSize");
   apiSetTrackSelected=(SetTrackSelected_t)load("SetTrackSelected");
+  apiFXGUID=(GUID*(*)(MediaTrack*,int))load("TrackFX_GetFXGUID");
   apiFXName=(TrackFX_GetParamName_t)load("TrackFX_GetParamName");
   apiFXNormalized=(TrackFX_GetParamNormalized_t)load("TrackFX_GetParamNormalized");
   apiFXFormatted=(TrackFX_GetFormattedParamValue_t)load("TrackFX_GetFormattedParamValue");
