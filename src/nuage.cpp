@@ -246,7 +246,7 @@ static KnobsetInfo activeKnobset(int unit=-1){
   if(unitFocused(unit)){
     auto& f=g_unitFocus[unit];const int r=f.rack;
     const int sel=r==RackRouting||r==RackPre?0x28:r==RackVCA||r==RackStrip?0x2D:r==RackInserts?0x2B:r==RackSends||r==RackCues?0x29:r==RackEQ?0x2C:0x2A;
-    const int count=r==RackStrip?5:r<0?3:r==RackEQ||r==RackSends||r==RackInserts||r==RackRouting?2:1;
+    const int count=r==RackStrip?5:r<0?3:r==RackSends||r==RackInserts||r==RackRouting?2:1;
     return {&f.page,count,sel};
   }
   if(g_routingMode)return {&g_routingPage,9,0x28};
@@ -2386,13 +2386,15 @@ static FocusCell focusCell(MediaTrack* tr,int unit,int index){
     }
     if(index==6)return fxCell("PRE IN","Pre Enabled","Pre Enabled",2);
   }else if(rack==RackEQ){
-    const int band=f.page*2+index/4,k=index%4;
-    const char* suffix[]={"Gain","Frequency","Q","Type"};
+    // One focused page, two encoders per band. ALT exposes type and Q.
+    // The existing Channel Strip exposes type choices only for Low/High.
+    const int band=index/2,k=index%2+(isAltHeld()?2:0);
+    const char* suffix[]={"Gain","Frequency","Type","Q"};
+    const char* labels[]={"GAIN","FREQ","TYPE","Q"};
     const std::string name=std::string(nuageEQNames[band])+" "+suffix[k];
     const std::string toggle=std::string(nuageEQNames[band])+" Enabled";
-    const std::string title=std::string(nuageEQShort[band])+" "+(k==1?"FREQ":suffix[k]);
-    if(k==3&&band!=0&&band!=3)return c;
-    return fxCell(title.c_str(),name.c_str(),toggle.c_str(),k==3?3:0);
+    const std::string title=std::string(nuageEQShort[band])+" "+labels[k];
+    return fxCell(title.c_str(),name.c_str(),toggle.c_str(),k==2?3:0);
   }else if(rack==RackStrip){
     const int page=std::clamp(f.page,0,4);
     if(index<6&&focusStripNames[page][index])return fxCell(focusStripLabels[page][index],focusStripNames[page][index],stripSpecs[page].enabled);
@@ -2425,7 +2427,14 @@ static FocusCell focusCell(MediaTrack* tr,int unit,int index){
   return c;
 }
 static Param focusRead(MediaTrack* tr,const FocusCell& c){
-  if(c.kind==FocusFX)return inlinePanParam(tr,c.fx,c.param,c.title.c_str());
+  if(c.kind==FocusFX){
+    // The current plugin's two mid bands are fixed Bell filters. Display
+    // their actual fixed shape without inventing an adjustable parameter.
+    if(c.param<0&&c.toggle>=0&&c.fx>=0&&
+       (c.title=="LOW MID TYPE"||c.title=="HIGH MID TYPE"))
+      return {c.title,"Bell",0.};
+    return inlinePanParam(tr,c.fx,c.param,c.title.c_str());
+  }
   if(c.kind==FocusSend){auto p=sendRead(tr,logicalRouteSlot(c.rack,c.slot),c.pan);p.title=c.title;return p;}
   if(c.kind==FocusRoute)return {c.title,c.slot==0?nuageInputRoute(tr):nuageOutputRoute(tr,c.slot+7),0};
   if(c.kind==FocusInsert){int fx=insertFX(tr,c.slot);return {c.title,insertName(tr,fx),fx>=0&&apiFXGetEnabled&&apiFXGetEnabled(tr,fx)?1.:0.};}
