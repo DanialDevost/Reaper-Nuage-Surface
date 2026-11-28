@@ -1,0 +1,55 @@
+name: Build ReaNuage Surface (Windows x64)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+    paths:
+      - 'src/**'
+      - 'CMakeLists.txt'
+      - '.github/workflows/windows-extension.yml'
+
+jobs:
+  windows-extension:
+    runs-on: windows-2022
+    permissions:
+      contents: read
+    steps:
+      - name: Check out extension source
+        uses: actions/checkout@v4
+
+      - name: Get REAPER extension SDK
+        shell: pwsh
+        run: |
+          git clone --depth 1 https://github.com/justinfrankel/reaper-sdk.git reaper-sdk
+          if ($LASTEXITCODE -ne 0) { throw 'REAPER SDK checkout failed' }
+          if (-not (Test-Path 'reaper-sdk/sdk/reaper_plugin.h')) { throw 'REAPER SDK header missing' }
+
+      - name: Configure Visual Studio 2022 x64
+        shell: pwsh
+        run: |
+          cmake -S . -B build -G 'Visual Studio 17 2022' -A x64 -DREAPER_SDK_DIR="$PWD/reaper-sdk/sdk"
+          if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed' }
+
+      - name: Compile Release DLL
+        shell: pwsh
+        run: |
+          cmake --build build --config Release --parallel 4
+          if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
+
+      - name: Package REAPER extension DLL
+        shell: pwsh
+        run: |
+          $dll = 'build/Release/reaper_csurf_nuage.dll'
+          if (-not (Test-Path $dll)) { throw "Extension DLL missing: $dll" }
+          New-Item -ItemType Directory -Force 'distribution' | Out-Null
+          Copy-Item $dll 'distribution/'
+          Compress-Archive -Path 'distribution/*' -DestinationPath 'Reaper-Nuage-Surface-Windows-x64.zip' -Force
+
+      - name: Upload compiled DLL
+        uses: actions/upload-artifact@v4
+        with:
+          name: Reaper-Nuage-Surface-Windows-x64
+          path: Reaper-Nuage-Surface-Windows-x64.zip
+          if-no-files-found: error
+          retention-days: 30
