@@ -1,0 +1,2155 @@
+// ReaNuage Surface v0.1 for REAPER (Windows x64), derived from EVO
+// No third-party Fairlight assets are embedded. Original graphics are drawn with GDI.
+#include <windows.h>
+#include <objidl.h>
+#include <oleauto.h>
+#include <olectl.h>
+#include <gdiplus.h>
+#include <memory>
+#pragma comment(lib, "gdiplus.lib")
+#include <cmath>
+#include <complex>
+#include <array>
+#include <cstdlib>
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <cctype>
+#include <vector>
+#include <map>
+#include "reaper_plugin.h"
+
+static reaper_plugin_info_t* g_host = nullptr;
+static HINSTANCE g_dll = nullptr;
+// EVO artwork is intentionally distributed separately from the compiled extension.
+// Install files in UserPlugins/ReaNuage_Assets/ beside this DLL.
+static ULONG_PTR g_gdiplusToken = 0;
+static std::unique_ptr<Gdiplus::Bitmap> g_panStrip;
+static std::unique_ptr<Gdiplus::Bitmap> g_meterBackground;
+static std::unique_ptr<Gdiplus::Bitmap> g_blueKnob;
+static std::unique_ptr<Gdiplus::Bitmap> g_yellowKnob;
+static std::unique_ptr<Gdiplus::Bitmap> g_filterKnob;
+static std::unique_ptr<Gdiplus::Bitmap> g_auxKnob;
+static std::unique_ptr<Gdiplus::Bitmap> g_panGraphBackground;
+static std::unique_ptr<Gdiplus::Bitmap> g_eqGraphBackground;
+static std::unique_ptr<Gdiplus::Bitmap> g_panDot;
+static void clearArtCache();
+static std::string assetDirectory() {
+  char path[MAX_PATH]{};
+  GetModuleFileNameA(g_dll,path,MAX_PATH);
+  std::string out(path);
+  size_t pos=out.find_last_of("\\/");
+  return (pos==std::string::npos ? "" : out.substr(0,pos+1))+"ReaNuage_Assets\\";
+}
+static std::unique_ptr<Gdiplus::Bitmap> loadArtwork(const char* file){
+  std::string name=assetDirectory()+file;
+  int n=MultiByteToWideChar(CP_ACP,0,name.c_str(),-1,nullptr,0);
+  if(n<=0)return {};
+  std::wstring wide((size_t)n,L'\0');
+  MultiByteToWideChar(CP_ACP,0,name.c_str(),-1,&wide[0],n);
+  auto bmp=std::make_unique<Gdiplus::Bitmap>(wide.c_str());
+  if(bmp->GetLastStatus()!=Gdiplus::Ok)return {};
+  return bmp;
+}
+static void loadArtwork(){
+  clearArtCache();
+  g_panStrip=loadArtwork("Pan Std Page1_1.png");
+  g_meterBackground=loadArtwork("Meter Display Background.bmp");
+  g_blueKnob=loadArtwork("KnobBlue.bmp");
+  g_yellowKnob=loadArtwork("KnobYellow.bmp");
+  g_filterKnob=loadArtwork("KnobYellow2.bmp");
+  g_auxKnob=loadArtwork("KnobGreen.bmp");
+  g_panGraphBackground=loadArtwork("ILP2 Pan background small.bmp");
+  g_eqGraphBackground=loadArtwork("ILP2 EQ background small.bmp");
+  g_panDot=loadArtwork("PanDot.bmp");
+  // Report exact expected files so a missing install never looks like a
+  // rendering failure. The current procedural graph is only a fallback.
+  auto logPanAsset=[](const char* file,bool loaded){
+    const std::string path=assetDirectory()+file;
+    const std::string message=std::string("[ReaNuage] ")+(loaded?"Loaded: ":"MISSING/INVALID: ")+path+"\\n";
+    OutputDebugStringA(message.c_str());
+  };
+  logPanAsset("Pan background small.bmp",g_panGraphBackground!=nullptr);
+  logPanAsset("PanDot.bmp",g_panDot!=nullptr);
+  logPanAsset("ILP2 EQ background small.bmp",g_eqGraphBackground!=nullptr);
+  logPanAsset("KnobGreen.bmp",g_auxKnob!=nullptr);
+  OutputDebugStringA(g_panStrip?"[ReaNuage] EVO panel artwork loaded\\n":"[ReaNuage] EVO panel artwork missing, using fallback graphics\\n");
+}
+// Raster artwork is expensive to scale with GDI+ on every meter refresh.
+// Pre-render each source/destination pair once and use fast BitBlt thereafter.
+struct ArtCacheEntry {
+  Gdiplus::Bitmap* source=nullptr;
+  int xsrc=0,ysrc=0,wsrc=0,hsrc=0,w=0,h=0;
+  HBITMAP bitmap=nullptr;
+};
+static std::vector<ArtCacheEntry> g_artCache;
+static void clearArtCache(){
+  for(auto &entry:g_artCache)if(entry.bitmap)DeleteObject(entry.bitmap);
+  g_artCache.clear();
+}
+static void cachedArt(HDC dc,Gdiplus::Bitmap* bitmap,int x,int y,int w,int h,
+                      int sx,int sy,int sw,int sh){
+  if(!bitmap||w<=0||h<=0||sw<=0||sh<=0)return;
+  HBITMAP cached=nullptr;
+  for(const auto &v:g_artCache){
+    if(v.source==bitmap&&v.w==w&&v.h==h&&v.xsrc==sx&&v.ysrc==sy
+       &&v.wsrc==sw&&v.hsrc==sh){cached=v.bitmap;break;}
+  }
+  if(!cached){
+    HDC mem=CreateCompatibleDC(dc);
+    HBITMAP bmp=CreateCompatibleBitmap(dc,w,h);
+    if(!mem||!bmp){if(bmp)DeleteObject(bmp);if(mem)DeleteDC(mem);return;}
+    auto old=SelectObject(mem,bmp);
+    {
+      Gdiplus::Graphics graphics(mem);
+      graphics.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+      graphics.DrawImage(bitmap,Gdiplus::Rect(0,0,w,h),sx,sy,sw,sh,Gdiplus::UnitPixel);
+    }
+    SelectObject(mem,old);
+    DeleteDC(mem);
+    g_artCache.push_back({bitmap,sx,sy,sw,sh,w,h,bmp});
+    cached=bmp;
+  }
+  HDC temp=CreateCompatibleDC(dc);
+  if(!temp)return;
+  auto old=SelectObject(temp,cached);
+  BitBlt(dc,x,y,w,h,temp,0,0,SRCCOPY);
+  SelectObject(temp,old);DeleteDC(temp);
+}
+static void blitArt(HDC dc,Gdiplus::Bitmap* bitmap,int x,int y,int w,int h){
+  if(bitmap)cachedArt(dc,bitmap,x,y,w,h,0,0,(int)bitmap->GetWidth(),
+                      (int)bitmap->GetHeight());
+}
+static void blitArtCrop(HDC dc,Gdiplus::Bitmap* bitmap,int x,int y,int w,int h,
+                        int sx,int sy,int sw,int sh){
+  cachedArt(dc,bitmap,x,y,w,h,sx,sy,sw,sh);
+}
+
+// Pan Dot.bmp may be a classic color-key sprite or a modern alpha BMP.
+// Draw with its original transparency, and treat the corner colour as a
+// transparent key only when the image has no alpha channel and the four
+// corners match. A tiny GDI+ sprite draw avoids caching 16 large frames.
+static void drawPanDot(HDC dc,int centerX,int centerY,int diameter){
+  if(!g_panDot||diameter<1)return;
+  const int sourceW=(int)g_panDot->GetWidth();
+  const int sourceH=(int)g_panDot->GetHeight();
+  if(sourceW<1||sourceH<1)return;
+  const double factor=(double)diameter/std::max(sourceW,sourceH);
+  const int dstW=std::max(1,(int)std::lround(sourceW*factor));
+  const int dstH=std::max(1,(int)std::lround(sourceH*factor));
+  Gdiplus::Graphics graphics(dc);
+  graphics.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+  graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+  Gdiplus::ImageAttributes attributes;
+  bool useKey=false;
+  const Gdiplus::PixelFormat format=g_panDot->GetPixelFormat();
+  if(!Gdiplus::IsAlphaPixelFormat(format)){
+    Gdiplus::Color tl,tr,bl,br;
+    if(g_panDot->GetPixel(0,0,&tl)==Gdiplus::Ok &&
+       g_panDot->GetPixel(sourceW-1,0,&tr)==Gdiplus::Ok &&
+       g_panDot->GetPixel(0,sourceH-1,&bl)==Gdiplus::Ok &&
+       g_panDot->GetPixel(sourceW-1,sourceH-1,&br)==Gdiplus::Ok &&
+       tl.GetValue()==tr.GetValue() && tl.GetValue()==bl.GetValue() &&
+       tl.GetValue()==br.GetValue()){
+      attributes.SetColorKey(tl,tl,Gdiplus::ColorAdjustTypeBitmap);
+      useKey=true;
+    }
+  }
+  graphics.DrawImage(g_panDot.get(),
+    Gdiplus::Rect(centerX-dstW/2,centerY-dstH/2,dstW,dstH),
+    0,0,sourceW,sourceH,Gdiplus::UnitPixel,
+    useKey?&attributes:nullptr);
+}
+static HWND g_windows[2]{};
+static HBITMAP g_frameBuffers[2]{};
+static HDC g_frameDCs[2]{};
+static HGDIOBJ g_frameOld[2]{};
+static int g_frameW[2]{},g_frameH[2]{};
+static void releaseFrameBuffer(int panel){
+  if(g_frameDCs[panel]){
+    if(g_frameOld[panel])SelectObject(g_frameDCs[panel],g_frameOld[panel]);
+    DeleteDC(g_frameDCs[panel]);g_frameDCs[panel]=nullptr;
+    g_frameOld[panel]=nullptr;
+  }
+  if(g_frameBuffers[panel]){DeleteObject(g_frameBuffers[panel]);g_frameBuffers[panel]=nullptr;}
+  g_frameW[panel]=g_frameH[panel]=0;
+}
+static int g_bank = 0;  // zero-based first strip in common 16-channel bank
+static bool g_focus = false;
+static int g_page = 0;
+static int g_panPage = 0;          // Dual ILP2 pair 1: L-R/Div; 2: F-B/Rotate; 3/4: B-T/LFE extension
+static bool g_panMode = true;     // The initial MCU encoder assignment
+static bool g_eqMode = false;     // MCU EQ assignment, also owns filters graph
+static bool g_filterMode = false; // ALT+MCU EQ selects original Dual Controller Filters
+static bool g_auxMode=false;     // MCU Aux sends 1..12
+static bool g_auxPanMode=false;  // Alt+MCU Aux pan and pre/post
+static int g_auxPage=0;         // six Dual Controller pairs
+static int g_eqPage = 0;         // 0..7: four Fairlight dual pages, split into two
+static bool g_altHeld[3]{};       // Press state for QCon 1, QCon 2, Artist Transport
+static bool isAltHeld(){return g_altHeld[0]||g_altHeld[1]||g_altHeld[2];}
+// The two original Dual Controller pan encoder/switch pairs are split
+// into one-encoder inline pages. Elevation and LFE remain as extensions.
+static int inlinePanBaseParam(){return g_panPage==0?3:g_panPage==1?4:g_panPage==2?5:10;}
+static const char* inlinePanBaseTitle(){
+  return g_panPage==0?"L-R":g_panPage==1?"F-B":g_panPage==2?"D-U":"LFE";
+}
+static int activePanParam(){return inlinePanBaseParam();}
+static const char* activePanTitle(){return inlinePanBaseTitle();}
+static MediaTrack* g_focusTrack = nullptr;
+
+using CountTracks_t = int (*)(ReaProject*);
+using GetTrack_t = MediaTrack* (*)(ReaProject*, int);
+using GetTrackName_t = bool (*)(MediaTrack*, char*, int);
+using GetTrackColor_t = int (*)(MediaTrack*);
+using GetMasterTrack_t = MediaTrack* (*)(ReaProject*);
+using GetMasterTrackVisibility_t = int (*)();
+using GetTrackNumSends_t = int (*)(MediaTrack*,int);
+using GetTrackSendInfo_Value_t = double (*)(MediaTrack*,int,int,const char*);
+using SetTrackSendInfo_Value_t = bool (*)(MediaTrack*,int,int,const char*,double);
+using GetSetTrackSendInfo_t = void* (*)(MediaTrack*,int,int,const char*,void*);
+using ProjectConfigOffset_t = int (*)(const char*,int*);
+using ProjectConfigAddress_t = void* (*)(ReaProject*,int);
+using GetConfigVar_t = void* (*)(const char*,int*);
+using GetParentTrack_t = MediaTrack* (*)(MediaTrack*);
+using GetTrackStateChunk_t = bool (*)(MediaTrack*,char*,int,bool);
+using GetTrackUIPeak_t = double (*)(MediaTrack*, int);
+using GetMediaTrackInfo_Value_t = double (*)(MediaTrack*, const char*);
+using GetSelectedTrack_t = MediaTrack* (*)(ReaProject*, int);
+using TrackFX_GetCount_t = int (*)(MediaTrack*);
+using TrackFX_GetNumParams_t = int (*)(MediaTrack*, int);
+using TrackFX_GetFXName_t = bool (*)(MediaTrack*,int,char*,int);
+using SetTrackSelected_t = void (*)(MediaTrack*,bool);
+using TrackFX_GetParamName_t = bool (*)(MediaTrack*, int, int, char*, int);
+using TrackFX_GetParamNormalized_t = double (*)(MediaTrack*, int, int);
+using TrackFX_GetFormattedParamValue_t = bool (*)(MediaTrack*, int, int, char*, int);
+
+static CountTracks_t apiCountTracks{};
+static GetTrack_t apiGetTrack{};
+static GetTrackName_t apiGetTrackName{};
+static GetTrackColor_t apiGetTrackColor{};
+using GetThemeColor_t=int (*)(const char*,int);
+static GetThemeColor_t apiThemeColor{};
+static GetMasterTrack_t apiGetMasterTrack{};
+static GetMasterTrackVisibility_t apiMasterVisibility{};
+static GetTrackNumSends_t apiSendCount{};
+static GetTrackSendInfo_Value_t apiSendValue{};
+static SetTrackSendInfo_Value_t apiSetSendValue{};
+static GetSetTrackSendInfo_t apiGetSetSendInfo{};
+static ProjectConfigOffset_t apiProjectConfigOffset{};
+static ProjectConfigAddress_t apiProjectConfigAddress{};
+static GetConfigVar_t apiGetConfigVar{};
+static GetParentTrack_t apiGetParentTrack{};
+static GetTrackStateChunk_t apiGetTrackStateChunk{};
+static GetTrackUIPeak_t apiGetTrackUIPeak{};
+static GetMediaTrackInfo_Value_t apiGetVal{};
+static GetSelectedTrack_t apiGetSelectedTrack{};
+static TrackFX_GetCount_t apiFXCount{};
+static TrackFX_GetNumParams_t apiFXNumParams{};
+static TrackFX_GetFXName_t apiFXGetName{};
+static SetTrackSelected_t apiSetTrackSelected{};
+static TrackFX_GetParamName_t apiFXName{};
+static TrackFX_GetParamNormalized_t apiFXNormalized{};
+static TrackFX_GetFormattedParamValue_t apiFXFormatted{};
+
+// Each QCon has an independent MCU MIDI input and output port.
+using GetNumMIDIInputs_t = int (*)();
+using GetNumMIDIOutputs_t = int (*)();
+using GetMIDIInputName_t = bool (*)(int,char*,int);
+using GetMIDIOutputName_t = bool (*)(int,char*,int);
+static GetNumMIDIInputs_t apiMIDIInputs{};
+static GetNumMIDIOutputs_t apiMIDIOutputs{};
+static GetMIDIInputName_t apiMIDIInputName{};
+static GetMIDIOutputName_t apiMIDIOutputName{};
+using CreateMIDIInput_t = midi_Input* (*)(int);
+using CreateMIDIOutput_t = midi_Output* (*)(int,bool,int*);
+using CSurf_OnVolumeChange_t = double (*)(MediaTrack*,double,bool);
+using CSurf_OnMuteChange_t = bool (*)(MediaTrack*,int);
+using CSurf_OnSoloChange_t = bool (*)(MediaTrack*,int);
+using CSurf_OnSelectedChange_t = bool (*)(MediaTrack*,int);
+using GetTrackAutomationMode_t = int (*)(MediaTrack*);
+using SetTrackAutomationMode_t = void (*)(MediaTrack*,int);
+using DB2SLIDER_t = double (*)(double);
+using SLIDER2DB_t = double (*)(double);
+using DB2VAL_t = double (*)(double);
+using VAL2DB_t = double (*)(double);
+using SetOnlyTrackSelected_t = void (*)(MediaTrack*);
+using CSurf_OnPanChange_t = double (*)(MediaTrack*,double,bool);
+using SetMediaTrackInfo_Value_t = bool (*)(MediaTrack*,const char*,double);
+using TrackFX_SetParamNormalized_t = bool (*)(MediaTrack*,int,int,double);
+static CSurf_OnPanChange_t apiPanChange{};
+static SetMediaTrackInfo_Value_t apiSetVal{};
+static TrackFX_SetParamNormalized_t apiFXSetNormalized{};
+using CSurf_OnPlay_t = void (*)();
+using CSurf_OnStop_t = void (*)();
+using CSurf_OnRecord_t = void (*)();
+using CSurf_OnRewFwd_t = void (*)(int,int);
+using CSurf_ScrubAmt_t = void (*)(double);
+using GetSetRepeat_t = int (*)(int);
+using GetPlayState_t = int (*)();
+static CSurf_OnPlay_t apiPlay{};
+static CSurf_OnStop_t apiStop{};
+static CSurf_OnRecord_t apiRecord{};
+static CSurf_OnRewFwd_t apiRewFwd{};
+static CSurf_ScrubAmt_t apiScrubAmt{};
+static GetSetRepeat_t apiRepeat{};
+static GetPlayState_t apiPlayState{};
+static CreateMIDIInput_t apiCreateMIDIInput{};
+static CreateMIDIOutput_t apiCreateMIDIOutput{};
+static CSurf_OnVolumeChange_t apiVolumeChange{};
+static CSurf_OnMuteChange_t apiMuteChange{};
+static CSurf_OnSoloChange_t apiSoloChange{};
+static CSurf_OnSelectedChange_t apiSelectedChange{};
+static GetTrackAutomationMode_t apiGetAutoMode{};
+static SetTrackAutomationMode_t apiSetAutoMode{};
+static DB2SLIDER_t apiDB2Slider{};
+static SLIDER2DB_t apiSlider2DB{};
+static DB2VAL_t apiDB2Val{};
+static VAL2DB_t apiVal2DB{};
+static SetOnlyTrackSelected_t apiSetOnlySelected{};
+
+static int g_midiPorts[6]{-1,-1,-1,-1,-1,-1}; // QCon 1, QCon 2, Artist Transport (in/out)
+static std::string midiSettingsPath(){
+  char path[MAX_PATH]{};
+  GetModuleFileNameA(g_dll,path,MAX_PATH);
+  std::string file(path);
+  const size_t slash=file.find_last_of("\\/");
+  return (slash==std::string::npos?std::string():file.substr(0,slash+1))+"ReaNuage_MIDI.ini";
+}
+static void readMidiSettings(){
+  const std::string path=midiSettingsPath();
+  for(int i=0;i<6;++i){
+    const std::string key="Port"+std::to_string(i);
+    g_midiPorts[i]=GetPrivateProfileIntA("MIDI",key.c_str(),-1,path.c_str());
+  }
+}
+static void writeMidiPort(int which,int value){
+  g_midiPorts[which]=value;
+  const std::string key="Port"+std::to_string(which);
+  const std::string val=std::to_string(value);
+  const std::string path=midiSettingsPath();
+  WritePrivateProfileStringA("MIDI",key.c_str(),val.c_str(),path.c_str());
+}
+static COLORREF rgb(int r,int g,int b) {return RGB(r,g,b);}
+static COLORREF channelTextColor(MediaTrack* track){
+  // REAPER custom-colour flag is bit 24; Windows uses native COLORREF values.
+  const int native=track&&apiGetTrackColor?apiGetTrackColor(track):0;
+  if((native&0x1000000)==0)return rgb(158,222,245);
+  return static_cast<COLORREF>(native&0xFFFFFF);
+}
+// Reuse GDI resources rather than creating thousands of objects per repaint.
+static std::map<COLORREF,HBRUSH> g_brushes;
+static std::map<unsigned long long,HPEN> g_pens;
+static std::map<int,HFONT> g_fonts;
+static HBRUSH cachedBrush(COLORREF color){
+  auto it=g_brushes.find(color);
+  if(it!=g_brushes.end())return it->second;
+  HBRUSH brush=CreateSolidBrush(color);
+  g_brushes.emplace(color,brush);
+  return brush;
+}
+static HPEN cachedPen(COLORREF color,int width){
+  const auto key=((unsigned long long)(unsigned int)width<<32)|(unsigned int)color;
+  auto it=g_pens.find(key);
+  if(it!=g_pens.end())return it->second;
+  HPEN pen=CreatePen(PS_SOLID,width,color);
+  g_pens.emplace(key,pen);
+  return pen;
+}
+static HFONT cachedFont(int px,bool bold){
+  const int key=px*2+(bold?1:0);
+  auto it=g_fonts.find(key);
+  if(it!=g_fonts.end())return it->second;
+  HFONT font=CreateFontA(-px,0,0,0,bold?FW_BOLD:FW_NORMAL,FALSE,FALSE,FALSE,
+    DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH|FF_SWISS,"Segoe UI");
+  g_fonts.emplace(key,font);
+  return font;
+}
+static void releaseDrawObjects(){
+  for(auto &e:g_brushes)DeleteObject(e.second);
+  for(auto &e:g_pens)DeleteObject(e.second);
+  for(auto &e:g_fonts)DeleteObject(e.second);
+  g_brushes.clear();g_pens.clear();g_fonts.clear();
+}
+static void rect(HDC dc,int x,int y,int w,int h,COLORREF c){
+  if(w<=0||h<=0)return;
+  RECT r{x,y,x+w,y+h};
+  FillRect(dc,&r,cachedBrush(c));
+}
+static void line(HDC dc,int x1,int y1,int x2,int y2,COLORREF c,int width=1){
+  auto old=SelectObject(dc,cachedPen(c,width));
+  MoveToEx(dc,x1,y1,nullptr);LineTo(dc,x2,y2);
+  SelectObject(dc,old);
+}
+static void label(HDC dc,const std::string &s,int x,int y,int w,int h,int px,COLORREF color,bool center=false,bool bold=false){
+  auto of=SelectObject(dc,cachedFont(px,bold));
+  SetBkMode(dc,TRANSPARENT);SetTextColor(dc,color);
+  RECT r{x,y,x+w,y+h};
+  DrawTextA(dc,s.c_str(),-1,&r,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|(center?DT_CENTER:DT_LEFT));
+  SelectObject(dc,of);
+}
+static double clamp01(double v){return std::isfinite(v)?std::clamp(v,0.0,1.0):0.0;}
+static double ampDB(double a){return a>1e-9 ? 20.0*std::log10(a) : -90.0;}
+// The REAPER meter reference has equally spaced 6 dB graduations.
+// Convert *amplitude* to decibels first (ampDB), then map the resulting
+// dB value linearly from 0 dB at the top to -60 dB at the bottom.
+static double meterDepth(double db){
+  return 1.0-clamp01((db+60.0)/60.0);
+}
+// Rebuild the controller's visible-strip list from REAPER's MCP options.
+// This includes per-track mixer visibility, folder/receive grouping, and master.
+static std::vector<MediaTrack*> g_mixerTracks;
+static int readMixerInt(const char* key,int fallback=0){
+  int size=0;
+  if(apiGetConfigVar){
+    if(const void* ptr=apiGetConfigVar(key,&size)){
+      if(size==(int)sizeof(int)){int value=0;std::memcpy(&value,ptr,4);return value;}
+    }
+  }
+  return fallback;
+}
+static bool masterShownInMixer(){
+  return apiGetMasterTrack&&apiMasterVisibility&&(apiMasterVisibility()&2)==0;
+}
+static bool masterOnRight(){
+  // mixrowflags is also exposed as a project configuration variable.
+  int size=0;
+  if(apiProjectConfigOffset&&apiProjectConfigAddress){
+    const int offset=apiProjectConfigOffset("mixrowflags",&size);
+    if(offset>=0&&size==(int)sizeof(int)){
+      if(const void* ptr=apiProjectConfigAddress(nullptr,offset)){
+        int flags=0;std::memcpy(&flags,ptr,4);return (flags&4)!=0;
+      }
+    }
+  }
+  return (readMixerInt("mixrowflags")&4)!=0;
+}
+static bool mixerFolderCollapsed(MediaTrack* tr){
+  if(!tr||!apiGetTrackStateChunk)return false;
+  // BUSCOMP's second field is the MCP folder's own collapsed state.
+  // Query only folder parents; the field is usually near the start of
+  // the chunk. If the chunk is unavailable, do not invent a state.
+  std::vector<char> text(131072,0);
+  if(!apiGetTrackStateChunk(tr,text.data(),(int)text.size(),false))return false;
+  const char* p=std::strstr(text.data(),"BUSCOMP ");
+  if(!p)return false;
+  int tcp=0,mcp=0;
+  return std::sscanf(p,"BUSCOMP %d %d",&tcp,&mcp)==2&&mcp!=0;
+}
+static DWORD g_lastMixerMapScan=0;
+static bool refreshMixerTracks(bool force=false){
+  const DWORD now=GetTickCount();
+  if(!force&&now-g_lastMixerMapScan<200)return false;
+  g_lastMixerMapScan=now;
+  const int flags=readMixerInt("mixeruiflag",1|2|8);
+  const bool showTop=(flags&1)!=0,showFolders=(flags&2)!=0;
+  const bool showReceives=(flags&8)!=0,showInside=(flags&32)==0;
+  struct Candidate {MediaTrack* track;int category;};
+  std::vector<Candidate> candidates;
+  const int count=apiCountTracks?apiCountTracks(nullptr):0;
+  candidates.reserve((size_t)std::max(0,count));
+  std::vector<MediaTrack*> collapsedFolders;
+  for(int i=0;i<count;++i){
+    MediaTrack* tr=apiGetTrack?apiGetTrack(nullptr,i):nullptr;
+    if(!tr||!apiGetVal||apiGetVal(tr,"B_SHOWINMIXER")<0.5)continue;
+    const bool folder=apiGetVal(tr,"I_FOLDERDEPTH")>0.5;
+    const bool inside=apiGetParentTrack&&apiGetParentTrack(tr)!=nullptr;
+    bool foldedChild=false;
+    if(inside&&apiGetParentTrack){
+      for(MediaTrack* parent=apiGetParentTrack(tr);parent;
+          parent=apiGetParentTrack(parent)){
+        if(std::find(collapsedFolders.begin(),collapsedFolders.end(),parent)
+            !=collapsedFolders.end()){foldedChild=true;break;}
+      }
+    }
+    if(folder&&mixerFolderCollapsed(tr))collapsedFolders.push_back(tr);
+    if(foldedChild)continue;
+    const bool receives=apiSendCount&&apiSendCount(tr,-1)>0;
+    if(!((folder&&showFolders)||
+         (!folder&&!inside&&showTop)||
+         (inside&&showInside)||
+         (receives&&showReceives)))continue;
+    int category=2;
+    if(folder&&(flags&4))category=0;
+    else if(receives&&(flags&16))category=1;
+    candidates.push_back({tr,category});
+  }
+  // Preserve project order inside the user's selected mixer groups.
+  std::stable_sort(candidates.begin(),candidates.end(),
+    [](const Candidate& a,const Candidate& b){return a.category<b.category;});
+  std::vector<MediaTrack*> ordered;
+  ordered.reserve(candidates.size()+1);
+  const bool master=masterShownInMixer();
+  const bool right=master&&masterOnRight();
+  if(master&&!right)ordered.push_back(apiGetMasterTrack(nullptr));
+  for(const auto& item:candidates)ordered.push_back(item.track);
+  if(master&&right)ordered.push_back(apiGetMasterTrack(nullptr));
+  const bool changed=g_mixerTracks!=ordered;
+  g_mixerTracks.swap(ordered);
+  return changed;
+}
+static int surfaceTrackCount(){return (int)g_mixerTracks.size();}
+static MediaTrack* trackAt(int id){
+  return id>=0&&id<(int)g_mixerTracks.size()?g_mixerTracks[(size_t)id]:nullptr;
+}
+static bool isSurfaceMaster(MediaTrack* track){
+  return track&&apiGetMasterTrack&&track==apiGetMasterTrack(nullptr);
+}
+static int channelCount(MediaTrack* t){if(!t||!apiGetVal)return 2;
+ return std::clamp((int)apiGetVal(t,"I_NCHAN"),1,16);}
+static std::string trackName(MediaTrack* t,int id){char name[256]{};
+ if(t&&apiGetTrackName&&apiGetTrackName(t,name,sizeof(name))&&name[0])return name;
+ return t?(isSurfaceMaster(t)?"MASTER":"Track "+std::to_string(id+1)):"";}
+static MediaTrack* focusedTrack(){
+  MediaTrack* selected=apiGetSelectedTrack?apiGetSelectedTrack(nullptr,0):nullptr;
+  return selected; // Never retain stale MediaTrack pointers across project changes
+}
+static void drawKnob(HDC dc,int cx,int cy,int radius,double pos,COLORREF accent){
+  HBRUSH b=CreateSolidBrush(rgb(32,39,49)); HPEN pen=CreatePen(PS_SOLID,2,rgb(65,79,91));
+  auto ob=SelectObject(dc,b);auto op=SelectObject(dc,pen);
+  Ellipse(dc,cx-radius,cy-radius,cx+radius,cy+radius);
+  SelectObject(dc,ob);SelectObject(dc,op);DeleteObject(b);DeleteObject(pen);
+  double a=(-135.0+270.0*clamp01(pos))*3.141592653589793/180.0;
+  int x=cx+(int)(std::sin(a)*(radius-4)),y=cy-(int)(std::cos(a)*(radius-4));
+  line(dc,cx,cy,x,y,accent,3);
+}
+struct Param {std::string title;std::string value;double norm=0.5;};
+static int surroundPanFX(MediaTrack* tr);
+static Param getFocusParam(MediaTrack* t,int index){
+  if(!t)return {"--","--",0.5};
+  if(index==0||index==1){
+    const int fx=surroundPanFX(t);
+    const int param=index==0?3:4;
+    if(fx<0||!apiFXNumParams||!apiFXNormalized||param>=apiFXNumParams(t,fx))
+      return {"PAN OFF","--",0.5};
+    char val[128]{};
+    if(apiFXFormatted)apiFXFormatted(t,fx,param,val,sizeof(val));
+    return {index==0?"L-R PAN":"F-R PAN",val[0]?val:"--",
+            clamp01(apiFXNormalized(t,fx,param))};
+  }
+  int param=index-2;
+  if(apiFXCount&&apiFXCount(t)>0 && apiFXNumParams && param<apiFXNumParams(t,0) && param>=0){
+    char name[256]{},val[256]{};
+    if(apiFXName)apiFXName(t,0,param,name,sizeof(name));
+    if(apiFXFormatted)apiFXFormatted(t,0,param,val,sizeof(val));
+    double norm=apiFXNormalized?apiFXNormalized(t,0,param):0.5;
+    return {name[0]?name:"FX Param",val[0]?val:"--",norm};
+  }
+  return {"--","--",0.5};
+}
+// ILP2 v0.3b design canvas: 1366x768 CLIENT pixels.
+// Meter: 0..460, Graph: 460..600, ID: 600..644, Knob: 644..768.
+// Each boundary scales independently when the display is resized.
+// Never instantiate, move or silently substitute a missing ReaSurroundPan.
+// Look up by the FX's reported name, regardless of which slot it occupies.
+static int surroundPanFX(MediaTrack* tr){
+  if(!tr||!apiFXCount||!apiFXGetName)return -1;
+  const int count=apiFXCount(tr);
+  for(int fx=0;fx<count;++fx){
+    char name[256]{};
+    if(!apiFXGetName(tr,fx,name,sizeof(name)))continue;
+    std::string low(name);
+    for(char &c:low)c=(char)std::tolower((unsigned char)c);
+    if(low.find("reasurroundpan")!=std::string::npos)return fx;
+  }
+  return -1;
+}
+// Keep each display slot's detected pan FX identity. When an instance is
+// inserted/replaced, the next repaint reads its *existing* REAPER values,
+// without assigning a default centre or waiting for encoder movement.
+// A new ReaSurroundPan can briefly expose defaults while its state is
+// restored by REAPER or by a track-initialization script. Track changes
+// through the first second, without modifying any FX parameters.
+struct PanSeen {
+  MediaTrack* track=nullptr;
+  int fx=-1;
+  DWORD firstSeen=0;
+  int lastStage=-1;
+  double lastLR=0.5,lastFR=0.5,lastBT=0.5;
+  // ReaSurroundPan initially draws the source front-centre at floor level,
+  // even when its API reports neutral .5 for all three axes.
+  // This is strictly a display fallback until a real parameter change.
+  bool useInitialVisualPose=false;
+};
+static PanSeen g_panSeen[16]{};
+static void logPanSample(int slot,MediaTrack* tr,int fx,const char* stage){
+  if(!tr||fx<0||!apiFXNormalized)return;
+  const double lr=apiFXNormalized(tr,fx,3);
+  const double fr=apiFXNormalized(tr,fx,4);
+  const double bt=apiFXNormalized(tr,fx,5);
+  const double lfe=apiFXNormalized(tr,fx,10);
+  char msg[300]{};
+  std::snprintf(msg,sizeof(msg),
+    "[ReaNuage] pan-init %s strip=%d fx=%d lr=%.5f fr=%.5f bt=%.5f lfe=%.5f\\n",
+    stage,slot+1,fx,lr,fr,bt,lfe);
+  OutputDebugStringA(msg);
+  // Easy to attach diagnostics even without a separate debug monitor.
+  // Append only during insertion/initialization; never once per paint.
+  std::string path=assetDirectory()+"ReaNuage_Pan_Init.log";
+  FILE* file=nullptr;
+#ifdef _MSC_VER
+  fopen_s(&file,path.c_str(),"a");
+#else
+  file=std::fopen(path.c_str(),"a");
+#endif
+  if(file){std::fputs(msg,file);std::fclose(file);}
+}
+// Write the actual REAPER track FX ordering when a pan instance is
+// detected. The fx field is a zero-based FX-chain index, not a parameter
+// number and not a physical insert slot label.
+static void logPanFXChain(int slot,MediaTrack* tr,int detected){
+  if(!tr||!apiFXCount||!apiFXGetName)return;
+  const std::string path=assetDirectory()+"ReaNuage_Pan_Init.log";
+  FILE* file=nullptr;
+#ifdef _MSC_VER
+  fopen_s(&file,path.c_str(),"a");
+#else
+  file=std::fopen(path.c_str(),"a");
+#endif
+  const int count=apiFXCount(tr);
+  char message[512]{};
+  std::snprintf(message,sizeof(message),
+    "[ReaNuage] fx-chain strip=%d count=%d selectedFX=%d\\n",
+    slot+1,count,detected);
+  OutputDebugStringA(message);
+  if(file)std::fputs(message,file);
+  for(int fx=0;fx<count;++fx){
+    char name[256]{};
+    const bool valid=apiFXGetName(tr,fx,name,sizeof(name));
+    std::snprintf(message,sizeof(message),
+      "[ReaNuage] fx-chain index=%d slot=%d %s name=%s\\n",
+      fx,fx+1,fx==detected?"[MATCH]":"       ",
+      valid?name:"<name unavailable>");
+    OutputDebugStringA(message);
+    if(file)std::fputs(message,file);
+  }
+  if(file)std::fclose(file);
+}
+static void observePanInstance(int slot,MediaTrack* tr,int fx){
+  if(slot<0||slot>=16)return;
+  PanSeen &seen=g_panSeen[slot];
+  if(seen.track!=tr||seen.fx!=fx){
+    seen={};
+    seen.track=tr;
+    seen.fx=fx;
+    seen.firstSeen=GetTickCount();
+    if(tr&&fx>=0&&apiFXNormalized){
+      seen.lastLR=apiFXNormalized(tr,fx,3);
+      seen.lastFR=apiFXNormalized(tr,fx,4);
+      seen.lastBT=apiFXNormalized(tr,fx,5);
+      seen.useInitialVisualPose=
+        std::fabs(seen.lastLR-0.5)<0.0001&&
+        std::fabs(seen.lastFR-0.5)<0.0001&&
+        std::fabs(seen.lastBT-0.5)<0.0001;
+      logPanSample(slot,tr,fx,"detected");
+      logPanFXChain(slot,tr,fx);
+    }
+    return;
+  }
+  if(!tr||fx<0||!apiFXNormalized)return;
+  const DWORD elapsed=GetTickCount()-seen.firstSeen;
+  const double lr=apiFXNormalized(tr,fx,3);
+  const double fr=apiFXNormalized(tr,fx,4);
+  const double bt=apiFXNormalized(tr,fx,5);
+  const bool changed=std::fabs(lr-seen.lastLR)>0.0001||
+                     std::fabs(fr-seen.lastFR)>0.0001||
+                     std::fabs(bt-seen.lastBT)>0.0001;
+  if(changed){
+    seen.lastLR=lr;
+    seen.lastFR=fr;
+    seen.lastBT=bt;
+    seen.useInitialVisualPose=false;
+    if(elapsed<=1500)logPanSample(slot,tr,fx,"changed");
+  }
+  if(elapsed>1500)return;
+  const int stage=elapsed>=1000?2:elapsed>=250?1:0;
+  if(stage>seen.lastStage&&stage>0){
+    seen.lastStage=stage;
+    logPanSample(slot,tr,fx,stage==1?"250ms":"1000ms");
+  }
+}
+// Resolve optional Fairlight pan functions by their actual exposed REAPER
+// parameter names. Never assume numerical indices for Divergence, Rotation,
+// Pan Defeat or Divergence Mode; they vary across panner versions.
+static int panParamByName(MediaTrack* track,int fx,const char* fragment){
+  if(!track||fx<0||!apiFXNumParams||!apiFXName)return -1;
+  std::string needle(fragment);
+  for(char &ch:needle)ch=(char)std::tolower((unsigned char)ch);
+  const int count=apiFXNumParams(track,fx);
+  for(int i=0;i<count;++i){
+    char name[256]{};
+    if(!apiFXName(track,fx,i,name,sizeof(name)))continue;
+    std::string low(name);
+    for(char &ch:low)ch=(char)std::tolower((unsigned char)ch);
+    if(low.find(needle)!=std::string::npos)return i;
+  }
+  return -1;
+}
+static int inlinePanAltParam(MediaTrack* t,int fx){
+  if(g_panPage==0){
+    // Don't accidentally pick the similarly named Divergence Mode switch.
+    if(!t||fx<0||!apiFXName||!apiFXNumParams)return -1;
+    for(int i=0;i<apiFXNumParams(t,fx);++i){
+      char name[256]{};
+      if(!apiFXName(t,fx,i,name,sizeof(name)))continue;
+      std::string low(name);
+      for(char &ch:low)ch=(char)std::tolower((unsigned char)ch);
+      if(low.find("diverg")!=std::string::npos&&
+         low.find("mode")==std::string::npos)return i;
+    }
+    return -1;
+  }
+  if(g_panPage==1)return panParamByName(t,fx,"rotat");
+  return -1;  // no alternate assignment on extra immersive pages
+}
+static int inlinePanSwitchParam(MediaTrack* t,int fx){
+  if(g_panPage!=0)return -1; // Fairlight Dual Controller switch 2 is empty
+  return panParamByName(t,fx,isAltHeld()?"divergence mode":"pan defeat");
+}
+static const char* inlinePanAltTitle(){
+  return g_panPage==0?"DIVERGE":g_panPage==1?"ROTATE":"";
+}
+static Param inlinePanParam(MediaTrack* track,int fx,int param,const char* title){
+  if(fx<0||param<0||!apiFXNumParams||!apiFXNormalized||
+     param>=apiFXNumParams(track,fx))return {title,"--",0.5};
+  char value[256]{};
+  if(apiFXFormatted)apiFXFormatted(track,fx,param,value,sizeof(value));
+  return {title,value[0]?value:"--",clamp01(apiFXNormalized(track,fx,param))};
+}
+static Param getInlinePan(MediaTrack* track){
+  const int fx=surroundPanFX(track);
+  if(fx<0)return {"PAN OFF","--",0.5};
+  const int normal=inlinePanBaseParam();
+  const int alternate=inlinePanAltParam(track,fx);
+  if(isAltHeld()&&alternate>=0)
+    return inlinePanParam(track,fx,alternate,inlinePanAltTitle());
+  return inlinePanParam(track,fx,isAltHeld()&&g_panPage<2?-1:normal,
+                        isAltHeld()&&g_panPage<2?inlinePanAltTitle():activePanTitle());
+}
+// Dream II AIR EQ VST3, based on the supplied exact 33-parameter order.
+// Each original Fairlight Dual Controller EQ page becomes two inline pages:
+// A: band gain / Q, press band-in / shape (plugin bands 2..5)
+// B: band frequency / EQ output gain, press unavailable range / global EQ-in
+static int airEQFX(MediaTrack* tr){
+  if(!tr||!apiFXCount||!apiFXGetName)return -1;
+  const int count=apiFXCount(tr);
+  for(int i=0;i<count;++i){
+    char name[256]{};
+    if(!apiFXGetName(tr,i,name,sizeof(name)))continue;
+    std::string low(name);
+    for(char &ch:low)ch=(char)std::tolower((unsigned char)ch);
+    if(low.find("dream ii air eq")!=std::string::npos)return i;
+  }
+  return -1;
+}
+static int eqBand(){return g_eqPage/2;}
+static bool eqSecondControl(){return (g_eqPage&1)!=0;}
+static int eqNormalIndex(){
+  const int base=(eqBand()+1)*5; // plugin bands 2..5; 1 and 6 are filters
+  return eqSecondControl()?base:base+1; // Frequency or Gain
+}
+static int eqAltIndex(){
+  return eqSecondControl()?30:(eqBand()+1)*5+2; // EQ Output Gain or band Q
+}
+static int eqSwitchIndex(){
+  return eqSecondControl()?(isAltHeld()?31:-1):
+    (eqBand()+1)*5+(isAltHeld()?4:3); // range absent in AIR EQ
+}
+static const char* eqNormalTitle(){return eqSecondControl()?"FREQ":"GAIN";}
+static const char* eqAltTitle(){return eqSecondControl()?"EQ LVL":"Q";}
+static const char* eqSwitchTitle(){
+  if(eqSecondControl())return isAltHeld()?"EQ IN":"RANGE";
+  return isAltHeld()?"SHAPE":"BAND IN";
+}
+static Param getInlineEQ(MediaTrack* tr){
+  const int fx=airEQFX(tr);
+  if(fx<0)return {"EQ OFF","--",0.5};
+  return inlinePanParam(tr,fx,isAltHeld()?eqAltIndex():eqNormalIndex(),
+                        isAltHeld()?eqAltTitle():eqNormalTitle());
+}
+// Read discrete plugin stepping rather than assuming the number of EQ shapes.
+using TrackFX_GetParam_t=double (*)(MediaTrack*,int,int,double*,double*);
+using TrackFX_GetParameterStepSizes_t=bool (*)(MediaTrack*,int,int,double*,double*,double*,bool*);
+static TrackFX_GetParam_t apiFXParam{};
+static TrackFX_GetParameterStepSizes_t apiFXSteps{};
+static void pressInlineEQ(MediaTrack* tr){
+  const int fx=airEQFX(tr);
+  const int param=eqSwitchIndex();
+  if(fx<0||param<0||!apiFXNormalized||!apiFXSetNormalized)return;
+  const double current=clamp01(apiFXNormalized(tr,fx,param));
+  // EQ-In / Band-In are binary, while Shape is a stepped enum.
+  if(param==31||param%5==3){
+    apiFXSetNormalized(tr,fx,param,current>=0.5?0.0:1.0);
+    return;
+  }
+  // Four AIR EQ parametric shapes: Bell, Low Shelf, High Shelf, Notch.
+  // The custom VST3 currently exposes these as a four-position enum.
+  // Query its native discrete step when available, falling back to 1/3
+  // normalized increments (not the previous no-op for missing step info).
+  double normStep=1.0/3.0;
+  double lo=0.0,hi=1.0,step=0.0,fineStep=0.0,coarseStep=0.0;
+  bool toggle=false;
+  if(apiFXParam&&apiFXSteps&&
+     apiFXSteps(tr,fx,param,&step,&fineStep,&coarseStep,&toggle)&&
+     step>0.0){
+    apiFXParam(tr,fx,param,&lo,&hi);
+    if(hi>lo)normStep=step/(hi-lo);
+  }
+  if(!(normStep>0.0&&normStep<=1.0))normStep=1.0/3.0;
+  // Quantize to the discrete shape positions and wrap to Bell.
+  const int positions=std::max(2,(int)std::lround(1.0/normStep)+1);
+  const int currentPosition=std::clamp((int)std::lround(current*(positions-1)),0,positions-1);
+  const int nextPosition=(currentPosition+1)%positions;
+  apiFXSetNormalized(tr,fx,param,(double)nextPosition/(positions-1));
+}
+
+struct AirEQCoeffs {double b0=1,b1=0,b2=0,a1=0,a2=0;};
+struct AirEQSettings {double hz=1000,gain=0,q=0.9;int shape=0;bool enabled=false;};
+// Coefficients copied mathematically from the custom Dream II AIR EQ
+// Source__EQCore.h (RBJ biquads, including the same shelving alpha).
+static AirEQCoeffs airEQDesign(const AirEQSettings& p,int band,double sr){
+  if(!p.enabled||sr<=0)return {};
+  // highPass, lowPass, lowShelf, bell, highShelf, notch.
+  const int type=band==0?(p.shape==0?0:2):
+    band==5?(p.shape==0?1:4):
+    p.shape==0?3:p.shape==1?2:p.shape==2?4:5;
+  if((type==2||type==3||type==4)&&std::fabs(p.gain)<1e-9)return {};
+  const double freq=std::clamp(p.hz,10.0,sr*0.475);
+  constexpr double pi=3.14159265358979323846;
+  const double w=2*pi*freq/sr,cs=std::cos(w),sn=std::sin(w);
+  const double A=std::pow(10.0,p.gain/40.0);
+  const double alpha=sn/(2*std::clamp(p.q,0.15,18.0));
+  double b0=1,b1=0,b2=0,a0=1,a1=0,a2=0;
+  switch(type){
+    case 3:
+      b0=1+alpha*A;b1=-2*cs;b2=1-alpha*A;
+      a0=1+alpha/A;a1=-2*cs;a2=1-alpha/A;break;
+    case 5:
+      b0=1;b1=-2*cs;b2=1;
+      a0=1+alpha;a1=-2*cs;a2=1-alpha;break;
+    case 0:
+    case 1:{
+      const double bw=sn/(2*0.7071067811865476);
+      if(type==0){b0=(1+cs)*0.5;b1=-(1+cs);b2=b0;}
+      else{b0=(1-cs)*0.5;b1=1-cs;b2=b0;}
+      a0=1+bw;a1=-2*cs;a2=1-bw;break;
+    }
+    case 2:
+    case 4:{
+      const double t=2*std::sqrt(A)*sn/std::sqrt(2.0);
+      if(type==2){
+        b0=A*((A+1)-(A-1)*cs+t);
+        b1=2*A*((A-1)-(A+1)*cs);
+        b2=A*((A+1)-(A-1)*cs-t);
+        a0=(A+1)+(A-1)*cs+t;
+        a1=-2*((A-1)+(A+1)*cs);
+        a2=(A+1)+(A-1)*cs-t;
+      }else{
+        b0=A*((A+1)+(A-1)*cs+t);
+        b1=-2*A*((A-1)+(A+1)*cs);
+        b2=A*((A+1)+(A-1)*cs-t);
+        a0=(A+1)-(A-1)*cs+t;
+        a1=2*((A-1)-(A+1)*cs);
+        a2=(A+1)-(A-1)*cs-t;
+      }
+      break;
+    }
+  }
+  return {b0/a0,b1/a0,b2/a0,a1/a0,a2/a0};
+}
+static double airEQMagnitudeDb(const AirEQCoeffs& c,double hz,double sr){
+  constexpr double pi=3.14159265358979323846;
+  const double w=2*pi*std::clamp(hz,0.0,sr*0.49)/sr;
+  const std::complex<double> z=std::polar(1.0,-w),z2=z*z;
+  const auto num=c.b0+c.b1*z+c.b2*z2;
+  const auto den=1.0+c.a1*z+c.a2*z2;
+  const double mag=std::abs(num)/std::max(1e-20,std::abs(den));
+  return 20*std::log10(std::max(1e-12,mag));
+}
+using GetAudioDeviceInfo_t=bool (*)(const char*,char*,int);
+static GetAudioDeviceInfo_t apiAudioDeviceInfo{};
+static double airEQSampleRate(){
+  char value[64]{};
+  if(apiAudioDeviceInfo&&apiAudioDeviceInfo("SRATE",value,sizeof(value))){
+    const double sr=std::atof(value);
+    if(sr>=8000&&sr<=768000)return sr;
+  }
+  return 48000.0;
+}
+
+struct AIRBandIndex {int freq=-1,gain=-1,q=-1,in=-1,shape=-1;};
+struct AIRParameterMap {
+  MediaTrack* track=nullptr;
+  int fx=-1,fxCount=-1,paramCount=-1;
+  AIRBandIndex bands[6]{};
+  int output=-1,globalIn=-1;
+};
+static std::map<MediaTrack*,AIRParameterMap> g_airEQMaps;
+static int airEQNameIndex(MediaTrack* tr,int fx,const std::string& wanted){
+  if(!apiFXName||!apiFXNumParams)return -1;
+  const int count=apiFXNumParams(tr,fx);
+  for(int i=0;i<count;++i){
+    char name[256]{};
+    if(apiFXName(tr,fx,i,name,sizeof(name))&&wanted==name)return i;
+  }
+  return -1;
+}
+static AIRParameterMap& airEQMap(MediaTrack* tr,int fx){
+  auto& m=g_airEQMaps[tr];
+  const int count=apiFXNumParams?apiFXNumParams(tr,fx):0;
+  const int totalFX=apiFXCount?apiFXCount(tr):0;
+  bool valid=m.track==tr&&m.fx==fx&&m.fxCount==totalFX&&m.paramCount==count;
+  // Check stable parameter identity to detect FX replacement without
+  // incorrectly reusing cached indices for the same MediaTrack pointer.
+  if(valid&&m.bands[0].freq>=0&&apiFXName){
+    char name[256]{};
+    valid=apiFXName(tr,fx,m.bands[0].freq,name,sizeof(name))&&
+      std::strcmp(name,"Band 1 Frequency")==0;
+  }
+  if(valid)return m;
+  m=AIRParameterMap{};
+  m.track=tr;m.fx=fx;m.fxCount=totalFX;m.paramCount=count;
+  for(int band=0;band<6;++band){
+    const std::string prefix="Band "+std::to_string(band+1)+" ";
+    AIRBandIndex& b=m.bands[band];
+    b.freq=airEQNameIndex(tr,fx,prefix+"Frequency");
+    b.gain=airEQNameIndex(tr,fx,prefix+"Gain");
+    b.q=airEQNameIndex(tr,fx,prefix+"Q");
+    b.in=airEQNameIndex(tr,fx,prefix+"In");
+    b.shape=airEQNameIndex(tr,fx,prefix+(band==0||band==5?"Filter Type":"Shape"));
+  }
+  m.output=airEQNameIndex(tr,fx,"EQ Output Gain");
+  m.globalIn=airEQNameIndex(tr,fx,"EQ In");
+  return m;
+}
+// In REAPER, many VST3 host parameters are exposed on a normalized
+// 0..1 scale even when JUCE's internal parameter value is in Hz/dB/Q.
+// Decode the exact six-band AIR EQ parameter ranges and shape choices,
+// using the plugin's formatted value where possible.
+static double airEQRaw(MediaTrack* tr,int fx,int param,double fallback){
+  if(param<0||!apiFXParam)return fallback;
+  double minVal=0,maxVal=1;
+  const double raw=apiFXParam(tr,fx,param,&minVal,&maxVal);
+  if(!std::isfinite(raw))return fallback;
+  // Read the exact parameter name so every conversion follows the
+  // original JUCE processor definition rather than an arbitrary index.
+  char name[256]{};
+  if(!apiFXName||!apiFXName(tr,fx,param,name,sizeof(name)))return raw;
+  const std::string title(name);
+  const bool isFrequency=title.find("Frequency")!=std::string::npos;
+  const bool isGain=title.find("Gain")!=std::string::npos;
+  const bool isQ=title.size()>=2&&title.compare(title.size()-2,2," Q")==0;
+  const bool isShape=title.find("Shape")!=std::string::npos||
+                     title.find("Filter Type")!=std::string::npos;
+  const bool normalized=minVal>=-0.0001&&maxVal<=1.0001;
+  if(!normalized)return raw;
+  const double v=clamp01(raw);
+  if(isFrequency||isGain||isQ){
+    // The VST3 formatted value is generated by JUCE from its real units.
+    // This is preferred over duplicating the plugin's skew/step logic.
+    if(apiFXFormatted){
+      char formatted[128]{};
+      if(apiFXFormatted(tr,fx,param,formatted,sizeof(formatted))&&formatted[0]){
+        char* end=nullptr;
+        const double display=std::strtod(formatted,&end);
+        if(end!=formatted&&std::isfinite(display)){
+          const std::string suffix(end);
+          if(isFrequency){
+            if(suffix.find("kHz")!=std::string::npos||
+               suffix.find("KHz")!=std::string::npos)
+              return display*1000.0;
+            return display; // Hz
+          }
+          return display; // dB or Q
+        }
+      }
+    }
+    // Fallback to the documented JUCE NormalisableRange values.
+    if(isFrequency){
+      const double skew=std::log(0.5)/
+                         std::log((1000.0-10.0)/(22000.0-10.0));
+      return 10.0+21990.0*std::pow(v,1.0/skew);
+    }
+    if(isQ){
+      return 0.3+9.7*std::pow(v,1.0/0.36);
+    }
+    return title=="EQ Output Gain"?-12.0+24.0*v:-18.0+36.0*v;
+  }
+  if(isShape){
+    const bool filter=title.find("Filter Type")!=std::string::npos;
+    return std::lround(v*(filter?1.0:3.0));
+  }
+  return v;
+}
+static void paintAIRGraph(HDC dc,MediaTrack* tr,int x,int y,int w,int h){
+  if(!tr||w<8||h<8)return;
+  const int fx=airEQFX(tr);
+  if(fx<0||!apiFXParam||!apiFXNumParams||!apiFXName){
+    label(dc,"NO EQ",x,y,w,h,11,rgb(105,124,134),true);
+    return;
+  }
+  AIRParameterMap& m=airEQMap(tr,fx);
+  if(m.globalIn<0||m.output<0||m.bands[0].freq<0){
+    label(dc,"EQ MAP?",x,y,w,h,11,rgb(234,151,92),true);
+    return;
+  }
+  const bool globalIn=airEQRaw(tr,fx,m.globalIn,1)>=0.5;
+  const double output=airEQRaw(tr,fx,m.output,0);
+  const double sr=airEQSampleRate();
+  std::array<AirEQCoeffs,6> coeffs{};
+  for(int band=0;band<6;++band){
+    const auto& b=m.bands[band];
+    AirEQSettings p{};
+    p.hz=airEQRaw(tr,fx,b.freq,1000);
+    p.gain=airEQRaw(tr,fx,b.gain,0);
+    p.q=airEQRaw(tr,fx,b.q,0.9);
+    p.enabled=globalIn&&airEQRaw(tr,fx,b.in,1)>=0.5;
+    p.shape=(int)std::lround(airEQRaw(tr,fx,b.shape,0));
+    coeffs[(size_t)band]=airEQDesign(p,band,sr);
+  }
+  // A compact diagnostic pulse for confirming physical parameter values
+  // rather than silently assuming normalized VST3 values.
+  static DWORD lastDebug=0;
+  const DWORD now=GetTickCount();
+  if(now-lastDebug>=2000){
+    lastDebug=now;
+    const auto& b=m.bands[1];
+    char logLine[512]{};
+    std::snprintf(logLine,sizeof(logLine),
+      "[EVO EQ graph] fx=%d params=%d SR=%.0f EQIn=%d output=%.2f "
+      "B2 idx=%d/%d/%d/%d/%d Hz=%.2f dB=%.2f Q=%.3f Shape=%.0f In=%.0f\\n",
+      fx,m.paramCount,sr,globalIn?1:0,output,
+      b.freq,b.gain,b.q,b.in,b.shape,
+      airEQRaw(tr,fx,b.freq,0),airEQRaw(tr,fx,b.gain,0),
+      airEQRaw(tr,fx,b.q,0),airEQRaw(tr,fx,b.shape,0),
+      airEQRaw(tr,fx,b.in,0));
+    OutputDebugStringA(logLine);
+  }
+  const int insetX=std::max(3,w/18),insetY=std::max(3,h/12);
+  const int left=x+insetX,right=x+w-insetX;
+  const int top=y+insetY,bottom=y+h-insetY;
+  if(right<=left||bottom<=top)return;
+  const int mid=(top+bottom)/2;
+  line(dc,left,mid,right,mid,rgb(58,65,54));
+  POINT pts[256]{};
+  const int n=std::min(256,right-left+1);
+  const double logRange=std::log(2200.0);
+  for(int i=0;i<n;++i){
+    const double t=(double)i/(n-1);
+    const double hz=10.0*std::exp(logRange*t);
+    double db=globalIn?output:0.0;
+    for(const auto& c:coeffs)db+=airEQMagnitudeDb(c,hz,sr);
+    db=std::clamp(db,-24.0,24.0);
+    pts[i]={left+(int)std::lround((right-left)*t),
+            mid-(int)std::lround(db*(bottom-top)/48.0)};
+  }
+  const auto old=SelectObject(dc,cachedPen(rgb(238,220,89),2));
+  Polyline(dc,pts,n);
+  SelectObject(dc,old);
+}
+// Original Fairlight Dual Controller Filters page: LP then HP.
+// Our 6-band AIR EQ implements LP on band 6, HP on band 1.
+// One encoder/switch pair per inline page; ALT switches to shelf gain/type.
+static int filterBand(){return g_eqPage==0?5:0;}
+static const char* filterName(){return g_eqPage==0?"LP":"HP";}
+static int filterParam(MediaTrack* tr,int fx,bool alternate,bool switchParam){
+  if(fx<0||!apiFXName||!apiFXNumParams)return -1;
+  const AIRBandIndex& b=airEQMap(tr,fx).bands[filterBand()];
+  if(switchParam)return alternate?b.shape:b.in;
+  return alternate?b.gain:b.freq;
+}
+static Param getInlineFilter(MediaTrack* tr){
+  const int fx=airEQFX(tr);
+  if(fx<0)return {"FILT OFF","--",0.5};
+  return inlinePanParam(tr,fx,filterParam(tr,fx,isAltHeld(),false),
+                        isAltHeld()?"GAIN":"FREQ");
+}
+static void pressInlineFilter(MediaTrack* tr){
+  const int fx=airEQFX(tr);
+  if(fx<0||!apiFXNormalized||!apiFXSetNormalized)return;
+  const int param=filterParam(tr,fx,isAltHeld(),true);
+  if(param<0)return;
+  const double now=clamp01(apiFXNormalized(tr,fx,param));
+  // Both Band In and HP/LP Filter Type are two-state parameters.
+  apiFXSetNormalized(tr,fx,param,now>=0.5?0.0:1.0);
+}
+// MCU SEND (0x29): six inline pages for 12 native REAPER sends.
+// Pages 1/2 select Aux 1/2, ALT selects Aux 3/4; repeat for 5..12.
+// ALT+SEND assigns pan and pre/post to the same six pages.
+static int auxSendIndex(){
+  return (g_auxPage/2)*4+(g_auxPage%2)+(isAltHeld()?2:0);
+}
+static bool auxSendValid(MediaTrack* tr,int index){
+  return tr&&apiSendCount&&apiSendValue&&index>=0&&index<apiSendCount(tr,0);
+}
+// P_DESTTRACK is a MediaTrack* returned by GetSetTrackSendInfo, not
+// a floating point send parameter. Never reinterpret a double as a pointer.
+static std::string auxDestinationName(MediaTrack* source,int send){
+  if(!auxSendValid(source,send))return "UNASSIGNED";
+  MediaTrack* destination=apiGetSetSendInfo?
+    reinterpret_cast<MediaTrack*>(apiGetSetSendInfo(source,0,send,"P_DESTTRACK",nullptr)):
+    nullptr;
+  if(!destination)return "AUX "+std::to_string(send+1);
+  if(isSurfaceMaster(destination))return "MASTER";
+  char name[256]{};
+  if(apiGetTrackName&&apiGetTrackName(destination,name,sizeof(name))&&name[0])
+    return std::string(name);
+  return "TRACK "+std::to_string(send+1);
+}
+static std::string auxLevelText(MediaTrack* tr,int send){
+  if(!auxSendValid(tr,send))return "-- dB";
+  const double volume=std::max(0.0,apiSendValue(tr,0,send,"D_VOL"));
+  if(volume<=0.0)return "-inf dB";
+  char text[32]{};
+  std::snprintf(text,sizeof(text),"%+.1f dB",20*std::log10(volume));
+  return text;
+}
+static double auxValue(MediaTrack* tr,int index,const char* key,double fallback){
+  return auxSendValid(tr,index)?apiSendValue(tr,0,index,key):fallback;
+}
+static Param getInlineAux(MediaTrack* tr){
+  const int send=auxSendIndex();
+  if(!auxSendValid(tr,send))return {"AUX "+std::to_string(send+1),"--",0.5};
+  const bool pan=g_auxPanMode;
+  if(pan){
+    const double v=std::clamp(auxValue(tr,send,"D_PAN",0.),-1.0,1.0);
+    char buffer[32]{};
+    std::snprintf(buffer,sizeof(buffer),"%s%.0f",
+      v<0?"L":v>0?"R":"C",std::abs(v)*100.0);
+    return {"A"+std::to_string(send+1)+" PAN",buffer,(v+1.)*0.5};
+  }
+  const double volume=std::max(0.0,auxValue(tr,send,"D_VOL",1.0));
+  char buffer[32]{};
+  if(volume<=0)std::snprintf(buffer,sizeof(buffer),"-inf");
+  else std::snprintf(buffer,sizeof(buffer),"%+.1f",20*std::log10(volume));
+  // 0 dB near three quarters of the knob travel; encoder works in dB.
+  const double db=volume<=0?-90.0:20*std::log10(volume);
+  return {"A"+std::to_string(send+1)+" LVL",buffer,
+          std::clamp((db+90.0)/102.0,0.0,1.0)};
+}
+static void changeAuxEncoder(MediaTrack* tr,int ticks){
+  const int send=auxSendIndex();
+  if(!ticks||!auxSendValid(tr,send)||!apiSetSendValue)return;
+  if(g_auxPanMode){
+    const double pan=auxValue(tr,send,"D_PAN",0.);
+    apiSetSendValue(tr,0,send,"D_PAN",std::clamp(pan+ticks*0.02,-1.0,1.0));
+  }else{
+    const double vol=std::max(0.0,auxValue(tr,send,"D_VOL",1.0));
+    const double db=vol<=0?-90.0:20.0*std::log10(vol);
+    const double next=std::clamp(db+ticks*0.5,-90.0,12.0);
+    apiSetSendValue(tr,0,send,"D_VOL",
+      next<=-90.0?0.0:std::pow(10.0,next/20.0));
+  }
+}
+static void pressInlineAux(MediaTrack* tr){
+  const int send=auxSendIndex();
+  if(!auxSendValid(tr,send)||!apiSetSendValue)return;
+  if(g_auxPanMode){
+    // REAPER: 0 = post-fader, 2 = post-FX / pre-fader.
+    const int mode=(int)std::lround(auxValue(tr,send,"I_SENDMODE",0));
+    apiSetSendValue(tr,0,send,"I_SENDMODE",mode==2?0.0:2.0);
+  }else{
+    const bool muted=auxValue(tr,send,"B_MUTE",0)>=0.5;
+    apiSetSendValue(tr,0,send,"B_MUTE",muted?0.0:1.0);
+  }
+}
+// Nuage v0.1: theme-driven GDI renderer, no external artwork.
+static COLORREF themeColor(const char* key,COLORREF fallback){
+  int c=apiThemeColor?apiThemeColor(key,0):-1;
+  return c<0?fallback:(COLORREF)(c&0xffffff);
+}
+static COLORREF shade(COLORREF c,int d){
+  return rgb(std::clamp((int)GetRValue(c)+d,0,255),std::clamp((int)GetGValue(c)+d,0,255),std::clamp((int)GetBValue(c)+d,0,255));
+}
+static COLORREF contrastInk(COLORREF c){
+  return 299*GetRValue(c)+587*GetGValue(c)+114*GetBValue(c)>145000?rgb(18,22,25):rgb(235,239,242);
+}
+static double nuageMeterDepth(double db){return 1.0-clamp01((db+60.0)/63.0);}
+static void paintPanel(HDC dc,HWND hwnd,int panel){
+  RECT bounds{};GetClientRect(hwnd,&bounds);
+  const int width=std::max(1,(int)bounds.right),height=std::max(1,(int)bounds.bottom);
+  auto Y=[height](int y){return (int)std::lround(y*height/768.0);};
+  auto font=[&](int px){return std::max(8,Y(px));};
+  const COLORREF base=themeColor("col_main_bg2",rgb(52,57,63));
+  const COLORREF ink=themeColor("col_main_text2",contrastInk(base));
+  const COLORREF edge=shade(base,-20),recess=shade(base,-28),header=shade(base,12),orange=rgb(220,132,35);
+  static COLORREF prevBase=CLR_INVALID,prevInk=CLR_INVALID;
+  if(base!=prevBase||ink!=prevInk){releaseDrawObjects();prevBase=base;prevInk=ink;}
+  const int overview=Y(28),names=Y(386),meters=Y(412),encoder=Y(690);
+  rect(dc,0,0,width,height,base);
+  rect(dc,0,0,width,overview,recess);
+  const int total=surfaceTrackCount(),groups=std::min(total,std::max(1,width/4));
+  for(int k=0;k<groups;++k){
+    const int first=k*total/groups,last=(k+1)*total/groups;
+    const int a=k*width/groups,b=(k+1)*width/groups;
+    const bool inBank=last>g_bank+panel*8&&first<g_bank+panel*8+8;
+    rect(dc,a+1,Y(3),std::max(1,b-a-2),std::max(1,overview-Y(6)),inBank?shade(base,35):header);
+    MediaTrack* t=trackAt(first);
+    const double peak=t&&apiGetTrackUIPeak?apiGetTrackUIPeak(t,0):0.0;
+    const int h=(int)std::lround((overview-Y(8))*(1.0-nuageMeterDepth(ampDB(peak))));
+    if(h>0)rect(dc,a+1,overview-Y(4)-h,std::max(1,b-a-2),h,orange);
+  }
+  const char* rackNames[]={"Routing","Pre","Inserts","EQ","Strip","Sends","Cues","Quick"};
+  MediaTrack* focus=focusedTrack();
+  for(int i=0;i<8;++i){
+    const int x=i*width/8,right=(i+1)*width/8,w=right-x,index=g_bank+panel*8+i;
+    MediaTrack* tr=trackAt(index);
+    const bool selected=tr&&apiGetVal&&apiGetVal(tr,"I_SELECTED")>0.5;
+    rect(dc,x+1,overview,w-2,height-overview,selected?shade(base,18):shade(base,i%2?-4:0));
+    for(int r=0;r<8;++r){
+      const int top=overview+Y(3+r*20);
+      rect(dc,x+3,top,w-6,Y(18),header);
+      label(dc,rackNames[r],x+12,top,w-16,Y(18),font(11),ink);
+    }
+    const int native=tr&&apiGetTrackColor?apiGetTrackColor(tr):0;
+    const COLORREF trackCol=native?(COLORREF)(native&0xffffff):shade(base,25);
+    rect(dc,x+2,names,w-4,std::max(1,meters-names-Y(2)),tr?trackCol:header);
+    if(tr)label(dc,trackName(tr,index),x+6,names,w-12,meters-names,font(12),contrastInk(trackCol),false,true);
+    const int graphSide=std::max(10,std::min(w-14,Y(88))),gx=x+(w-graphSide)/2,gy=meters+Y(5);
+    rect(dc,gx,gy,graphSide,graphSide,recess);
+    for(int j=1;j<5;++j){
+      const int d=j*graphSide/5;
+      line(dc,gx+d,gy,gx+d,gy+graphSide,shade(base,-8));
+      line(dc,gx,gy+d,gx+graphSide,gy+d,shade(base,-8));
+    }
+    const int mTop=gy+graphSide+Y(12),mBottom=encoder-Y(25),mH=std::max(1,mBottom-mTop);
+    if(tr){
+      const int panFX=surroundPanFX(tr);
+      double lr=apiGetVal?clamp01((apiGetVal(tr,"D_PAN")+1.0)*0.5):0.5,fr=0.5;
+      if(panFX>=0&&apiFXNumParams&&apiFXNormalized&&apiFXNumParams(tr,panFX)>4){
+        lr=1.0-clamp01(apiFXNormalized(tr,panFX,3));fr=1.0-clamp01(apiFXNormalized(tr,panFX,4));
+      }
+      const int dotX=gx+3+(int)std::lround(lr*std::max(0,graphSide-6)),dotY=gy+3+(int)std::lround(fr*std::max(0,graphSide-6));
+      rect(dc,dotX-2,dotY-2,5,5,contrastInk(recess));
+      const int ch=channelCount(tr),meterArea=std::max(1,w*2/3-25),step=std::max(1,std::min(10,meterArea/ch)),barW=std::max(1,step-1),left=x+24;
+      for(int c=0;c<ch;++c){
+        const int bx=left+c*step;
+        rect(dc,bx,mTop,barW,mH,recess);
+        const double peak=apiGetTrackUIPeak?apiGetTrackUIPeak(tr,c):0.0;
+        const int h=(int)std::lround(mH*(1.0-nuageMeterDepth(ampDB(peak))));
+        if(h>0)rect(dc,bx,mTop+mH-h,barW,h,orange);
+      }
+      static constexpr int ticks[]={3,0,-12,-24,-36,-48,-60};
+      for(int db:ticks){
+        const int yy=mTop+(int)std::lround(mH*nuageMeterDepth(db));
+        label(dc,(db>0?"+":"")+std::to_string(db),x+2,yy-Y(6),20,Y(12),font(9),ink,true);
+      }
+      const double vol=apiGetVal?apiGetVal(tr,"D_VOL"):1.0,db=ampDB(vol);
+      const double faderPos=vol<=0?0.0:apiDB2Slider?clamp01(apiDB2Slider(db)/1000.0):clamp01((db+72.0)/84.0);
+      const int fx=x+w-14,fy=mBottom-(int)std::lround(faderPos*mH);
+      rect(dc,fx,mTop,3,mH,recess);
+      rect(dc,fx-6,std::clamp(fy-Y(2),mTop,mBottom),15,std::max(2,Y(5)),shade(base,75));
+      char gain[24]{};
+      if(vol>0)std::snprintf(gain,sizeof(gain),"%+.1f dB",db);else std::snprintf(gain,sizeof(gain),"-inf dB");
+      label(dc,gain,x+3,mBottom+Y(3),w-6,Y(17),font(11),ink,true);
+    }
+    rect(dc,x+2,encoder,w-4,height-encoder-Y(3),header);
+    Param p{"","--",0.0};
+    if(g_focus)p=getFocusParam(focus,g_page*16+panel*8+i);
+    else if(tr){
+      if(g_auxMode)p=getInlineAux(tr);
+      else if(g_filterMode)p=getInlineFilter(tr);
+      else if(g_eqMode)p=getInlineEQ(tr);
+      else p=getInlinePan(tr);
+    }
+    const COLORREF accent=g_auxMode?rgb(58,119,88):(g_eqMode||g_filterMode)?rgb(78,145,79):rgb(129,61,65);
+    if(tr||g_focus){
+      rect(dc,x+5,encoder+Y(4),w-10,std::max(2,Y(4)),accent);
+      label(dc,p.title,x+5,encoder+Y(10),w-10,Y(20),font(12),ink,true,true);
+      const int bx=x+5,bw=w-10,by=encoder+Y(32),bh=Y(32);
+      rect(dc,bx,by,bw,bh,recess);
+      if(p.value!="--"){
+        const int fill=(int)std::lround(bw*clamp01(p.norm));
+        if(fill>0)rect(dc,bx,by,fill,bh,accent);
+      }
+      label(dc,p.value,bx,by,bw,bh,font(13),contrastInk(recess),true,true);
+    }
+    line(dc,x,overview,x,height,edge);
+  }
+  line(dc,0,names,width,names,edge);line(dc,0,meters,width,meters,edge);line(dc,0,encoder,width,encoder,edge);
+}
+// Explicit right-button dragging avoids depending on caption hit testing
+// for a borderless (WM_NCCALCSIZE) window.
+static bool g_dragging[2]{};
+static POINT g_dragOrigin[2]{};
+static RECT g_dragWindow[2]{};
+static void endILP2Drag(HWND hwnd){
+  const int panel=(int)GetWindowLongPtr(hwnd,GWLP_USERDATA);
+  if(panel<0||panel>=2)return;
+  if(g_dragging[panel]){
+    g_dragging[panel]=false;
+    if(GetCapture()==hwnd)ReleaseCapture();
+  }
+}
+static void toggleILP2Maximize(HWND hwnd){
+  ShowWindow(hwnd,IsZoomed(hwnd)?SW_RESTORE:SW_MAXIMIZE);
+}
+static LRESULT CALLBACK winProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
+  switch(msg){
+    case WM_CREATE:SetTimer(hwnd,1,50,nullptr);return 0;
+    case WM_TIMER:InvalidateRect(hwnd,nullptr,FALSE);return 0;
+    case WM_ERASEBKGND:return 1;
+    // Retain a true edge-to-edge client area with invisible sizing borders.
+    case WM_NCCALCSIZE:if(wp)return 0;break;
+    case WM_GETMINMAXINFO:{
+      const HMONITOR monitor=MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST);
+      MONITORINFO info{sizeof(info)};
+      if(GetMonitorInfoA(monitor,&info)){
+        auto *limits=reinterpret_cast<MINMAXINFO*>(lp);
+        limits->ptMaxPosition.x=info.rcWork.left-info.rcMonitor.left;
+        limits->ptMaxPosition.y=info.rcWork.top-info.rcMonitor.top;
+        limits->ptMaxSize.x=info.rcWork.right-info.rcWork.left;
+        limits->ptMaxSize.y=info.rcWork.bottom-info.rcWork.top;
+        limits->ptMinTrackSize.x=440;
+        limits->ptMinTrackSize.y=260;
+        return 0;
+      }
+      break;
+    }
+    case WM_NCHITTEST:{
+      if(IsZoomed(hwnd))return HTCLIENT;
+      RECT r{};GetWindowRect(hwnd,&r);
+      const int px=(int)(short)LOWORD(lp),py=(int)(short)HIWORD(lp);
+      const int grip=8;
+      const bool left=px<r.left+grip,right=px>=r.right-grip;
+      const bool top=py<r.top+grip,bottom=py>=r.bottom-grip;
+      if(top&&left)return HTTOPLEFT;
+      if(top&&right)return HTTOPRIGHT;
+      if(bottom&&left)return HTBOTTOMLEFT;
+      if(bottom&&right)return HTBOTTOMRIGHT;
+      if(left)return HTLEFT;
+      if(right)return HTRIGHT;
+      if(top)return HTTOP;
+      if(bottom)return HTBOTTOM;
+      return HTCLIENT;
+    }
+    case WM_RBUTTONDOWN:
+    case WM_NCRBUTTONDOWN:{
+      const int panel=(int)GetWindowLongPtr(hwnd,GWLP_USERDATA);
+      if(panel<0||panel>=2)return 0;
+      if(IsZoomed(hwnd))ShowWindow(hwnd,SW_RESTORE);
+      GetCursorPos(&g_dragOrigin[panel]);
+      GetWindowRect(hwnd,&g_dragWindow[panel]);
+      g_dragging[panel]=true;
+      SetCapture(hwnd);
+      return 0;
+    }
+    case WM_MOUSEMOVE:{
+      const int panel=(int)GetWindowLongPtr(hwnd,GWLP_USERDATA);
+      if(panel>=0&&panel<2&&g_dragging[panel]){
+        if(!(GetAsyncKeyState(VK_RBUTTON)&0x8000)){
+          endILP2Drag(hwnd);
+          return 0;
+        }
+        POINT current{};GetCursorPos(&current);
+        SetWindowPos(hwnd,nullptr,
+          g_dragWindow[panel].left+current.x-g_dragOrigin[panel].x,
+          g_dragWindow[panel].top+current.y-g_dragOrigin[panel].y,
+          0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
+        return 0;
+      }
+      break;
+    }
+    case WM_RBUTTONUP:
+    case WM_NCRBUTTONUP:
+    case WM_CAPTURECHANGED:
+      endILP2Drag(hwnd);
+      return 0;
+    case WM_LBUTTONDBLCLK:
+      toggleILP2Maximize(hwnd);
+      return 0;
+    case WM_SYSKEYDOWN:
+      if(wp==VK_RETURN&&(GetKeyState(VK_MENU)&0x8000)){
+        toggleILP2Maximize(hwnd);
+        return 0;
+      }
+      break;
+    case WM_PAINT:{PAINTSTRUCT ps{};HDC dc=BeginPaint(hwnd,&ps);RECT r{};GetClientRect(hwnd,&r);
+      int w=std::max(1,static_cast<int>(r.right)),h=std::max(1,static_cast<int>(r.bottom));
+      const int panel=(int)GetWindowLongPtr(hwnd,GWLP_USERDATA);
+      if(!g_frameDCs[panel]||g_frameW[panel]!=w||g_frameH[panel]!=h){
+        releaseFrameBuffer(panel);
+        g_frameDCs[panel]=CreateCompatibleDC(dc);
+        g_frameBuffers[panel]=CreateCompatibleBitmap(dc,w,h);
+        if(g_frameDCs[panel]&&g_frameBuffers[panel]){
+          g_frameOld[panel]=SelectObject(g_frameDCs[panel],g_frameBuffers[panel]);
+          g_frameW[panel]=w;g_frameH[panel]=h;
+        }
+      }
+      if(g_frameDCs[panel]&&g_frameBuffers[panel]){
+        paintPanel(g_frameDCs[panel],hwnd,panel);
+        BitBlt(dc,0,0,w,h,g_frameDCs[panel],0,0,SRCCOPY);
+      }
+      EndPaint(hwnd,&ps);return 0;}
+    case WM_KEYDOWN:{
+      int count=apiCountTracks?apiCountTracks(nullptr):0;
+      if(wp==VK_RIGHT)g_bank=std::min(std::max(0,count-1),g_bank+16);
+      else if(wp==VK_LEFT)g_bank=std::max(0,g_bank-16);
+      else if(wp==VK_UP)g_bank=std::max(0,g_bank-1);
+      else if(wp==VK_DOWN)g_bank=std::min(std::max(0,count-1),g_bank+1);
+      else if(wp=='F')g_focus=!g_focus;
+      else if(wp==VK_NEXT)g_page++;
+      else if(wp==VK_PRIOR)g_page=std::max(0,g_page-1);
+      else return DefWindowProc(hwnd,msg,wp,lp);
+      for(auto w:g_windows)if(w)InvalidateRect(w,nullptr,FALSE);
+      return 0;}
+    case WM_CLOSE:ShowWindow(hwnd,SW_HIDE);return 0;
+    case WM_DESTROY:KillTimer(hwnd,1);releaseFrameBuffer((int)GetWindowLongPtr(hwnd,GWLP_USERDATA));return 0;
+  }
+  return DefWindowProc(hwnd,msg,wp,lp);
+}
+// Persist the two independent ILP2 displays in their own INI file.
+// WINDOWPLACEMENT stores the normal (unmaximized) bounds as well as the
+// maximized state, so maximizing does not overwrite the preferred size.
+static std::string windowSettingsPath(){
+  char path[MAX_PATH]{};
+  GetModuleFileNameA(g_dll,path,MAX_PATH);
+  const std::string file(path);
+  const size_t slash=file.find_last_of("\\\\/");
+  return (slash==std::string::npos?std::string():file.substr(0,slash+1))+
+         "ReaNuage_Windows.ini";
+}
+static void saveWindowPositions(){
+  const std::string ini=windowSettingsPath();
+  for(int i=0;i<2;++i){
+    HWND hwnd=g_windows[i];
+    if(!hwnd||!IsWindow(hwnd))continue;
+    WINDOWPLACEMENT wp{};wp.length=sizeof(wp);
+    if(!GetWindowPlacement(hwnd,&wp))continue;
+    const RECT& r=wp.rcNormalPosition;
+    const std::string section="Window"+std::to_string(i+1);
+    auto setInt=[&](const char* key,int value){
+      const std::string v=std::to_string(value);
+      WritePrivateProfileStringA(section.c_str(),key,v.c_str(),ini.c_str());
+    };
+    setInt("Left",r.left);setInt("Top",r.top);
+    setInt("Right",r.right);setInt("Bottom",r.bottom);
+    setInt("Maximized",IsZoomed(hwnd)?1:0);
+  }
+}
+static bool restoreWindowPosition(HWND hwnd,int index){
+  const std::string ini=windowSettingsPath();
+  const std::string section="Window"+std::to_string(index+1);
+  const int missing=0x7fffffff;
+  const int l=GetPrivateProfileIntA(section.c_str(),"Left",missing,ini.c_str());
+  const int t=GetPrivateProfileIntA(section.c_str(),"Top",missing,ini.c_str());
+  const int r=GetPrivateProfileIntA(section.c_str(),"Right",missing,ini.c_str());
+  const int b=GetPrivateProfileIntA(section.c_str(),"Bottom",missing,ini.c_str());
+  if(l==missing||t==missing||r==missing||b==missing||
+     r-l<440||b-t<260||r-l>16000||b-t>16000)return false;
+  RECT saved{l,t,r,b};
+  // If a monitor was disconnected, fall back to the default layout rather
+  // than reopening a window somewhere off-screen.
+  if(!MonitorFromRect(&saved,MONITOR_DEFAULTTONULL))return false;
+  WINDOWPLACEMENT wp{};wp.length=sizeof(wp);
+  if(!GetWindowPlacement(hwnd,&wp))return false;
+  wp.flags=0;
+  wp.rcNormalPosition=saved;
+  wp.showCmd=GetPrivateProfileIntA(section.c_str(),"Maximized",0,ini.c_str())
+              ?SW_SHOWMAXIMIZED:SW_SHOWNORMAL;
+  return SetWindowPlacement(hwnd,&wp)!=FALSE;
+}
+static bool ensureWindows(){
+  static bool registered=false;
+  if(!registered){WNDCLASSA wc{};wc.lpfnWndProc=winProc;wc.hInstance=g_dll;
+    wc.lpszClassName="ReaNuageWindowV01";wc.style=CS_DBLCLKS;wc.hCursor=LoadCursor(nullptr,IDC_ARROW);
+    wc.hbrBackground=(HBRUSH)GetStockObject(BLACK_BRUSH);
+    if(!RegisterClassA(&wc)&&GetLastError()!=ERROR_CLASS_ALREADY_EXISTS)return false;
+    registered=true;
+  }
+  for(int i=0;i<2;i++){
+    if(g_windows[i])continue;
+    // Borderless yet movable, resizable, and maximizable via Windows styles.
+    g_windows[i]=CreateWindowExA(0,"ReaNuageWindowV01",
+      i==0?"ReaNuage - 1-8":"ReaNuage - 9-16",
+      WS_POPUP|WS_THICKFRAME|WS_MAXIMIZEBOX,
+      80+i*32,50+i*32,1366,768,
+      nullptr,nullptr,g_dll,nullptr);
+    if(!g_windows[i])return false;
+    SetWindowLongPtr(g_windows[i],GWLP_USERDATA,i);
+    restoreWindowPosition(g_windows[i],i);
+  }
+  return true;
+}
+static void closeWindows(){for(HWND &w:g_windows){if(w){DestroyWindow(w);w=nullptr;}}for(int i=0;i<2;++i)releaseFrameBuffer(i);clearArtCache();releaseDrawObjects();}
+// Hardware bank: two individually connected MCU-compliant eight-fader QCons.
+class ILP2Surface final:public IReaperControlSurface{
+  struct Unit {
+    midi_Input* input=nullptr;
+    midi_Output* output=nullptr;
+    bool touched[8]{};
+    bool altTouchUnity[8]{}; // one unity action per physical fader contact
+    int lastFader[8]{-1,-1,-1,-1,-1,-1,-1,-1};
+    int lastLights[8][4]{};
+    std::string lcd[2][8]{};
+    Unit(){for(auto &v:lastLights)for(int &x:v)x=-1;}
+  };
+  Unit units[2];
+  midi_Input* transportInput=nullptr;
+  midi_Output* transportOutput=nullptr;
+  int transportLEDs[4]{-1,-1,-1,-1};
+  int lastSelectTrack=-1;
+  DWORD lastSelectTime=0;
+  char configString[80]{};
+  static std::string field(const std::string& text){
+    std::string v;
+    for(unsigned char c:text){
+      if(v.size()>=7)break;
+      v.push_back(c>=32&&c<127?(char)c:'?');
+    }
+    while(v.size()<7)v.push_back(' ');
+    return v;
+  }
+  static std::string modeText(int mode){
+    switch(mode){
+      case 0:return "Trim";
+      case 1:return "Read";
+      case 2:return "Touch";
+      case 3:return "Write";
+      case 4:return "Latch";
+      case 5:return "Preview";
+      default:return "Off";
+    }
+  }
+  static int toFader(double vol){
+    if(!apiDB2Slider)return 0;
+    double db=vol<=0?-150.0:20.0*std::log10(vol);
+    double slider=apiDB2Slider(db);
+    return std::clamp((int)std::lround(slider*16383.0/1000.0),0,16383);
+  }
+  static double fromFader(int v){
+    if(!apiSlider2DB)return 1.;
+    if(v==0)return 0.;
+    return std::pow(10.0,apiSlider2DB(v*1000.0/16383.0)/20.0);
+  }
+  static std::string levelText(double vol){
+    if(vol<=0)return "-inf";
+    double db=20.0*std::log10(vol);
+    char buf[24]{};
+    std::snprintf(buf,sizeof(buf),"%+.1fdB",db);
+    return buf;
+  }
+  void sendLCD(int unit,int row,int strip,const std::string& wanted){
+    Unit &u=units[unit];
+    if(!u.output)return;
+    const std::string value=field(wanted);
+    if(u.lcd[row][strip]==value)return;
+    u.lcd[row][strip]=value;
+    // 67 15 13 addresses ONLY the Icon lower LCD; 56 chars per row.
+    unsigned char data[16]{0xF0,0x00,0x00,0x67,0x15,0x13,
+                            (unsigned char)(row*56+strip*7)};
+    std::memcpy(data+7,value.data(),7);
+    data[14]=0xF7;
+    // Variable-length MIDI_event_t payload, 4-byte aligned.
+    const size_t bytes=offsetof(MIDI_event_t,midi_message)+15;
+    std::vector<unsigned int> storage((bytes+sizeof(unsigned int)-1)/sizeof(unsigned int));
+    auto *event=reinterpret_cast<MIDI_event_t*>(storage.data());
+    event->frame_offset=0;event->size=15;
+    std::memcpy(event->midi_message,data,15);
+    u.output->SendMsg(event,-1);
+  }
+  void light(int unit,int strip,int column,int note,bool on){
+    Unit &u=units[unit];
+    if(!u.output)return;
+    int v=on?127:0;
+    if(u.lastLights[strip][column]==v)return;
+    u.lastLights[strip][column]=v;
+    u.output->Send(0x90,(unsigned char)note,(unsigned char)v,-1);
+  }
+  void resetUnit(int unit){
+    Unit &u=units[unit];
+    if(!u.output)return;
+    // Clear both lines of the QCon-specific lower LCD. Bypass the value
+    // cache: shutdown should blank hardware even if its state differs.
+    for(int row=0;row<2;++row)for(int strip=0;strip<8;++strip){
+      u.lcd[row][strip].clear();
+      sendLCD(unit,row,strip,"");
+    }
+    // Clear the primary 56-character MCU scribble strip as well as the
+    // QCon-specific secondary LCD (handled above). MCU display SysEx:
+    // F0 00 00 66 <device> 12 <offset> <56 chars> F7.
+    // Device 0x15 matches the existing QCon MCU reset profile.
+    {
+      unsigned char blank[64]{0xF0,0x00,0x00,0x66,0x15,0x12,0x00};
+      std::memset(blank+7,' ',56);
+      blank[63]=0xF7;
+      const size_t bytes=offsetof(MIDI_event_t,midi_message)+sizeof(blank);
+      std::vector<unsigned int> storage((bytes+3)/4);
+      auto* event=reinterpret_cast<MIDI_event_t*>(storage.data());
+      event->frame_offset=0;event->size=(int)sizeof(blank);
+      std::memcpy(event->midi_message,blank,sizeof(blank));
+      u.output->SendMsg(event,-1);
+    }
+    // Explicit standard MCU LED, VPOT and fader neutralization provides
+    // a reliable offline state even if QCon firmware ignores MCU Reset.
+    for(int note=0;note<=0x73;++note)
+      u.output->Send(0x90,(unsigned char)note,0,-1);
+    for(int strip=0;strip<8;++strip){
+      u.output->Send(0xB0,(unsigned char)(0x30+strip),0,-1);
+      u.output->Send((unsigned char)(0xE0+strip),0,0,-1);
+    }
+    // MCU seven-segment time display / assignment display characters.
+    for(int cc=0x40;cc<=0x49;++cc)
+      u.output->Send(0xB0,(unsigned char)cc,0,-1);
+    // Standard MCU reset command; the QCon may or may not implement it.
+    // Explicit clear messages above are sent first for compatibility.
+    const unsigned char reset[]{0xF0,0x00,0x00,0x66,0x15,0x63,0xF7};
+    const size_t bytes=offsetof(MIDI_event_t,midi_message)+sizeof(reset);
+    std::vector<unsigned int> storage((bytes+sizeof(unsigned int)-1)/sizeof(unsigned int));
+    auto* event=reinterpret_cast<MIDI_event_t*>(storage.data());
+    event->frame_offset=0;event->size=(int)sizeof(reset);
+    std::memcpy(event->midi_message,reset,sizeof(reset));
+    u.output->SendMsg(event,-1);
+  }
+  void resetTransport(){
+    if(!transportOutput)return;
+    // The Artist Transport uses its own MCU MIDI output. Reset it before
+    // closing the MIDI port, independently from both QCon consoles.
+    // Clear every channel-zero MCU note including transport/modifier LEDs.
+    for(int note=0;note<=0x7F;++note)
+      transportOutput->Send(0x90,(unsigned char)note,0,-1);
+    // Clear any MCU display/assignment and VPOT LED-ring CC feedback.
+    for(int cc=0x30;cc<=0x49;++cc)
+      transportOutput->Send(0xB0,(unsigned char)cc,0,-1);
+    // The standard MCU reset command is harmless if unsupported by the
+    // Artist Transport firmware / EuControl's MCU translation.
+    const unsigned char reset[]{0xF0,0x00,0x00,0x66,0x14,0x63,0xF7};
+    const size_t bytes=offsetof(MIDI_event_t,midi_message)+sizeof(reset);
+    std::vector<unsigned int> storage((bytes+sizeof(unsigned int)-1)/sizeof(unsigned int));
+    auto* message=reinterpret_cast<MIDI_event_t*>(storage.data());
+    message->frame_offset=0;message->size=(int)sizeof(reset);
+    std::memcpy(message->midi_message,reset,sizeof(reset));
+    transportOutput->SendMsg(message,-1);
+    for(int &led:transportLEDs)led=-1;
+  }
+  void sync(){
+    for(int unit=0;unit<2;++unit){
+      Unit &u=units[unit];
+      if(!u.output)continue;
+      for(int strip=0;strip<8;++strip){
+        MediaTrack* t=trackAt(g_bank+unit*8+strip);
+        if(!t){
+          sendLCD(unit,0,strip,"");
+          sendLCD(unit,1,strip,"");
+          for(int c=0;c<4;++c)light(unit,strip,c,
+              (c==0?0:c==1?8:c==2?16:24)+strip,false);
+          // Explicitly park a banked-out QCon fader at the bottom.
+          // Send only on transition, so we do not flood the MIDI port.
+          if(u.lastFader[strip]!=0){
+            u.lastFader[strip]=0;
+            u.output->Send((unsigned char)(0xE0+strip),0,0,-1);
+          }
+          continue;
+        }
+        const int mode=apiGetAutoMode?apiGetAutoMode(t):0;
+        const double vol=apiGetVal?apiGetVal(t,"D_VOL"):1.;
+        sendLCD(unit,0,strip,modeText(mode));
+        sendLCD(unit,1,strip,u.touched[strip]?levelText(vol):trackName(t,g_bank+unit*8+strip));
+        light(unit,strip,0,strip,mode==2||mode==3||mode==4||mode==5);
+        light(unit,strip,1,8+strip,apiGetVal&&apiGetVal(t,"I_SOLO")>0.5);
+        light(unit,strip,2,16+strip,apiGetVal&&apiGetVal(t,"B_MUTE")>0.5);
+        light(unit,strip,3,24+strip,apiGetVal&&apiGetVal(t,"I_SELECTED")>0.5);
+        const int value=toFader(vol);
+        if(!u.touched[strip]&&u.lastFader[strip]!=value){
+          u.lastFader[strip]=value;
+          u.output->Send((unsigned char)(0xE0+strip),
+                         (unsigned char)(value&127),(unsigned char)((value>>7)&127),-1);
+        }
+      }
+    }
+  }
+  void applyAltTouchUnity(int unit,int strip){
+    if(unit<0||unit>=2||strip<0||strip>=8||!isAltHeld())return;
+    Unit &u=units[unit];
+    if(!u.touched[strip]||u.altTouchUnity[strip])return;
+    MediaTrack* track=trackAt(g_bank+unit*8+strip);
+    if(!track)return; // Never operate on an unassigned strip
+    // Use the direct track-value API: CSurf_OnVolumeChange returns a
+    // calculated surface volume, and needn't commit it by itself.
+    // D_VOL is linear gain, so exactly 1.0 is 0.0 dB.
+    if(!apiSetVal||!apiSetVal(track,"D_VOL",1.0))return;
+    u.altTouchUnity[strip]=true;
+    u.lastFader[strip]=-1; // Force motor reposition when touch releases
+    OutputDebugStringA("[ReaNuage] ALT+fader touch: D_VOL=1.0 (unity)\\n");
+    for(HWND w:g_windows)if(w)InvalidateRect(w,nullptr,FALSE);
+  }
+  void bankBy(int amount){
+    refreshMixerTracks(true);
+    const int count=surfaceTrackCount();
+    g_bank=std::clamp(g_bank+amount,0,std::max(0,count-1));
+    for(auto &u:units)for(int i=0;i<8;++i){
+      u.lastFader[i]=-1;
+      u.touched[i]=false;
+      u.altTouchUnity[i]=false;
+    }
+    sync();
+    for(HWND w:g_windows)if(w)InvalidateRect(w,nullptr,FALSE);
+  }
+  void transportLight(int slot,int note,bool enabled){
+    if(!transportOutput)return;
+    const int value=enabled?127:0;
+    if(transportLEDs[slot]==value)return;
+    transportLEDs[slot]=value;
+    transportOutput->Send(0x90,(unsigned char)note,(unsigned char)value,-1);
+  }
+  void syncTransport(){
+    if(!transportOutput)return;
+    const int state=apiPlayState?apiPlayState():0;
+    transportLight(0,0x56,apiRepeat&&apiRepeat(-1)!=0);
+    transportLight(1,0x5D,(state&1)==0);
+    transportLight(2,0x5E,(state&1)!=0);
+    transportLight(3,0x5F,(state&4)!=0);
+  }
+  void processTransport(const MIDI_event_t* event){
+    if(!event||event->size<3)return;
+    if(processGlobalMCU(2,event))return;
+    const unsigned char* msg=event->midi_message;
+    const int status=msg[0]&0xF0;
+    // Artist Transport CC 60 uses 0x00 / 0x40 (sometimes 0x41).
+    // In contrast to standard MCU relative encoders, 0 and 64 are
+    // movement messages here, not neutral positions.
+    if(status==0xB0&&(msg[0]&0x0F)==0&&msg[1]==0x3C){
+      const int value=msg[2];
+      int delta=0;
+      if(value==0)delta=-1;
+      else if(value==64||value==65)delta=1;
+      else if(value>0&&value<64)delta=value;
+      else if(value>65)delta=-(value-64);
+      if(delta&&apiScrubAmt)apiScrubAmt((double)-delta);
+      return;
+    }
+    if(status!=0x90&&status!=0x80)return;
+    if(status==0x80||msg[2]==0)return;
+    switch(msg[1]){
+      case 0x56: if(apiRepeat)apiRepeat(apiRepeat(-1)?0:1);break;
+      case 0x5B: if(apiRewFwd)apiRewFwd(0,-1);break;
+      case 0x5C: if(apiRewFwd)apiRewFwd(0,1);break;
+      case 0x5D: if(apiStop)apiStop();break;
+      case 0x5E: if(apiPlay)apiPlay();break;
+      case 0x5F: if(apiRecord)apiRecord();break;
+      default:break;
+    }
+  }
+  void changeEncoder(int unit,int strip,int ticks){
+    if(!ticks)return;
+    const int index=unit*8+strip;
+    MediaTrack* track=g_focus?focusedTrack():trackAt(g_bank+index);
+    if(!track)return;
+    if(!g_focus&&g_auxMode){
+      changeAuxEncoder(track,ticks);
+    }else if(!g_focus&&g_filterMode){
+      const int fx=airEQFX(track);
+      const int param=filterParam(track,fx,isAltHeld(),false);
+      if(fx<0||param<0||!apiFXNormalized||!apiFXSetNormalized)return;
+      apiFXSetNormalized(track,fx,
+        param,clamp01(apiFXNormalized(track,fx,param)+ticks*0.01));
+    }else if(!g_focus&&g_eqMode){
+      const int fx=airEQFX(track);
+      const int param=isAltHeld()?eqAltIndex():eqNormalIndex();
+      if(fx<0||!apiFXNormalized||!apiFXSetNormalized||!apiFXNumParams||
+         param>=apiFXNumParams(track,fx))return;
+      const double current=apiFXNormalized(track,fx,param);
+      apiFXSetNormalized(track,fx,param,clamp01(current+ticks*0.01));
+    }else if(!g_focus&&g_panMode){
+      const int fx=surroundPanFX(track);
+      const int parameter=isAltHeld()&&g_panPage<2?
+        inlinePanAltParam(track,fx):activePanParam();
+      if(fx<0||parameter<0||!apiFXNumParams||parameter>=apiFXNumParams(track,fx)
+         ||!apiFXNormalized||!apiFXSetNormalized)return;
+      const double value=apiFXNormalized(track,fx,parameter);
+      // ReaSurroundPan's L-R and F-R encoder directions are reversed
+      // relative to the physical QCon rotation. B-T and LFE are unchanged.
+      const int direction=(parameter==3||parameter==4)?-1:1;
+      apiFXSetNormalized(track,fx,parameter,clamp01(value+direction*ticks*0.01));
+    }else{
+      // Retain earlier selected-channel Focus-mode parameter navigation.
+      const int parameter=g_page*16+index;
+      if(parameter==0||parameter==1){
+        const int fx=surroundPanFX(track);
+        const int fxParam=parameter==0?3:4;
+        if(fx<0||!apiFXNumParams||fxParam>=apiFXNumParams(track,fx)
+           ||!apiFXNormalized||!apiFXSetNormalized)return;
+        apiFXSetNormalized(track,fx,fxParam,
+          clamp01(apiFXNormalized(track,fx,fxParam)-ticks*0.01));
+      }else{
+        const int fxParam=parameter-2;
+        if(!apiFXCount||!apiFXNumParams||!apiFXNormalized||!apiFXSetNormalized)return;
+        if(apiFXCount(track)<=0||fxParam>=apiFXNumParams(track,0))return;
+        apiFXSetNormalized(track,0,fxParam,
+          clamp01(apiFXNormalized(track,0,fxParam)+ticks*0.01));
+      }
+    }
+    for(HWND w:g_windows)if(w)InvalidateRect(w,nullptr,FALSE);
+  }
+  // These commands are surface-global, regardless of which MIDI port
+  // received them. Only strip-specific notes use a QCon unit index.
+  bool processGlobalMCU(int source,const MIDI_event_t* event){
+    if(!event||event->size<3)return false;
+    const unsigned char* m=event->midi_message;
+    const int kind=m[0]&0xF0;
+    if(kind!=0x90&&kind!=0x80)return false;
+    const bool down=kind==0x90&&m[2]!=0;
+    const int note=m[1];
+    if(note==0x49){
+      const bool previouslyHeld=isAltHeld();
+      g_altHeld[source]=down;
+      // The chord works regardless of button order: touching an
+      // already-held fader and THEN pressing ALT also sets unity.
+      if(!previouslyHeld&&isAltHeld())
+        for(int u=0;u<2;++u)
+          for(int strip=0;strip<8;++strip)applyAltTouchUnity(u,strip);
+      for(HWND w:g_windows)if(w)InvalidateRect(w,nullptr,FALSE);
+      return true;
+    }
+    if(note==0x29){ // Standard MCU SEND / AUX assignment
+      if(down){g_panMode=false;g_eqMode=false;g_filterMode=false;
+        g_auxMode=true;g_auxPanMode=isAltHeld();g_focus=false;g_auxPage=0;}
+    }else if(note==0x2A){ // Standard MCU Pan/Surround assignment
+      if(down){g_panMode=true;g_eqMode=false;g_filterMode=false;g_auxMode=false;g_focus=false;g_panPage=0;}
+    }else if(note==0x2C){ // Standard MCU EQ assignment
+      if(down){g_panMode=false;g_eqMode=true;g_filterMode=isAltHeld();g_auxMode=false;g_focus=false;g_eqPage=0;}
+    }else if(note==0x30||note==0x31){ // MCU Channel left/right = inline page navigation
+      if(down&&g_auxMode&&!g_focus)
+        g_auxPage=std::clamp(g_auxPage+(note==0x30?-1:1),0,5);
+      else if(down&&g_filterMode&&!g_focus)
+        g_eqPage=std::clamp(g_eqPage+(note==0x30?-1:1),0,1);
+      else if(down&&g_eqMode&&!g_focus)
+        g_eqPage=std::clamp(g_eqPage+(note==0x30?-1:1),0,7);
+      else if(down&&g_panMode&&!g_focus)
+        g_panPage=std::clamp(g_panPage+(note==0x30?-1:1),0,3);
+      else if(down)bankBy(note==0x30?-1:1);
+    }else if(note==0x2E||note==0x2F){ // Bank 16 tracks
+      if(down)bankBy(note==0x2E?-16:16);
+    }else return false;
+    if(down)for(HWND w:g_windows)if(w)InvalidateRect(w,nullptr,FALSE);
+    return true;
+  }
+  void selectStrip(int unit,int strip){
+    const int trackIndex=g_bank+unit*8+strip;
+    MediaTrack* track=trackAt(trackIndex);
+    if(!track)return;
+    const DWORD now=GetTickCount();
+    const bool twice=lastSelectTrack==trackIndex&&(now-lastSelectTime)<=350;
+    lastSelectTrack=trackIndex;
+    lastSelectTime=now;
+    if(twice){
+      if(apiSetOnlySelected)apiSetOnlySelected(track);
+      else if(apiSetTrackSelected){
+        const int n=surfaceTrackCount();
+        for(int i=0;i<n;++i)if(MediaTrack* t=trackAt(i))
+          apiSetTrackSelected(t,t==track);
+      }
+      lastSelectTrack=-1; // Third press starts a new sequence
+    }else if(apiSetTrackSelected)apiSetTrackSelected(track,true);
+    else if(apiSelectedChange)apiSelectedChange(track,1);
+    for(HWND w:g_windows)if(w)InvalidateRect(w,nullptr,FALSE);
+  }
+  void process(int unit,const MIDI_event_t* event){
+    if(!event || event->size<3)return;
+    const unsigned char *m=event->midi_message;
+    const int status=m[0]&0xF0;
+    if(processGlobalMCU(unit,event))return;
+    // Standard MCU VPOT encoders: relative CC 0x10..0x17.
+    if(status==0xB0&&(m[0]&0x0F)==0&&m[1]>=0x10&&m[1]<=0x17){
+      const int value=m[2]&0x7F;
+      const int ticks=(value&0x40)?-(value&0x3F):(value&0x3F);
+      changeEncoder(unit,m[1]-0x10,ticks);
+      return;
+    }
+    // Standard MCU VPOT push buttons: note 0x20..0x27.
+    // Inline switch is associated with the current Fairlight page/layer.
+    if((status==0x90||status==0x80)&&m[1]>=0x20&&m[1]<=0x27){
+      if(status==0x90&&m[2]!=0&&!g_focus&&g_auxMode){
+        MediaTrack* track=trackAt(g_bank+unit*8+(m[1]-0x20));
+        if(track)pressInlineAux(track);
+        for(HWND w:g_windows)if(w)InvalidateRect(w,nullptr,FALSE);
+      }else if(status==0x90&&m[2]!=0&&!g_focus&&g_filterMode){
+        MediaTrack* track=trackAt(g_bank+unit*8+(m[1]-0x20));
+        if(track)pressInlineFilter(track);
+        for(HWND w:g_windows)if(w)InvalidateRect(w,nullptr,FALSE);
+      }else if(status==0x90&&m[2]!=0&&!g_focus&&g_eqMode){
+        MediaTrack* track=trackAt(g_bank+unit*8+(m[1]-0x20));
+        if(track)pressInlineEQ(track);
+        for(HWND w:g_windows)if(w)InvalidateRect(w,nullptr,FALSE);
+      }else if(status==0x90&&m[2]!=0&&!g_focus&&g_panMode){
+        MediaTrack* track=trackAt(g_bank+unit*8+(m[1]-0x20));
+        const int fx=surroundPanFX(track);
+        const int param=inlinePanSwitchParam(track,fx);
+        if(track&&fx>=0&&param>=0&&apiFXNormalized&&apiFXSetNormalized){
+          const double now=apiFXNormalized(track,fx,param);
+          apiFXSetNormalized(track,fx,param,now>=0.5?0.0:1.0);
+          for(HWND w:g_windows)if(w)InvalidateRect(w,nullptr,FALSE);
+        }
+      }
+      return;
+    }
+    if(status==0xE0){
+      const int strip=m[0]&0x0F;
+      if(strip>=8)return;
+      const int value=m[1]|(m[2]<<7);
+      // A fader sends pitch bend while it is touched. That must not
+      // immediately overwrite the unity value established by ALT-touch.
+      if(units[unit].altTouchUnity[strip])return;
+      units[unit].lastFader[strip]=value;
+      MediaTrack* t=trackAt(g_bank+unit*8+strip);
+      if(t && apiVolumeChange)apiVolumeChange(t,fromFader(value),false);
+      return;
+    }
+    if(status!=0x90 && status!=0x80)return;
+    int note=m[1], velocity=(status==0x90?m[2]:0);
+    if(note>=0x68 && note<=0x6F){
+      const int strip=note-0x68;
+      const bool touching=velocity!=0;
+      const bool wasTouched=units[unit].touched[strip];
+      units[unit].touched[strip]=touching;
+      if(touching)applyAltTouchUnity(unit,strip);
+      if(!touching&&wasTouched){
+        // A completed chord is rearmed only after physical release.
+        units[unit].altTouchUnity[strip]=false;
+        units[unit].lastFader[strip]=-1;
+        sync();
+      }
+      return;
+    }
+    if(!velocity)return;
+    int strip=note&7;
+    int group=note&~7;
+    if(group>0x18)return;
+    MediaTrack* t=trackAt(g_bank+unit*8+strip);
+    if(!t)return;
+    if(group==0){
+      if(apiSetAutoMode){
+        const int cycle[]{0,1,2,4,5,3};
+        int old=apiGetAutoMode?apiGetAutoMode(t):0;
+        int next=0;
+        for(int k=0;k<6;++k)if(cycle[k]==old){next=cycle[(k+1)%6];break;}
+        apiSetAutoMode(t,next);
+      }
+    }else if(group==8){
+      if(apiSoloChange)apiSoloChange(t,apiGetVal&&apiGetVal(t,"I_SOLO")>0.5?0:1);
+    }else if(group==16){
+      if(apiMuteChange)apiMuteChange(t,apiGetVal&&apiGetVal(t,"B_MUTE")>0.5?0:1);
+    }else if(group==24){
+      selectStrip(unit,strip);
+    }
+  }
+public:
+  ILP2Surface(){
+    OutputDebugStringA("[ReaNuage] MCU surface constructor\n");
+    // Procedural ReaNuage drawing: no external artwork loaded.
+    readMidiSettings();
+    for(int i=0;i<2;++i){
+      // Input and output are distinct MIDI devices, selected independently.
+      if(g_midiPorts[i*2]>=0 && apiCreateMIDIInput){
+        units[i].input=apiCreateMIDIInput(g_midiPorts[i*2]);
+        if(units[i].input)units[i].input->start();
+      }
+      if(g_midiPorts[i*2+1]>=0 && apiCreateMIDIOutput)
+        units[i].output=apiCreateMIDIOutput(g_midiPorts[i*2+1],false,nullptr);
+    }
+    // Artist Transport has no fader/channel-strip assignment.
+    if(g_midiPorts[4]>=0&&apiCreateMIDIInput){
+      transportInput=apiCreateMIDIInput(g_midiPorts[4]);
+      if(transportInput)transportInput->start();
+    }
+    if(g_midiPorts[5]>=0&&apiCreateMIDIOutput)
+      transportOutput=apiCreateMIDIOutput(g_midiPorts[5],false,nullptr);
+    std::snprintf(configString,sizeof(configString),"%d %d %d %d %d %d",
+                  g_midiPorts[0],g_midiPorts[1],g_midiPorts[2],g_midiPorts[3],
+                  g_midiPorts[4],g_midiPorts[5]);
+    refreshMixerTracks(true);
+    ensureWindows();for(HWND w:g_windows)if(w)
+      ShowWindow(w,IsZoomed(w)?SW_SHOWMAXIMIZED:SW_SHOWNORMAL);
+  }
+  ~ILP2Surface() override{
+    // Capture both ILP2 placements while the HWNDs are still valid.
+    saveWindowPositions();
+    // Clear all three MCU surfaces before closing their MIDI ports.
+    for(int i=0;i<2;++i)resetUnit(i);
+    resetTransport();
+    for(auto &u:units){
+      if(u.input){u.input->stop();delete u.input;u.input=nullptr;}
+      delete u.output;u.output=nullptr;
+    }
+    if(transportInput){transportInput->stop();delete transportInput;transportInput=nullptr;}
+    delete transportOutput;transportOutput=nullptr;
+    closeWindows();g_panStrip.reset();g_meterBackground.reset();g_blueKnob.reset();g_yellowKnob.reset();g_filterKnob.reset();g_auxKnob.reset();g_panGraphBackground.reset();g_eqGraphBackground.reset();g_panDot.reset();
+  }
+  const char* GetTypeString() override{return "REANUAGE";}
+  const char* GetDescString() override{return "ReaNuage + dual QCon MCU + Artist Transport";}
+  const char* GetConfigString() override{return configString;}
+  void SetTrackListChange() override{
+    for(auto &u:units)for(int i=0;i<8;++i)u.lastFader[i]=-1;
+  }
+  void OnTrackSelection(MediaTrack*) override {}
+  bool GetTouchState(MediaTrack* tr,int isPan) override{
+    if(isPan!=0)return false;
+    for(int u=0;u<2;++u)for(int i=0;i<8;++i)
+      if(units[u].touched[i] && trackAt(g_bank+u*8+i)==tr)return true;
+    return false;
+  }
+  void Run() override{
+    for(int i=0;i<2;++i){
+      midi_Input* in=units[i].input;
+      if(!in)continue;
+      in->SwapBufs(GetTickCount());
+      MIDI_eventlist *items=in->GetReadBuf();
+      if(!items)continue;
+      int pos=0;
+      for(MIDI_event_t *event=items->EnumItems(&pos);event;event=items->EnumItems(&pos))
+        process(i,event);
+    }
+    if(transportInput){
+      transportInput->SwapBufs(GetTickCount());
+      MIDI_eventlist *items=transportInput->GetReadBuf();
+      if(items){
+        int pos=0;
+        for(MIDI_event_t *event=items->EnumItems(&pos);event;event=items->EnumItems(&pos))
+          processTransport(event);
+      }
+    }
+    if(refreshMixerTracks()){
+      // A hidden or reordered track must never inherit the prior channel's
+      // fader-touch lock or cached motor position.
+      for(auto& unit:units)for(int strip=0;strip<8;++strip){
+        unit.lastFader[strip]=-1;
+        unit.touched[strip]=false;
+        unit.altTouchUnity[strip]=false;
+      }
+      for(HWND w:g_windows)if(w)InvalidateRect(w,nullptr,FALSE);
+    }
+    sync();
+    syncTransport();
+  }
+};
+static IReaperControlSurface* createSurface(const char*,const char*,int*){return new ILP2Surface();}
+// The four dropdowns use independent ports. Save selections immediately.
+// Re-add the control surface after changing ports to reopen MIDI devices.
+static LRESULT CALLBACK midiConfigProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
+  if(msg==WM_COMMAND && HIWORD(wp)==CBN_SELCHANGE){
+    const int which=LOWORD(wp)-4100;
+    if(which>=0 && which<6){
+      HWND combo=GetDlgItem(hwnd,4100+which);
+      const int index=(int)SendMessageA(combo,CB_GETCURSEL,0,0);
+      if(index>=0){
+        const int port=(int)SendMessageA(combo,CB_GETITEMDATA,index,0);
+        writeMidiPort(which,port);
+      }
+      return 0;
+    }
+  }
+  return DefWindowProcA(hwnd,msg,wp,lp);
+}
+static HWND showSurfaceConfig(const char*,HWND parent,const char*){
+  static bool registered=false;
+  if(!registered){
+    WNDCLASSA wc{};wc.lpfnWndProc=midiConfigProc;wc.hInstance=g_dll;
+    wc.lpszClassName="ReaNuageMIDIPorts";
+    if(!RegisterClassA(&wc) && GetLastError()!=ERROR_CLASS_ALREADY_EXISTS)return nullptr;
+    registered=true;
+  }
+  readMidiSettings();
+  HWND panel=CreateWindowExA(0,"ReaNuageMIDIPorts","",
+                WS_CHILD|WS_VISIBLE,0,0,460,215,parent,nullptr,g_dll,nullptr);
+  if(!panel)return nullptr;
+  const char* titles[6]={"QCon 1 MIDI Input","QCon 1 MIDI Output",
+                           "QCon 2 MIDI Input","QCon 2 MIDI Output",
+                           "Artist Transport In","Artist Transport Out"};
+  for(int i=0;i<6;++i){
+    CreateWindowExA(0,"STATIC",titles[i],WS_CHILD|WS_VISIBLE,
+                    8,8+30*i,160,19,panel,nullptr,g_dll,nullptr);
+    HWND combo=CreateWindowExA(0,"COMBOBOX","",
+                WS_CHILD|WS_VISIBLE|WS_VSCROLL|CBS_DROPDOWNLIST,
+                170,5+30*i,270,250,panel,(HMENU)(INT_PTR)(4100+i),g_dll,nullptr);
+    int sel=(int)SendMessageA(combo,CB_ADDSTRING,0,(LPARAM)"(Not connected)");
+    SendMessageA(combo,CB_SETITEMDATA,sel,-1);
+    int count=(i%2==0 ? (apiMIDIInputs?apiMIDIInputs():0)
+                       : (apiMIDIOutputs?apiMIDIOutputs():0));
+    for(int p=0;p<count;++p){
+      char name[256]{};
+      bool valid=(i%2==0 ? (apiMIDIInputName&&apiMIDIInputName(p,name,sizeof(name)))
+                          : (apiMIDIOutputName&&apiMIDIOutputName(p,name,sizeof(name))));
+      if(!valid)continue;
+      sel=(int)SendMessageA(combo,CB_ADDSTRING,0,(LPARAM)name);
+      SendMessageA(combo,CB_SETITEMDATA,sel,p);
+    }
+    int chosen=0;
+    const int entries=(int)SendMessageA(combo,CB_GETCOUNT,0,0);
+    for(int j=0;j<entries;++j)
+      if((int)SendMessageA(combo,CB_GETITEMDATA,j,0)==g_midiPorts[i]){chosen=j;break;}
+    SendMessageA(combo,CB_SETCURSEL,chosen,0);
+  }
+  CreateWindowExA(0,"STATIC","Re-add this surface after changing MIDI ports.",
+      WS_CHILD|WS_VISIBLE,8,190,430,20,panel,nullptr,g_dll,nullptr);
+  return panel;
+}
+static reaper_csurf_reg_t g_registration={"REANUAGE","ReaNuage - Dual QCon + Artist Transport",createSurface,showSurfaceConfig};
+extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_HINSTANCE h,reaper_plugin_info_t* rec){
+  if(!rec){closeWindows();g_panStrip.reset();g_meterBackground.reset();g_blueKnob.reset();g_panGraphBackground.reset();g_panDot.reset();if(g_gdiplusToken){Gdiplus::GdiplusShutdown(g_gdiplusToken);g_gdiplusToken=0;}g_host=nullptr;return 0;}
+  if(rec->caller_version!=REAPER_PLUGIN_VERSION)return 0;
+  g_dll=(HINSTANCE)h;g_host=rec;
+  Gdiplus::GdiplusStartupInput gdiplusInput;
+  if(Gdiplus::GdiplusStartup(&g_gdiplusToken,&gdiplusInput,nullptr)!=Gdiplus::Ok)return 0;
+  auto load=[&](const char* name)->void*{return rec->GetFunc(name);};
+  apiCountTracks=(CountTracks_t)load("CountTracks");
+  apiGetTrack=(GetTrack_t)load("GetTrack");
+  apiGetTrackName=(GetTrackName_t)load("GetTrackName");
+  apiGetTrackColor=(GetTrackColor_t)load("GetTrackColor");
+  apiThemeColor=(GetThemeColor_t)load("GetThemeColor");
+  apiGetMasterTrack=(GetMasterTrack_t)load("GetMasterTrack");
+  apiMasterVisibility=(GetMasterTrackVisibility_t)load("GetMasterTrackVisibility");
+  apiSendCount=(GetTrackNumSends_t)load("GetTrackNumSends");
+  apiSendValue=(GetTrackSendInfo_Value_t)load("GetTrackSendInfo_Value");
+  apiSetSendValue=(SetTrackSendInfo_Value_t)load("SetTrackSendInfo_Value");
+  apiGetSetSendInfo=(GetSetTrackSendInfo_t)load("GetSetTrackSendInfo");
+  apiProjectConfigOffset=(ProjectConfigOffset_t)load("projectconfig_var_getoffs");
+  apiProjectConfigAddress=(ProjectConfigAddress_t)load("projectconfig_var_addr");
+  apiGetConfigVar=(GetConfigVar_t)load("get_config_var");
+  apiGetParentTrack=(GetParentTrack_t)load("GetParentTrack");
+  apiGetTrackStateChunk=(GetTrackStateChunk_t)load("GetTrackStateChunk");
+  apiMIDIInputs=(GetNumMIDIInputs_t)load("GetNumMIDIInputs");
+  apiMIDIOutputs=(GetNumMIDIOutputs_t)load("GetNumMIDIOutputs");
+  apiMIDIInputName=(GetMIDIInputName_t)load("GetMIDIInputName");
+  apiMIDIOutputName=(GetMIDIOutputName_t)load("GetMIDIOutputName");
+  apiCreateMIDIInput=(CreateMIDIInput_t)load("CreateMIDIInput");
+  apiCreateMIDIOutput=(CreateMIDIOutput_t)load("CreateMIDIOutput");
+  apiVolumeChange=(CSurf_OnVolumeChange_t)load("CSurf_OnVolumeChange");
+  apiMuteChange=(CSurf_OnMuteChange_t)load("CSurf_OnMuteChange");
+  apiSoloChange=(CSurf_OnSoloChange_t)load("CSurf_OnSoloChange");
+  apiSelectedChange=(CSurf_OnSelectedChange_t)load("CSurf_OnSelectedChange");
+  apiGetAutoMode=(GetTrackAutomationMode_t)load("GetTrackAutomationMode");
+  apiSetAutoMode=(SetTrackAutomationMode_t)load("SetTrackAutomationMode");
+  apiDB2Slider=(DB2SLIDER_t)load("DB2SLIDER");
+  apiSlider2DB=(SLIDER2DB_t)load("SLIDER2DB");
+  apiDB2Val=(DB2VAL_t)load("DB2VAL");
+  apiVal2DB=(VAL2DB_t)load("VAL2DB");
+  apiSetOnlySelected=(SetOnlyTrackSelected_t)load("SetOnlyTrackSelected");
+  apiPanChange=(CSurf_OnPanChange_t)load("CSurf_OnPanChange");
+  apiSetVal=(SetMediaTrackInfo_Value_t)load("SetMediaTrackInfo_Value");
+  apiFXSetNormalized=(TrackFX_SetParamNormalized_t)load("TrackFX_SetParamNormalized");
+  apiAudioDeviceInfo=(GetAudioDeviceInfo_t)load("GetAudioDeviceInfo");
+  apiFXParam=(TrackFX_GetParam_t)load("TrackFX_GetParam");
+  apiFXSteps=(TrackFX_GetParameterStepSizes_t)load("TrackFX_GetParameterStepSizes");
+  apiPlay=(CSurf_OnPlay_t)load("CSurf_OnPlay");
+  apiStop=(CSurf_OnStop_t)load("CSurf_OnStop");
+  apiRecord=(CSurf_OnRecord_t)load("CSurf_OnRecord");
+  apiRewFwd=(CSurf_OnRewFwd_t)load("CSurf_OnRewFwd");
+  apiScrubAmt=(CSurf_ScrubAmt_t)load("CSurf_ScrubAmt");
+  apiRepeat=(GetSetRepeat_t)load("GetSetRepeat");
+  apiPlayState=(GetPlayState_t)load("GetPlayState");
+  readMidiSettings();
+  apiGetTrackUIPeak=(GetTrackUIPeak_t)load("Track_GetPeakInfo");
+
+  apiGetVal=(GetMediaTrackInfo_Value_t)load("GetMediaTrackInfo_Value");
+  apiGetSelectedTrack=(GetSelectedTrack_t)load("GetSelectedTrack");
+  apiFXCount=(TrackFX_GetCount_t)load("TrackFX_GetCount");
+  apiFXNumParams=(TrackFX_GetNumParams_t)load("TrackFX_GetNumParams");
+  apiFXGetName=(TrackFX_GetFXName_t)load("TrackFX_GetFXName");
+  apiSetTrackSelected=(SetTrackSelected_t)load("SetTrackSelected");
+  apiFXName=(TrackFX_GetParamName_t)load("TrackFX_GetParamName");
+  apiFXNormalized=(TrackFX_GetParamNormalized_t)load("TrackFX_GetParamNormalized");
+  apiFXFormatted=(TrackFX_GetFormattedParamValue_t)load("TrackFX_GetFormattedParamValue");
+  if(!apiCountTracks||!apiGetTrack||!apiGetVal||!apiGetTrackName) return 0;
+  if(!rec->Register("csurf",&g_registration))return 0;
+  return 1;
+}
