@@ -4221,6 +4221,12 @@ class ILP2Surface final:public IReaperControlSurface{
   int transportLEDs[5]{-1,-1,-1,-1,-1};
   int transportKnobsetLED[16]{-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
   DWORD lastFeedbackTick=0;
+  SelectionIdentity lastSelectPress;
+  int lastSelectUnit=-1,lastSelectStrip=-1;
+  DWORD lastSelectAt=0;
+  bool selectHeld[2][8]{};
+  static constexpr DWORD SelectDoublePressMs=350;
+  void resetSelectDoublePress(){lastSelectPress.set(nullptr);lastSelectUnit=lastSelectStrip=-1;lastSelectAt=0;}
   int transportLastCtrl=-1,transportLastShift=-1;
   // MCU ZOOM is a wheel-mode selector, not an encoder assignment.
   bool jogZoomMode=false,jogZoomHeld=false,jogZoomUsed=false,jogZoomPrevious=false;
@@ -4539,6 +4545,7 @@ class ILP2Surface final:public IReaperControlSurface{
     for(HWND w:g_windows)if(w)InvalidateRect(w,nullptr,FALSE);
   }
   void bankBy(int amount){
+    resetSelectDoublePress();
     refreshMixerTracks(true);
     const int count=surfaceTrackCount();
     g_bank=std::clamp(g_bank+amount,0,std::max(0,count-1));
@@ -4710,7 +4717,7 @@ class ILP2Surface final:public IReaperControlSurface{
       return true;
     }
     if(note==0x33){ // Steinberg MCU EDIT (Global View on stock MCU overlay)
-      if(down){finishEQDrag();closeRouteMenu();refreshMixerTracks(true);toggleChannelFocus();}
+      if(down){resetSelectDoublePress();finishEQDrag();closeRouteMenu();refreshMixerTracks(true);toggleChannelFocus();}
       return true;
     }
     if(note>=0x36&&note<=0x3D){
@@ -4771,6 +4778,14 @@ class ILP2Surface final:public IReaperControlSurface{
     MediaTrack* track=trackAt(target);
     if(!routeValid(track)||!apiGetVal)return;
     const bool shift=selectionShift(),ctrl=selectionCtrl();
+    // Only two separate, unmodified presses of the same physical button
+    // mapped to the same track can open Channel Settings.
+    const bool plain=!shift&&!ctrl&&!isAltMomentary();
+    const DWORD now=GetTickCount();
+    const bool doublePress=plain&&lastSelectUnit==unit&&lastSelectStrip==strip&&
+      lastSelectPress.get()==track&&now-lastSelectAt<=SelectDoublePressMs;
+    if(!plain||doublePress)resetSelectDoublePress();
+    else{lastSelectPress.set(track);lastSelectUnit=unit;lastSelectStrip=strip;lastSelectAt=now;}
     // Use the current physical bank map, not project track numbers.
     // A range includes all visible mixer tracks between the anchor and
     // target, even when the endpoints span different hardware banks.
@@ -4811,6 +4826,12 @@ class ILP2Surface final:public IReaperControlSurface{
       g_primarySelection.set(nullptr);
       // Prefer a remaining selected channel in either currently banked unit.
       for(int i=0;i<16;++i){MediaTrack* t=trackAt(g_bank+i);if(trackIsSelected(t)){g_primarySelection.set(t);break;}}
+    }
+    // Enter, never toggle: another double press while editing leaves
+    // Channel Settings open, following the newly selected track.
+    if(doublePress&&trackIsSelected(track)){
+      finishEQDrag();
+      g_channelSettings=true;
     }
     if(g_channelSettings)reconcileChannelSettings();
     redrawNuageRacks();
@@ -4929,6 +4950,16 @@ class ILP2Surface final:public IReaperControlSurface{
       }
       return;
     }
+    if(note>=0x18&&note<=0x1F){
+      const int strip=note-0x18;
+      const bool down=velocity!=0,was=selectHeld[unit][strip];
+      selectHeld[unit][strip]=down;
+      if(down&&!was){
+        if(routeValid(trackAt(g_bank+unit*8+strip)))selectStrip(unit,strip);
+        else resetSelectDoublePress();
+      }
+      return;
+    }
     if(!velocity)return;
     int strip=note&7;
     int group=note&~7;
@@ -4947,8 +4978,6 @@ class ILP2Surface final:public IReaperControlSurface{
       if(apiSoloChange)apiSoloChange(t,apiGetVal&&apiGetVal(t,"I_SOLO")>0.5?0:1);
     }else if(group==16){
       if(apiMuteChange)apiMuteChange(t,apiGetVal&&apiGetVal(t,"B_MUTE")>0.5?0:1);
-    }else if(group==24){
-      selectStrip(unit,strip);
     }
   }
 public:
@@ -5024,6 +5053,7 @@ public:
     // Native mouse/keyboard selection also establishes an anchor when
     // REAPER reports a selected track. Never reset it inside our batch.
     if(g_surfaceSelectionBusy||!trackIsSelected(tr))return;
+    if(lastSelectPress.get()!=tr)resetSelectDoublePress();
     g_primarySelection.set(tr);g_selectionAnchor.set(tr);
     redrawNuageRacks();
   }
@@ -5075,6 +5105,7 @@ public:
     }
     if(g_routeMenu.open&&!routeMenuValid())closeRouteMenu();
     if(refreshMixerTracks()){
+      resetSelectDoublePress();
       midiActivity=true;
       if(g_routeMenu.open&&!routeMenuValid())closeRouteMenu();
       // A hidden or reordered track must never inherit the prior channel's
