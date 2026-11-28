@@ -245,11 +245,28 @@ static KnobsetInfo activeKnobset(int unit=-1){
   if(g_panMode)return {&g_panPage,9,0x2A};
   return {nullptr,0,-1};
 }
-static bool selectKnobsetPage(int key,int unit=-1){
-  const auto k=activeKnobset(unit);
+// Page commands, like knobset selectors, are surface-global. Inline and
+// focused layouts have different page counts, so validate them separately.
+static bool selectKnobsetPage(int key){
   const int page=key+(isShiftHeld()?8:0);
-  if(!k.page||page<0||page>=k.count)return false;
-  *k.page=page;redrawNuageRacks();return true;
+  bool handled=false;
+  auto select=[&](KnobsetInfo k){
+    if(k.page&&page>=0&&page<k.count){*k.page=page;handled=true;}
+  };
+  select(activeKnobset());
+  if(unitFocused(g_focusOwner))select(activeKnobset(g_focusOwner));
+  if(handled)redrawNuageRacks();
+  return handled;
+}
+static bool stepKnobsetPage(int delta){
+  bool handled=false;
+  auto step=[&](KnobsetInfo k){
+    if(k.page&&k.count>0){*k.page=std::clamp(*k.page+delta,0,k.count-1);handled=true;}
+  };
+  step(activeKnobset());
+  if(unitFocused(g_focusOwner))step(activeKnobset(g_focusOwner));
+  if(handled)redrawNuageRacks();
+  return handled;
 }
 static int knobsetLED(int note,int unit){
   if(note==0x33)return unitFocused(unit)?127:0;
@@ -2802,7 +2819,7 @@ static LRESULT CALLBACK winProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
       else if(wp==VK_UP)g_bank=std::max(0,g_bank-1);
       else if(wp==VK_DOWN)g_bank=std::min(std::max(0,count-1),g_bank+1);
       else if(wp=='F'){finishEQDrag();closeRouteMenu();toggleChannelFocus();}
-      else if(wp==VK_NEXT||wp==VK_PRIOR){const auto k=activeKnobset((int)GetWindowLongPtr(hwnd,GWLP_USERDATA));if(k.page)*k.page=std::clamp(*k.page+(wp==VK_NEXT?1:-1),0,k.count-1);}
+      else if(wp==VK_NEXT||wp==VK_PRIOR){stepKnobsetPage(wp==VK_NEXT?1:-1);}
       else return DefWindowProc(hwnd,msg,wp,lp);
       for(auto w:g_windows)if(w)InvalidateRect(w,nullptr,FALSE);
       return 0;}
@@ -3246,7 +3263,7 @@ class ILP2Surface final:public IReaperControlSurface{
       if(down){
         if(g_eqDrag.hwnd)finishEQDrag();
         if(g_routeMenu.open)closeRouteMenu();
-        selectKnobsetPage(note-0x36,source<2?source:-1);
+        selectKnobsetPage(note-0x36);
       }
       return true;
     }
@@ -3277,29 +3294,16 @@ class ILP2Surface final:public IReaperControlSurface{
     }else if(note==0x2C){ // Standard MCU EQ assignment
       if(down){g_routingMode=g_rackPreviewMode=false;g_panMode=false;g_eqMode=true;g_filterMode=isAltPhysical();g_auxMode=false;g_eqPage=0;g_prePage=0;
         openNuageRack(g_filterMode?RackPre:RackEQ);}
-    }else if(note==0x30||note==0x31){ // MCU Channel left/right = inline page navigation
-      if(down&&unitFocused(source)){const auto k=activeKnobset(source);if(k.page)*k.page=std::clamp(*k.page+(note==0x30?-1:1),0,k.count-1);}
-      else if(down&&g_routingMode)
-        g_routingPage=std::clamp(g_routingPage+(note==0x30?-1:1),0,8);
-      else if(down&&g_insertMode)g_insertPage=std::clamp(g_insertPage+(note==0x30?-1:1),0,15);
-      else if(down&&g_vcaMode)g_vcaPage=std::clamp(g_vcaPage+(note==0x30?-1:1),0,3);
-      else if(down&&g_rackPreviewMode){}
-      else if(down&&g_stripMode)
-        g_stripPage=std::clamp(g_stripPage+(note==0x30?-1:1),0,4);
-      else if(down&&g_auxMode)
-        g_auxPage=std::clamp(g_auxPage+(note==0x30?-1:1),0,g_cueMode?3:7);
-      else if(down&&g_filterMode)
-        g_prePage=std::clamp(g_prePage+(note==0x30?-1:1),0,2);
-      else if(down&&g_eqMode)
-        g_eqPage=std::clamp(g_eqPage+(note==0x30?-1:1),0,3);
-      else if(down&&g_panMode)
-        g_panPage=std::clamp(g_panPage+(note==0x30?-1:1),0,8);
-      else if(down)bankBy(note==0x30?-1:1);
+    }else if(note==0x30||note==0x31){ // Shared knobset page navigation
+      if(down){
+        const int delta=note==0x30?-1:1;
+        if(!stepKnobsetPage(delta)&&!g_rackPreviewMode)bankBy(delta);
+      }
     }else if(note==0x2E||note==0x2F){ // Bank 16 tracks
       if(down)bankBy(note==0x2E?-16:16);
     }else return false;
     // Assignment buttons are global, even in Channel Settings. The focused
-    // unit uses its own expanded layout and local page for the same knobset.
+    // unit uses its own expanded layout and valid page range for the same knobset.
     if(down&&note>=0x28&&note<=0x2D&&unitFocused(g_focusOwner)){
       auto& focus=g_unitFocus[g_focusOwner];
       focus.rack=currentInlineRack();
