@@ -247,6 +247,10 @@ static GetSelectedTrack_t apiGetSelectedTrack{};
 static TrackFX_GetCount_t apiFXCount{};
 static TrackFX_GetNumParams_t apiFXNumParams{};
 static TrackFX_GetFXName_t apiFXGetName{};
+using TrackFX_GetNamedConfigParm_t=bool (*)(MediaTrack*,int,const char*,char*,int);
+using TrackFX_GetIOSize_t=int (*)(MediaTrack*,int,int*,int*);
+static TrackFX_GetNamedConfigParm_t apiFXNamedConfig{};
+static TrackFX_GetIOSize_t apiFXIOSize{};
 static SetTrackSelected_t apiSetTrackSelected{};
 static TrackFX_GetParamName_t apiFXName{};
 static TrackFX_GetParamNormalized_t apiFXNormalized{};
@@ -1164,6 +1168,76 @@ static COLORREF shade(COLORREF c,int d){
 static COLORREF contrastInk(COLORREF c){
   return 299*GetRValue(c)+587*GetGValue(c)+114*GetBValue(c)>145000?rgb(18,22,25):rgb(235,239,242);
 }
+// ReaSurroundPan's input count is independent of the track output width.
+struct NuagePanAxes {int x=-1,y=-1,z=-1;};
+struct NuagePanMap {
+  MediaTrack* track=nullptr;
+  int fx=-1,params=-1,inputs=-1;
+  DWORD checked=0;
+  std::map<int,NuagePanAxes> axes;
+};
+static NuagePanMap g_nuagePanMaps[16];
+static int nuagePanInputCount(MediaTrack* tr,int fx){
+  char value[64]{};
+  if(apiFXNamedConfig&&apiFXNamedConfig(tr,fx,"NUMCHANNELS",value,sizeof(value))){
+    char* end=nullptr;
+    const long n=std::strtol(value,&end,10);
+    if(end!=value&&n>=1&&n<=128)return (int)n;
+  }
+  int inputs=0,outputs=0;
+  if(apiFXIOSize&&apiFXIOSize(tr,fx,&inputs,&outputs)>=0&&inputs>=1&&inputs<=128)
+    return inputs;
+  return -1; // Fall back to the actual complete input parameter groups.
+}
+static bool nuageInputAxis(const char* name,int& input,char& axis){
+  // Exact match: "in 1 X", "in 2 Y", etc. Never match scene X or
+  // accidentally match input 1 against input 10.
+  std::string low(name);
+  for(char& c:low)c=(char)std::tolower((unsigned char)c);
+  const char* p=low.c_str();
+  if(low.compare(0,3,"in ")!=0||!std::isdigit((unsigned char)p[3]))return false;
+  char* end=nullptr;
+  const long n=std::strtol(p+3,&end,10);
+  if(n<1||n>128||!end||*end!=' ')return false;
+  while(*end==' ')++end;
+  if(*end!='x'&&*end!='y'&&*end!='z')return false;
+  axis=*end++;
+  while(*end==' ')++end;
+  if(*end!='\0')return false;
+  input=(int)n;
+  return true;
+}
+static NuagePanMap& nuagePanMap(int slot,MediaTrack* tr,int fx){
+  NuagePanMap& m=g_nuagePanMaps[slot];
+  if(!tr||fx<0||!apiFXNumParams||!apiFXName){m=NuagePanMap{};return m;}
+  const int params=apiFXNumParams(tr,fx),inputs=nuagePanInputCount(tr,fx);
+  const DWORD now=GetTickCount();
+  if(m.track==tr&&m.fx==fx&&m.params==params&&m.inputs==inputs&&now-m.checked<1000)
+    return m;
+  m=NuagePanMap{};
+  m.track=tr;m.fx=fx;m.params=params;m.inputs=inputs;m.checked=now;
+  for(int p=0;p<params;++p){
+    char name[256]{};
+    if(!apiFXName(tr,fx,p,name,sizeof(name)))continue;
+    int input=0;char axis=0;
+    if(!nuageInputAxis(name,input,axis)||(inputs>0&&input>inputs))continue;
+    NuagePanAxes& a=m.axes[input];
+    if(axis=='x')a.x=p;
+    else if(axis=='y')a.y=p;
+    else a.z=p;
+  }
+  return m;
+}
+static void nuagePanDot(HDC dc,int gx,int gy,int side,double nx,double ny,COLORREF ink){
+  const int radius=std::max(2,std::min(3,side/20)),inset=radius+1;
+  const int range=std::max(0,side-2*inset);
+  const int px=gx+inset+(int)std::lround(clamp01(nx)*range);
+  const int py=gy+inset+(int)std::lround(clamp01(ny)*range);
+  auto ob=SelectObject(dc,cachedBrush(ink));
+  auto op=SelectObject(dc,GetStockObject(NULL_PEN));
+  Ellipse(dc,px-radius,py-radius,px+radius+1,py+radius+1);
+  SelectObject(dc,op);SelectObject(dc,ob);
+}
 static double nuageMeterDepth(double db){return 1.0-clamp01((db+60.0)/63.0);}
 static void paintPanel(HDC dc,HWND hwnd,int panel){
   RECT bounds{};GetClientRect(hwnd,&bounds);
@@ -1224,14 +1298,24 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
       line(dc,gx+d,gy,gx+d,gy+graphSide,shade(meterBg,22));
       line(dc,gx,gy+d,gx+graphSide,gy+d,shade(meterBg,22));
     }
+    const int panFX=tr?surroundPanFX(tr):-1;
+    const NuagePanMap& panMap=nuagePanMap(panel*8+i,tr,panFX);
     if(tr){
-      const int panFX=surroundPanFX(tr);
-      double lr=apiGetVal?clamp01((apiGetVal(tr,"D_PAN")+1.0)*0.5):0.5,fr=0.5;
-      if(panFX>=0&&apiFXNumParams&&apiFXNormalized&&apiFXNumParams(tr,panFX)>4){
-        lr=1.0-clamp01(apiFXNormalized(tr,panFX,3));fr=1.0-clamp01(apiFXNormalized(tr,panFX,4));
+      if(panFX>=0&&apiFXNormalized){
+        // Input X/Y are absolute source coordinates, not global scene offsets.
+        // X increases to the right; Y increases towards the front (screen up).
+        for(const auto& entry:panMap.axes){
+          const NuagePanAxes& a=entry.second;
+          if(a.x<0||a.y<0)continue;
+          const double nx=apiFXNormalized(tr,panFX,a.x),ny=apiFXNormalized(tr,panFX,a.y);
+          if(!std::isfinite(nx)||!std::isfinite(ny))continue;
+          nuagePanDot(dc,gx,gy,graphSide,nx,1.0-ny,meterInk);
+        }
+      }else if(panFX<0){
+        // Ordinary native stereo pan remains the fallback without ReaSurroundPan.
+        const double lr=apiGetVal?clamp01((apiGetVal(tr,"D_PAN")+1.0)*0.5):0.5;
+        nuagePanDot(dc,gx,gy,graphSide,lr,0.5,meterInk);
       }
-      const int dotX=gx+3+(int)std::lround(lr*std::max(0,graphSide-6)),dotY=gy+3+(int)std::lround(fr*std::max(0,graphSide-6));
-      rect(dc,dotX-2,dotY-2,5,5,meterInk);
       // Fill the entire available meter lane between the dB scale and
       // the fader. Distribute leftover pixels across the channel legs;
       // no fixed maximum bar width, and no trailing inter-leg gap.
@@ -2165,6 +2249,8 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
   apiFXCount=(TrackFX_GetCount_t)load("TrackFX_GetCount");
   apiFXNumParams=(TrackFX_GetNumParams_t)load("TrackFX_GetNumParams");
   apiFXGetName=(TrackFX_GetFXName_t)load("TrackFX_GetFXName");
+  apiFXNamedConfig=(TrackFX_GetNamedConfigParm_t)load("TrackFX_GetNamedConfigParm");
+  apiFXIOSize=(TrackFX_GetIOSize_t)load("TrackFX_GetIOSize");
   apiSetTrackSelected=(SetTrackSelected_t)load("SetTrackSelected");
   apiFXName=(TrackFX_GetParamName_t)load("TrackFX_GetParamName");
   apiFXNormalized=(TrackFX_GetParamNormalized_t)load("TrackFX_GetParamNormalized");
