@@ -178,13 +178,14 @@ static void releaseFrameBuffer(int panel){
 static int g_bank = 0;  // zero-based first strip in common 16-channel bank
 static bool g_focus = false;
 static int g_page = 0;
-enum NuageRack {RackRouting,RackPre,RackInserts,RackEQ,RackStrip,RackSends,RackCues,RackQuick,RackCount};
+enum NuageRack {RackRouting,RackPre,RackInserts,RackEQ,RackStrip,RackSends,RackCues,RackVCA,RackCount};
 static int g_openRack=-1; // shared across both aligned MixConsole banks
-static bool g_routingMode=false,g_rackPreviewMode=false;
+static bool g_routingMode=false,g_rackPreviewMode=false,g_insertMode=false,g_vcaMode=false;
+static int g_insertPage=0,g_vcaPage=0;
 static int g_previewRack=RackPre;
 static int g_routingPage=0;
-static const char* g_rackNames[RackCount]={"Routing","Pre","Inserts","EQ","Strip","Sends","Cues","Quick"};
-static int rackSlots(int rack){return rack==RackRouting?9:rack==RackPre?6:rack==RackEQ?4:rack==RackStrip?5:rack==RackSends?8:rack==RackCues?4:1;}
+static const char* g_rackNames[RackCount]={"Routing","Pre","Inserts","EQ","Strip","Sends","Cues","VCA"};
+static int rackSlots(int rack){return rack==RackRouting?9:rack==RackPre?6:rack==RackEQ?4:rack==RackStrip?5:rack==RackSends||rack==RackInserts?8:rack==RackCues||rack==RackVCA?4:1;}
 static constexpr int NuageEQGraphH=86;
 static int rackContentHeight(int rack){return rackSlots(rack)*(rack==RackStrip?36:21)+(rack==RackEQ?NuageEQGraphH:0);}
 static int rackHeaderTop(int rack){
@@ -287,6 +288,18 @@ static GetSelectedTrack_t apiGetSelectedTrack{};
 static TrackFX_GetCount_t apiFXCount{};
 static TrackFX_GetNumParams_t apiFXNumParams{};
 static TrackFX_GetFXName_t apiFXGetName{};
+static unsigned int (*apiGroupLow)(MediaTrack*,const char*,unsigned int,unsigned int)=nullptr;
+static unsigned int (*apiGroupHigh)(MediaTrack*,const char*,unsigned int,unsigned int)=nullptr;
+static bool (*apiProjectString)(ReaProject*,const char*,char*,bool)=nullptr;
+static bool (*apiTrackString)(MediaTrack*,const char*,char*,bool)=nullptr;
+static bool (*apiFXGetEnabled)(MediaTrack*,int)=nullptr;
+static void (*apiFXSetEnabled)(MediaTrack*,int,bool)=nullptr;
+static bool (*apiFXGetOpen)(MediaTrack*,int)=nullptr;
+static void (*apiFXShow)(MediaTrack*,int,int)=nullptr;
+static bool (*apiFXSetConfig)(MediaTrack*,int,const char*,const char*)=nullptr;
+static bool (*apiEnumFX)(int,const char**,const char**)=nullptr;
+static int (*apiFXAdd)(MediaTrack*,const char*,bool,int)=nullptr;
+static bool (*apiFXDelete)(MediaTrack*,int)=nullptr;
 using TrackFX_GetNamedConfigParm_t=bool (*)(MediaTrack*,int,const char*,char*,int);
 using TrackFX_GetIOSize_t=int (*)(MediaTrack*,int,int*,int*);
 static TrackFX_GetNamedConfigParm_t apiFXNamedConfig{};
@@ -1481,7 +1494,104 @@ static bool routeWouldLoop(MediaTrack* source,MediaTrack* destination){
   }
   return false;
 }
-struct RouteOption{std::string name;int input=-1;MediaTrack* dest=nullptr;};
+// VCA rack uses native group membership; selecting a group is a UI cursor,
+// not a reassignment. Other groups and all lead flags remain untouched.
+static const char* vcaFlags[]={"VOLUME_VCA_FOLLOW","SOLO_FOLLOW","MUTE_FOLLOW"};
+static const char* vcaLabels[]={"VCA FOLLOW","SOLO FOLLOW","MUTE FOLLOW"};
+static unsigned int vcaMask(MediaTrack* tr,int flag,int group){
+  if(!tr||flag<0||flag>=3||group<1||group>64)return 0;
+  auto fn=group>32?apiGroupHigh:apiGroupLow;
+  return fn?fn(tr,vcaFlags[flag],0,0):0;
+}
+static bool vcaOn(MediaTrack* tr,int flag,int group){
+  return group>=1&&group<=64&&(vcaMask(tr,flag,group)&(1u<<((group-1)%32)))!=0;
+}
+static int vcaGroup(MediaTrack* tr){
+  if(!tr||isSurfaceMaster(tr))return 0;
+  char b[4096]{};
+  if(apiTrackString&&apiTrackString(tr,"P_EXT:ReaNuage_VCA_Group",b,false)&&b[0]){
+    const int g=std::atoi(b);return g>=1&&g<=64?g:0;
+  }
+  // If no UI selection has been saved, show the first existing follower group.
+  for(int half=0;half<2;++half){
+    auto fn=half?apiGroupHigh:apiGroupLow;
+    if(!fn)continue;
+    unsigned int mask=0;for(const auto* flag:vcaFlags)mask|=fn(tr,flag,0,0);
+    for(int i=0;i<32;++i)if(mask&(1u<<i))return half*32+i+1;
+  }
+  return 0;
+}
+static std::string vcaGroupName(int group){
+  if(group<1||group>64)return "Select group";
+  char b[4096]{};
+  const std::string key="TRACK_GROUP_NAME:"+std::to_string(group);
+  if(apiProjectString&&apiProjectString(nullptr,key.c_str(),b,false)&&b[0])
+    return std::to_string(group)+" "+b;
+  return "Group "+std::to_string(group);
+}
+static void selectVCAGroup(MediaTrack* tr,int group){
+  if(!routeValid(tr)||isSurfaceMaster(tr)||!apiTrackString||group<0||group>64)return;
+  char b[32]{};std::snprintf(b,sizeof(b),"%d",group);
+  apiTrackString(tr,"P_EXT:ReaNuage_VCA_Group",b,true);
+}
+static void toggleVCA(MediaTrack* tr,int flag){
+  const int group=vcaGroup(tr);
+  if(!routeValid(tr)||flag<0||flag>=3||group<1||group>64)return;
+  auto fn=group>32?apiGroupHigh:apiGroupLow;if(!fn)return;
+  const unsigned int bit=1u<<((group-1)%32);
+  if(apiUndoBegin&&apiUndoEnd)apiUndoBegin(nullptr);
+  fn(tr,vcaFlags[flag],bit,vcaOn(tr,flag,group)?0u:bit);
+  if(apiUndoBegin&&apiUndoEnd)apiUndoEnd(nullptr,"ReaNuage group follow",-1);
+  redrawNuageRacks();
+}
+static Param getInlineVCA(MediaTrack* tr){
+  const int group=vcaGroup(tr);
+  if(g_vcaPage==0)return {"VCA GROUP",vcaGroupName(group),0.};
+  const bool on=vcaOn(tr,g_vcaPage-1,group);
+  return {vcaLabels[g_vcaPage-1],group==0?"--":on?"ON":"OFF",on?1.:0.};
+}
+// Resolve effective native mixer slots rather than compact chain indices.
+static int insertSlot(MediaTrack* tr,int fx){
+  if(!tr||fx<0||!apiFXCount||fx>=apiFXCount(tr))return -1;
+  char b[64]{};
+  if(apiFXNamedConfig&&apiFXNamedConfig(tr,fx,"chain_index_to_slot",b,sizeof(b))){
+    char* end=nullptr;const long v=std::strtol(b,&end,10);
+    if(end!=b&&v>=0&&v<4096)return (int)v;
+  }
+  // Older REAPER versions expose a compact chain only.
+  return fx;
+}
+static int insertFX(MediaTrack* tr,int slot){
+  if(!tr||!apiFXCount||slot<0)return -1;
+  for(int i=0,n=apiFXCount(tr);i<n;++i)if(insertSlot(tr,i)==slot)return i;
+  return -1;
+}
+static std::string insertName(MediaTrack* tr,int fx){
+  char b[512]{};
+  if(fx<0||!apiFXGetName||!apiFXGetName(tr,fx,b,sizeof(b)))return "No Effect";
+  std::string name(b);
+  const auto colon=name.find(": ");if(colon!=std::string::npos&&colon<8)name.erase(0,colon+2);
+  return name;
+}
+static void toggleInsert(MediaTrack* tr,int slot){
+  const int fx=insertFX(tr,slot);
+  if(fx<0||!apiFXGetEnabled||!apiFXSetEnabled)return;
+  if(apiUndoBegin&&apiUndoEnd)apiUndoBegin(nullptr);
+  apiFXSetEnabled(tr,fx,!apiFXGetEnabled(tr,fx));
+  if(apiUndoBegin&&apiUndoEnd)apiUndoEnd(nullptr,"ReaNuage insert bypass",-1);
+  redrawNuageRacks();
+}
+static void openInsertEditor(MediaTrack* tr,int slot){
+  const int fx=insertFX(tr,slot);
+  if(fx>=0&&apiFXShow)apiFXShow(tr,fx,apiFXGetOpen&&apiFXGetOpen(tr,fx)?2:3);
+  redrawNuageRacks();
+}
+static Param getInlineInsert(MediaTrack* tr){
+  const int fx=insertFX(tr,g_insertPage);
+  return {"INSERT "+std::to_string(g_insertPage+1),insertName(tr,fx),
+          fx>=0&&apiFXGetEnabled&&apiFXGetEnabled(tr,fx)?1.:0.};
+}
+struct RouteOption{std::string name;int input=-1;MediaTrack* dest=nullptr;std::string fxName;};
 struct RouteMenu{
   bool open=false;int panel=0,strip=0,slot=0,rack=RackRouting,selected=0,first=0,state=-1;
   MediaTrack* track=nullptr;
@@ -1498,6 +1608,56 @@ static bool routeMenuValid(){
   return g_routeMenu.open&&routeValid(g_routeMenu.track)&&
     trackAt(g_bank+g_routeMenu.panel*8+g_routeMenu.strip)==g_routeMenu.track&&
     (!apiProjectChangeCount||apiProjectChangeCount(nullptr)==g_routeMenu.state);
+}
+static void openVCAMenu(int panel,int strip){
+  closeRouteMenu();
+  MediaTrack* tr=trackAt(g_bank+panel*8+strip);
+  if(!routeValid(tr)||isSurfaceMaster(tr))return;
+  RouteMenu m;m.open=true;m.panel=panel;m.strip=strip;m.rack=RackVCA;m.track=tr;
+  m.state=apiProjectChangeCount?apiProjectChangeCount(nullptr):-1;
+  const int current=vcaGroup(tr);
+  m.options.push_back({"No group selected",0,nullptr});
+  for(int g=1;g<=64;++g)m.options.push_back({vcaGroupName(g),g,nullptr});
+  m.selected=current;
+  g_routeMenu=std::move(m);redrawNuageRacks();
+}
+static void openInsertMenu(int panel,int strip,int slot){
+  closeRouteMenu();
+  MediaTrack* tr=trackAt(g_bank+panel*8+strip);
+  if(!routeValid(tr)||slot<0||slot>=16)return;
+  RouteMenu m;m.open=true;m.panel=panel;m.strip=strip;m.rack=RackInserts;m.slot=slot;m.track=tr;
+  m.state=apiProjectChangeCount?apiProjectChangeCount(nullptr):-1;
+  const int fx=insertFX(tr,slot);
+  m.options.push_back({fx>=0?"Keep "+insertName(tr,fx):"Cancel / No Effect",-1,nullptr});
+  if(fx>=0){
+    m.options.push_back({"Open plug-in editor",-2,nullptr});
+    m.options.push_back({"Select in FX chain",-3,nullptr});
+    m.options.push_back({apiFXGetEnabled&&apiFXGetEnabled(tr,fx)?"Bypass":"Enable",-4,nullptr});
+  }else if(apiEnumFX&&apiFXAdd){
+    for(int i=0;i<16384;++i){
+      const char* name=nullptr;const char* ident=nullptr;
+      if(!apiEnumFX(i,&name,&ident))break;
+      if(name&&*name)m.options.push_back({name,-5,nullptr,name});
+    }
+    std::stable_sort(m.options.begin()+1,m.options.end(),[](const RouteOption& a,const RouteOption& b){return a.name<b.name;});
+  }
+  g_routeMenu=std::move(m);redrawNuageRacks();
+}
+static void addInsert(MediaTrack* tr,int slot,const std::string& name){
+  if(!routeValid(tr)||!apiFXCount||!apiFXAdd||!apiFXDelete||name.empty()||insertFX(tr,slot)>=0)return;
+  const int n=apiFXCount(tr);int pos=n;
+  for(int i=0;i<n;++i)if(insertSlot(tr,i)>slot){pos=i;break;}
+  // Do not permit a sparse add on hosts lacking native slot hint support.
+  if(pos!=slot&&!apiFXSetConfig){routeNotice("Indexed FX slots unavailable");return;}
+  if(apiUndoBegin&&apiUndoEnd)apiUndoBegin(nullptr);
+  const int fx=apiFXAdd(tr,name.c_str(),false,-1000-pos);
+  if(fx>=0){
+    const std::string hint=std::to_string(slot);
+    if(apiFXSetConfig)apiFXSetConfig(tr,fx,"slot_hint",hint.c_str());
+    if(insertSlot(tr,fx)!=slot){apiFXDelete(tr,fx);routeNotice("Could not place FX in requested slot");}
+  }else routeNotice("Could not instantiate FX");
+  if(apiUndoBegin&&apiUndoEnd)apiUndoEnd(nullptr,"ReaNuage add insert",-1);
+  redrawNuageRacks();
 }
 static int logicalRouteSlot(int rack,int slot){return rack==RackRouting?slot+7:rack==RackCues?slot+16:slot;}
 static void openRouteMenu(int panel,int strip,int slot,int rack=RackRouting){
@@ -1605,6 +1765,15 @@ static void confirmRouteMenu(){
   const RouteMenu& m=g_routeMenu;const RouteOption choice=m.options[m.selected];
   MediaTrack* tr=m.track;const int slot=m.slot,rack=m.rack;
   closeRouteMenu();
+  if(rack==RackVCA){selectVCAGroup(tr,choice.input);redrawNuageRacks();return;}
+  if(rack==RackInserts){
+    const int fx=insertFX(tr,slot);
+    if(choice.input==-2){if(fx>=0&&apiFXShow)apiFXShow(tr,fx,3);}
+    else if(choice.input==-3){if(fx>=0&&apiFXShow)apiFXShow(tr,fx,1);}
+    else if(choice.input==-4)toggleInsert(tr,slot);
+    else if(choice.input==-5)addInsert(tr,slot,choice.fxName);
+    return;
+  }
   if(apiUndoBegin&&apiUndoEnd)apiUndoBegin(nullptr);
   if(rack==RackRouting&&slot==0){
     if(!apiSetVal||!apiSetVal(tr,"I_RECINPUT",choice.input))routeNotice("Could not set input");
@@ -1627,7 +1796,7 @@ static RouteMenuLayout routeMenuLayout(int width,int height){
   l.w=std::min(width-8,std::max(220,width/4));
   l.x=std::clamp(g_routeMenu.strip*width/8+4,4,std::max(4,width-l.w-4));
   l.count=std::min((int)g_routeMenu.options.size(),std::max(1,(height-16)/l.row));
-  const int want=(int)std::lround((rackHeaderTop(g_routeMenu.rack)+20+g_routeMenu.slot*21+19)*height/768.0);
+  const int want=(int)std::lround((rackHeaderTop(g_routeMenu.rack)+20+(g_routeMenu.rack==RackInserts?g_routeMenu.slot%8:g_routeMenu.slot)*21+19)*height/768.0);
   l.y=std::clamp(want,4,std::max(4,height-l.count*l.row-4));
   g_routeMenu.first=std::clamp(g_routeMenu.first,0,std::max(0,(int)g_routeMenu.options.size()-l.count));
   if(g_routeMenu.selected<g_routeMenu.first)g_routeMenu.first=g_routeMenu.selected;
@@ -1844,7 +2013,7 @@ static SendRow sendRowGeometry(int x,int w){
 }
 static bool beginExtraRack(HWND hwnd,int panel,int px,int py,int width,int height){
   const int rack=g_openRack;
-  if((rack!=RackStrip&&rack!=RackSends&&rack!=RackCues)||panel<0||panel>1||width<=0||height<=0||px<0||px>=width)return false;
+  if((rack!=RackStrip&&rack!=RackSends&&rack!=RackCues&&rack!=RackVCA&&rack!=RackInserts)||panel<0||panel>1||width<=0||height<=0||px<0||px>=width)return false;
   auto Y=[height](int v){return (int)std::lround(v*height/768.0);};
   const int pitch=rack==RackStrip?36:21,top=rackHeaderTop(rack)+20;
   int slot=-1,sub=0;
@@ -1855,6 +2024,17 @@ static bool beginExtraRack(HWND hwnd,int panel,int px,int py,int width,int heigh
   int strip=0;while(strip<7&&px>=(strip+1)*width/8)++strip;
   MediaTrack* tr=trackAt(g_bank+panel*8+strip);if(!routeValid(tr))return true;
   const int x=strip*width/8,w=(strip+1)*width/8-x;
+  if(rack==RackVCA){
+    if(slot==0)openVCAMenu(panel,strip);else toggleVCA(tr,slot-1);
+    return true;
+  }
+  if(rack==RackInserts){
+    const int logical=(g_insertPage/8)*8+slot,fx=insertFX(tr,logical);
+    if(px<x+24&&fx>=0)toggleInsert(tr,logical);
+    else if(px>=x+w-24&&fx>=0)openInsertEditor(tr,logical);
+    else openInsertMenu(panel,strip,logical);
+    return true;
+  }
   if(rack==RackStrip){
     const int fx=channelStripFX(tr);if(fx<0)return true;
     if(sub<Y(14)){if(apiUndoBegin&&apiUndoEnd)apiUndoBegin(nullptr);toggleStrip(tr,slot);if(apiUndoBegin&&apiUndoEnd)apiUndoEnd(nullptr,"ReaNuage strip enable",-1);redrawNuageRacks();return true;}
@@ -1954,6 +2134,25 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
             const int sx=isAltHeld()?r.freqX:r.gainX,sw=isAltHeld()?r.freqW:r.gainW;
             rect(dc,sx,sy+sh-2,sw,2,rgb(133,171,191));
           }
+        }else if(r==RackVCA){
+          const int group=vcaGroup(tr);const bool active=slot>0&&vcaOn(tr,slot-1,group);
+          const COLORREF accent=rgb(133,171,191),color=slot==0&&group>0?shade(accent,-50):active?accent:recess;
+          rect(dc,x+4,sy,w-8,sh,color);
+          const std::string value=slot==0?vcaGroupName(group):vcaLabels[slot-1];
+          label(dc,value,x+8,sy,w-30,sh,font(10),contrastInk(color),false,true);
+          label(dc,slot==0?"v":active?"ON":"OFF",right-28,sy,24,sh,font(10),contrastInk(color),true,true);
+          if(g_vcaMode&&!g_focus&&g_vcaPage==slot)rect(dc,x+4,sy,2,sh,accent);
+        }else if(r==RackInserts){
+          const int logical=(g_insertPage/8)*8+slot,fx=insertFX(tr,logical);
+          const bool on=fx>=0&&apiFXGetEnabled&&apiFXGetEnabled(tr,fx);
+          const COLORREF accent=rgb(47,191,191),color=on?accent:recess;
+          rect(dc,x+4,sy,18,sh,color);
+          label(dc,std::to_string(logical+1),x+4,sy,18,sh,font(10),contrastInk(color),true,true);
+          rect(dc,x+24,sy,std::max(1,w-48),sh,fx>=0?shade(accent,on?-65:-100):recess);
+          label(dc,insertName(tr,fx),x+26,sy,std::max(1,w-52),sh,font(10),rgb(230,235,232));
+          rect(dc,right-22,sy,18,sh,fx>=0?shade(accent,-65):recess);
+          if(fx>=0)label(dc,"E",right-22,sy,18,sh,font(10),contrastInk(shade(accent,-65)),true,true);
+          if(g_insertMode&&!g_focus&&g_insertPage==logical)rect(dc,x+4,sy+sh-2,w-8,2,accent);
         }else if(r==RackStrip){
           const int fx=channelStripFX(tr);const auto& spec=stripSpecs[slot];const bool on=stripOn(tr,fx,slot);
           const int hh=std::max(1,Y(14)),sliderY=sy+hh,sliderH=std::max(1,sh-hh);
@@ -2077,6 +2276,8 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
     if(g_focus)p=getFocusParam(focus,g_page*16+panel*8+i);
     else if(tr){
       if(g_routingMode)p=getInlineRouting(tr);
+      else if(g_vcaMode)p=getInlineVCA(tr);
+      else if(g_insertMode)p=getInlineInsert(tr);
       else if(g_rackPreviewMode)p={g_rackNames[g_previewRack],"--",0.0};
       else if(g_stripMode)p=getInlineStrip(tr);
       else if(g_auxMode)p=getInlineAux(tr);
@@ -2084,7 +2285,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
       else if(g_eqMode)p=getInlineEQ(tr);
       else p=getInlinePan(tr);
     }
-    const COLORREF accent=g_routingMode?nuageInputRouteColor():g_filterMode?(g_prePage<2?rgb(47,191,47):rgb(133,171,191)):g_stripMode?stripColor():g_auxMode?sendColor(g_cueMode,false):g_eqMode?nuageEQColor():rgb(129,61,65);
+    const COLORREF accent=g_routingMode||g_vcaMode?nuageInputRouteColor():g_insertMode?rgb(47,191,191):g_filterMode?(g_prePage<2?rgb(47,191,47):rgb(133,171,191)):g_stripMode?stripColor():g_auxMode?sendColor(g_cueMode,false):g_eqMode?nuageEQColor():rgb(129,61,65);
     if(tr||g_focus){
       rect(dc,x+5,encoder+Y(4),w-10,std::max(2,Y(4)),accent);
       label(dc,p.title,x+5,encoder+Y(10),w-10,Y(20),font(12),ink,true,true);
@@ -2628,6 +2829,13 @@ class ILP2Surface final:public IReaperControlSurface{
       if(g_routeMenu.panel==unit&&g_routeMenu.strip==strip)moveRouteMenu(ticks);
       return;
     }
+    if(!g_focus&&g_vcaMode){
+      if(g_vcaPage==0){openNuageRack(RackVCA);openVCAMenu(unit,strip);if(g_routeMenu.open)moveRouteMenu(ticks);}
+      return;
+    }
+    if(!g_focus&&g_insertMode){
+      openNuageRack(RackInserts);openInsertMenu(unit,strip,g_insertPage);if(g_routeMenu.open)moveRouteMenu(ticks);return;
+    }
     if(!g_focus&&(g_routingMode||g_rackPreviewMode))return;
     const int index=unit*8+strip;
     MediaTrack* track=g_focus?focusedTrack():trackAt(g_bank+index);
@@ -2707,7 +2915,7 @@ class ILP2Surface final:public IReaperControlSurface{
     if(down)markAltUsed();
     if(down&&note>=0x28&&note<=0x31&&g_eqDrag.hwnd)finishEQDrag();
     if(down&&g_routeMenu.open&&((note>=0x28&&note<=0x31)))closeRouteMenu();
-    if(down&&note>=0x28&&note<=0x2D)g_stripMode=false;
+    if(down&&note>=0x28&&note<=0x2D)g_stripMode=g_insertMode=g_vcaMode=false;
     if(note==0x28){ // MCU TRACK = Routing, ALT+TRACK = Pre preview
       if(down){
         g_routingMode=!isAltPhysical();g_rackPreviewMode=false;
@@ -2719,12 +2927,14 @@ class ILP2Surface final:public IReaperControlSurface{
         g_auxMode=true;g_cueMode=isAltPhysical();g_focus=false;g_auxPage=0;openNuageRack(g_cueMode?RackCues:RackSends);}
     }else if(note==0x2A){ // Standard MCU Pan/Surround assignment
       if(down){g_routingMode=g_rackPreviewMode=false;g_panMode=true;g_eqMode=false;g_filterMode=false;g_auxMode=false;g_focus=false;g_panPage=0;}
-    }else if(note==0x2B||note==0x2D){ // PLUG-IN = Inserts; INSTRUMENT/DYN = Strip; physical ALT+INSTRUMENT = Quick
+    }else if(note==0x2B||note==0x2D){ // PLUG-IN = Inserts; INSTRUMENT/DYN = Strip; physical ALT+INSTRUMENT = VCA
       if(down){
         g_routingMode=false;g_rackPreviewMode=true;
         g_panMode=g_eqMode=g_filterMode=g_auxMode=g_focus=false;
-        g_previewRack=note==0x2B?(isAltPhysical()?RackStrip:RackInserts):(isAltPhysical()?RackQuick:RackStrip);
+        g_previewRack=note==0x2B?(isAltPhysical()?RackStrip:RackInserts):(isAltPhysical()?RackVCA:RackStrip);
         if(g_previewRack==RackStrip){g_stripMode=true;g_stripPage=0;g_rackPreviewMode=false;}
+        if(g_previewRack==RackVCA){g_vcaMode=true;g_vcaPage=0;g_rackPreviewMode=false;}
+        if(g_previewRack==RackInserts){g_insertMode=true;g_insertPage=0;g_rackPreviewMode=false;}
         openNuageRack(g_previewRack);
       }
     }else if(note==0x2C){ // Standard MCU EQ assignment
@@ -2733,6 +2943,8 @@ class ILP2Surface final:public IReaperControlSurface{
     }else if(note==0x30||note==0x31){ // MCU Channel left/right = inline page navigation
       if(down&&g_routingMode&&!g_focus)
         g_routingPage=std::clamp(g_routingPage+(note==0x30?-1:1),0,8);
+      else if(down&&g_insertMode&&!g_focus)g_insertPage=std::clamp(g_insertPage+(note==0x30?-1:1),0,15);
+      else if(down&&g_vcaMode&&!g_focus)g_vcaPage=std::clamp(g_vcaPage+(note==0x30?-1:1),0,3);
       else if(down&&g_rackPreviewMode&&!g_focus){}
       else if(down&&g_stripMode&&!g_focus)
         g_stripPage=std::clamp(g_stripPage+(note==0x30?-1:1),0,4);
@@ -2795,6 +3007,20 @@ class ILP2Surface final:public IReaperControlSurface{
         if(status==0x90&&m[2]!=0){
           if(isAltHeld()){openNuageRack(RackRouting);openRouteMenu(unit,strip,g_routingPage);}
           else if(g_routingPage>0)toggleRouteMute(trackAt(g_bank+unit*8+strip),g_routingPage+7);
+        }
+        return;
+      }
+      if(!g_focus&&(g_vcaMode||g_insertMode)){
+        if(status==0x90&&m[2]!=0){
+          MediaTrack* tr=trackAt(g_bank+unit*8+strip);
+          if(g_vcaMode){
+            if(g_vcaPage==0){openNuageRack(RackVCA);openVCAMenu(unit,strip);}
+            else toggleVCA(tr,g_vcaPage-1);
+          }else if(isShiftHeld()||insertFX(tr,g_insertPage)<0){
+            openNuageRack(RackInserts);openInsertMenu(unit,strip,g_insertPage);
+          }else if(isAltHeld())openInsertEditor(tr,g_insertPage);
+          else toggleInsert(tr,g_insertPage);
+          redrawNuageRacks();
         }
         return;
       }
@@ -3103,6 +3329,18 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
   apiFXCount=(TrackFX_GetCount_t)load("TrackFX_GetCount");
   apiFXNumParams=(TrackFX_GetNumParams_t)load("TrackFX_GetNumParams");
   apiFXGetName=(TrackFX_GetFXName_t)load("TrackFX_GetFXName");
+  apiGroupLow=(decltype(apiGroupLow))load("GetSetTrackGroupMembership");
+  apiGroupHigh=(decltype(apiGroupHigh))load("GetSetTrackGroupMembershipHigh");
+  apiProjectString=(decltype(apiProjectString))load("GetSetProjectInfo_String");
+  apiTrackString=(decltype(apiTrackString))load("GetSetMediaTrackInfo_String");
+  apiFXGetEnabled=(decltype(apiFXGetEnabled))load("TrackFX_GetEnabled");
+  apiFXSetEnabled=(decltype(apiFXSetEnabled))load("TrackFX_SetEnabled");
+  apiFXGetOpen=(decltype(apiFXGetOpen))load("TrackFX_GetOpen");
+  apiFXShow=(decltype(apiFXShow))load("TrackFX_Show");
+  apiFXSetConfig=(decltype(apiFXSetConfig))load("TrackFX_SetNamedConfigParm");
+  apiEnumFX=(decltype(apiEnumFX))load("EnumInstalledFX");
+  apiFXAdd=(decltype(apiFXAdd))load("TrackFX_AddByName");
+  apiFXDelete=(decltype(apiFXDelete))load("TrackFX_Delete");
   apiFXNamedConfig=(TrackFX_GetNamedConfigParm_t)load("TrackFX_GetNamedConfigParm");
   apiFXIOSize=(TrackFX_GetIOSize_t)load("TrackFX_GetIOSize");
   apiSetTrackSelected=(SetTrackSelected_t)load("SetTrackSelected");
