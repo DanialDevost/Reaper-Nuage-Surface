@@ -455,6 +455,54 @@ static bool g_stationaryCursor=true;
 static int g_stationaryAction=0;
 static bool g_stationaryHook=false,g_stationaryToggleHook=false,g_stationaryAccel=false;
 static gaccel_register_t g_stationaryRegistration{};
+// Shared wheel state, independent of the surface instance or display.
+enum class WheelMode { Jog, Zoom, Scroll };
+static WheelMode g_wheelMode=WheelMode::Jog;
+static unsigned g_wheelRevision=0;
+static ReaProject* (*apiWheelProject)(int,char*,int)=nullptr;
+static bool g_quickZoom=false;
+static ReaProject* g_quickZoomProject=nullptr;
+static double g_quickZoomStart=0,g_quickZoomEnd=0;
+struct WheelAction {
+  const char* id; const char* name; WheelMode mode; bool quick;
+  int command=0; bool registered=false; gaccel_register_t accel{};
+};
+static WheelAction g_wheelActions[]={
+  {"REANUAGE_WHEEL_JOG","ReaNuage: Wheel - Jog",WheelMode::Jog,false},
+  {"REANUAGE_WHEEL_ZOOM","ReaNuage: Wheel - Zoom",WheelMode::Zoom,false},
+  {"REANUAGE_WHEEL_SCROLL","ReaNuage: Wheel - Scroll",WheelMode::Scroll,false},
+  {"REANUAGE_WHEEL_QUICK_ZOOM","ReaNuage: Wheel - Quick Zoom (toggle)",WheelMode::Jog,true}
+};
+static void refreshWheelActions(){
+  if(apiJogRefreshToolbar)for(const auto& a:g_wheelActions)if(a.registered)apiJogRefreshToolbar(a.command);
+}
+static void setWheelMode(WheelMode mode){
+  ++g_wheelRevision;
+  if(g_wheelMode==mode)return;
+  g_wheelMode=mode;refreshWheelActions();
+}
+static bool quickZoomActive(){
+  return g_quickZoom&&apiWheelProject&&apiWheelProject(-1,nullptr,0)==g_quickZoomProject;
+}
+static void toggleQuickZoom(){
+  if(!apiWheelProject||!apiJogArrange||!apiJogCursor)return;
+  ReaProject* p=apiWheelProject(-1,nullptr,0);
+  if(!p)return;
+  double a=0,b=0;
+  if(quickZoomActive()){
+    a=g_quickZoomStart;b=g_quickZoomEnd;g_quickZoom=false;g_quickZoomProject=nullptr;
+  }else{
+    apiJogArrange(p,false,0,0,&a,&b);
+    const double width=b-a;
+    if(!std::isfinite(width)||width<=0.0)return;
+    g_quickZoomStart=a;g_quickZoomEnd=b;g_quickZoomProject=p;g_quickZoom=true;
+    const double zoomed=width/8.0;
+    a=std::max(0.0,apiJogCursor(p)-zoomed*0.5);b=a+zoomed;
+  }
+  apiJogArrange(p,true,0,0,&a,&b);
+  if(apiJogUpdateArrange)apiJogUpdateArrange();
+  refreshWheelActions();
+}
 static constexpr int JogSnapAction=1157,JogGridLeft=40646,JogGridRight=40647;
 struct JogRefreshScope{
   JogRefreshScope(){if(apiJogRefresh)apiJogRefresh(1);}
@@ -541,6 +589,10 @@ static void readMidiSettings(){
   }
 }
 static bool stationaryCommandHook(int command,int){
+  for(const auto& a:g_wheelActions)if(a.registered&&a.command==command){
+    if(a.quick)toggleQuickZoom();else setWheelMode(a.mode);
+    return true;
+  }
   if(!g_stationaryAction||command!=g_stationaryAction)return false;
   g_stationaryCursor=!g_stationaryCursor;
   const auto path=midiSettingsPath();
@@ -549,6 +601,8 @@ static bool stationaryCommandHook(int command,int){
   return true;
 }
 static int stationaryToggleHook(int command){
+  for(const auto& a:g_wheelActions)if(a.registered&&a.command==command)
+    return (a.quick?quickZoomActive():g_wheelMode==a.mode)?1:0;
   return g_stationaryAction&&command==g_stationaryAction?(g_stationaryCursor?1:0):-1;
 }
 static void unregisterStationaryAction(){
@@ -556,6 +610,10 @@ static void unregisterStationaryAction(){
   if(g_stationaryToggleHook)g_host->Register("-toggleaction",(void*)stationaryToggleHook);
   if(g_stationaryHook)g_host->Register("-hookcommand",(void*)stationaryCommandHook);
   if(g_stationaryAccel)g_host->Register("-gaccel",&g_stationaryRegistration);
+  for(auto& a:g_wheelActions){
+    if(a.registered)g_host->Register("-gaccel",&a.accel);
+    a.registered=false;a.command=0;
+  }
   g_stationaryHook=g_stationaryToggleHook=g_stationaryAccel=false;g_stationaryAction=0;
 }
 static void registerStationaryAction(){
@@ -568,7 +626,13 @@ static void registerStationaryAction(){
   g_stationaryAccel=g_host->Register("gaccel",&g_stationaryRegistration)!=0;
   g_stationaryHook=g_host->Register("hookcommand",(void*)stationaryCommandHook)!=0;
   g_stationaryToggleHook=g_host->Register("toggleaction",(void*)stationaryToggleHook)!=0;
-  if(!g_stationaryAccel||!g_stationaryHook||!g_stationaryToggleHook)unregisterStationaryAction();
+  if(!g_stationaryAccel||!g_stationaryHook||!g_stationaryToggleHook){unregisterStationaryAction();return;}
+  for(auto& a:g_wheelActions){
+    a.command=g_host->Register("command_id",(void*)a.id);
+    if(!a.command)continue;
+    a.accel.accel.cmd=(WORD)a.command;a.accel.desc=a.name;
+    a.registered=g_host->Register("gaccel",&a.accel)!=0;
+  }
 }
 static void writeMidiPort(int which,int value){
   g_midiPorts[which]=value;
@@ -4229,7 +4293,9 @@ class ILP2Surface final:public IReaperControlSurface{
   void resetSelectDoublePress(){lastSelectPress.set(nullptr);lastSelectUnit=lastSelectStrip=-1;lastSelectAt=0;}
   int transportLastCtrl=-1,transportLastShift=-1;
   // MCU ZOOM is a wheel-mode selector, not an encoder assignment.
-  bool jogZoomMode=false,jogZoomHeld=false,jogZoomUsed=false,jogZoomPrevious=false;
+  bool jogZoomHeld=false,jogZoomUsed=false;
+  WheelMode jogZoomPrevious=WheelMode::Jog;
+  unsigned jogZoomPressRevision=0,jogSeenRevision=0;
   DWORD jogZoomDownAt=0;
   static constexpr DWORD JogZoomHoldMs=300;
   static constexpr int MCUZoomNote=0x64;
@@ -4275,11 +4341,27 @@ class ILP2Surface final:public IReaperControlSurface{
     }
     if(apiJogUpdateArrange)apiJogUpdateArrange();
   }
+  void applyScrollBatch(const std::vector<JogTick>& ticks){
+    if(!apiJogArrange||!apiJogZoom)return;
+    const double zoom=apiJogZoom();
+    if(!std::isfinite(zoom)||zoom<=0.0)return;
+    double start=0,end=0;apiJogArrange(nullptr,false,0,0,&start,&end);
+    const double width=end-start;
+    if(!std::isfinite(width)||width<=0.0)return;
+    int steps=0;for(const auto& t:ticks)steps+=std::clamp(t.delta,-8,8);
+    // View-only movement, independent of snap and stationary cursor.
+    const double next=std::max(0.0,start+steps*24.0/zoom);
+    if(next==start)return;
+    {JogRefreshScope refresh;start=next;end=next+width;apiJogArrange(nullptr,true,0,0,&start,&end);}
+    if(apiJogUpdateArrange)apiJogUpdateArrange();
+  }
   void applyJogBatch(const std::vector<JogTick>& ticks){
     if(ticks.empty())return;
     markAltUsed();
+    if(jogSeenRevision!=g_wheelRevision){jogSeenRevision=g_wheelRevision;resetJogAcceleration();}
     if(jogZoomHeld)jogZoomUsed=true;
-    if(jogZoomMode){applyZoomBatch(ticks);return;}
+    if(g_wheelMode==WheelMode::Zoom){applyZoomBatch(ticks);return;}
+    if(g_wheelMode==WheelMode::Scroll){applyScrollBatch(ticks);return;}
     // Do not replace native transport/scrub behavior while playing, paused or recording.
     if(!stoppedForJog()||!apiJogCursor||!apiJogLocate||!apiJogZoom||!apiJogToggle||!apiJogCommand){
       resetJogAcceleration();
@@ -4579,7 +4661,7 @@ class ILP2Surface final:public IReaperControlSurface{
     transportLight(1,0x5D,(state&1)==0);
     transportLight(2,0x5E,(state&1)!=0);
     transportLight(3,0x5F,(state&4)!=0);
-    transportLight(4,MCUZoomNote,jogZoomMode);
+    transportLight(4,MCUZoomNote,g_wheelMode==WheelMode::Zoom);
   }
   void processTransport(const MIDI_event_t* event){
     if(!event||event->size<3)return;
@@ -4590,15 +4672,18 @@ class ILP2Surface final:public IReaperControlSurface{
       if(down&&!jogZoomHeld){
         markAltUsed();
         jogZoomHeld=true;jogZoomUsed=false;jogZoomDownAt=GetTickCount();
-        jogZoomPrevious=jogZoomMode;jogZoomMode=!jogZoomMode;
+        jogZoomPrevious=g_wheelMode;
+        setWheelMode(g_wheelMode==WheelMode::Zoom?WheelMode::Jog:WheelMode::Zoom);
+        jogZoomPressRevision=g_wheelRevision;
         resetJogAcceleration();
       }else if(!down&&jogZoomHeld){
         // A short tap latches; holding and turning (or a long hold)
         // restores the previous mode on release, as on the Nuage Master.
-        if(jogZoomUsed||GetTickCount()-jogZoomDownAt>=JogZoomHoldMs)jogZoomMode=jogZoomPrevious;
+        // A keyboard/MFD action issued while Zoom is held takes precedence.
+        if(jogZoomPressRevision==g_wheelRevision&&(jogZoomUsed||GetTickCount()-jogZoomDownAt>=JogZoomHoldMs))setWheelMode(jogZoomPrevious);
         jogZoomHeld=false;jogZoomUsed=false;resetJogAcceleration();
       }
-      transportLight(4,MCUZoomNote,jogZoomMode);
+      transportLight(4,MCUZoomNote,g_wheelMode==WheelMode::Zoom);
       return;
     }
     if(processGlobalMCU(2,event))return;
@@ -5255,6 +5340,7 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
   apiJogRefresh=(decltype(apiJogRefresh))load("PreventUIRefresh");
   apiJogUpdateArrange=(decltype(apiJogUpdateArrange))load("UpdateArrange");
   apiJogRefreshToolbar=(decltype(apiJogRefreshToolbar))load("RefreshToolbar");
+  apiWheelProject=(decltype(apiWheelProject))load("EnumProjects");
   readMidiSettings();
   apiGetTrackUIPeak=(GetTrackUIPeak_t)load("Track_GetPeakInfo");
 
