@@ -2797,6 +2797,9 @@ struct LiveMeterLayout {
   COLORREF bg=0,ink=0,base=0;
 };
 static LiveMeterLayout g_liveMeters[2][8]{};
+struct FocusMeter {MediaTrack* track=nullptr;int x=0,y=0,w=0,h=0;};
+static FocusMeter g_focusMeter[2]{};
+
 static void paintNuendoMeter(HDC dc,int x,int bottom,int w,int h,int fullH){
   if(w<=0||h<=0||fullH<=0)return;
   // A fixed 256-sample ramp anchored to the meter scale, not to each peak.
@@ -2859,12 +2862,25 @@ static void paintLiveMeter(HDC dc,const LiveMeterLayout& l,int panel,int strip){
   rect(dc,x+3,l.bottom+Y(3),w-6,Y(17),l.bg);
   label(dc,gain,x+3,l.bottom+Y(3),w-6,Y(17),std::max(8,Y(11)),l.ink,true);
 }
+static void paintFocusMeterLive(HDC dc,int panel){
+  const auto& m=g_focusMeter[panel];
+  if(!m.track||m.track!=unitFocusTrack(panel)||!routeValid(m.track)||m.w<1||m.h<1)return;
+  rect(dc,m.x,m.y,m.w,m.h,rgb(17,21,24));
+  const int ch=channelCount(m.track),gap=m.w>=ch*3?1:0,usable=std::max(ch,m.w-gap*(ch-1));
+  for(int c=0;c<ch;++c){
+    const int x=m.x+c*usable/ch+c*gap,w=(c+1)*usable/ch-c*usable/ch;
+    const double peak=apiGetTrackUIPeak?apiGetTrackUIPeak(m.track,c):0.;
+    const int h=(int)std::lround(m.h*(1.-nuageMeterDepth(ampDB(peak))));
+    if(h>0)paintNuendoMeter(dc,x,m.y+m.h,w,h,m.h);
+  }
+}
 static void paintLivePanel(HDC dc,int panel){
   PerfScope perf(PerfLive);RenderCacheScope scope;
   for(int i=0;i<8;++i){
     const auto& l=g_liveMeters[panel][i];
     if(!unitFocused(panel)&&l.tr==trackAt(g_bank+panel*8+i))paintLiveMeter(dc,l,panel,i);
   }
+  if(unitFocused(panel))paintFocusMeterLive(dc,panel);
   for(const auto& m:g_liveGR[panel])paintLiveGR(dc,m);
 }
 static void invalidateLivePanel(HWND hwnd,int panel,int w,int h){
@@ -2874,6 +2890,9 @@ static void invalidateLivePanel(HWND hwnd,int panel,int w,int h){
   if(!unitFocused(panel)){
     RECT meter{0,Y(386)+Y(5)+std::max(10,std::min(w/8-14,Y(88)))+Y(12),w,Y(690)-Y(3)};
     InvalidateRect(hwnd,&meter,FALSE);
+  }else{
+    const auto& m=g_focusMeter[panel];
+    if(m.track){RECT r{m.x,m.y,m.x+m.w,m.y+m.h};InvalidateRect(hwnd,&r,FALSE);}
   }
   for(const auto& m:g_liveGR[panel]){
     RECT r{m.x,m.y,m.x+m.w,m.y+m.h};InvalidateRect(hwnd,&r,FALSE);
@@ -2881,9 +2900,103 @@ static void invalidateLivePanel(HWND hwnd,int panel,int w,int h){
   }
 }
 
+// Persistent selected-channel overview, independent of the focused knobset.
+static void paintChannelOverview(HDC dc,MediaTrack* tr,int panel,int x,int y,int w,int h,COLORREF base,COLORREF ink){
+  const int fx=channelStripFX(tr),hh=std::max(13,h/12),pitch=std::max(8,(h-hh-3)/9),font=std::clamp(pitch-5,8,12);
+  const int selected=g_unitFocus[panel].rack;
+  const int columns[]={RackRouting,RackPre,RackInserts,RackSends,RackCues,RackVCA};
+  const char* names[]={"ROUTING","PRE","INSERTS","SENDS","CUES","VCA"};
+  const COLORREF recess=shade(base,-28),head=shade(base,8);
+  rect(dc,x,y,w,h,recess);
+  for(int col=0;col<6;++col){
+    const int rack=columns[col],left=x+col*w/6,right=x+(col+1)*w/6,cw=right-left;
+    if(cw<10)continue;
+    rect(dc,left+1,y+1,cw-2,hh,head);
+    label(dc,names[col],left+2,y+1,cw-4,hh,font,ink,true,true);
+    if(rack==selected)rect(dc,left+2,y+hh-1,cw-4,2,encoderAccent(panel,0));
+    for(int row=0;row<9;++row){
+      const int sy=y+hh+3+row*pitch,sh=std::max(1,pitch-2);
+      if(sy+sh>y+h)break;
+      std::string v;COLORREF accent=rgb(133,171,191);bool on=false;
+      if(rack==RackRouting){
+        if(row==0){v="IN  "+nuageInputRoute(tr);on=tr&&nuageInputRoute(tr)!="No Bus";accent=nuageInputRouteColor();}
+        else{const int slot=row+7;v="O"+std::to_string(row)+"  "+nuageOutputRoute(tr,slot);const int send=nuageRouteSend(tr,slot);on=auxSendValid(tr,send)&&auxValue(tr,send,"B_MUTE",0)<.5;accent=nuageOutputRouteColor();}
+      }else if(rack==RackPre&&row<4){
+        const int indices[]={1,0,4,5};const int i=indices[row];const auto p=preRead(tr,fx,i);
+        v=p.title+"  "+p.value;on=preActive(tr,fx,i);accent=i<4?rgb(47,191,47):rgb(133,171,191);
+        if(row<2){const auto slope=preRead(tr,fx,i+2);if(slope.value!="--")v+="  "+slope.value;}
+      }else if(rack==RackInserts&&row<8){
+        const int slot=(selected==RackInserts?g_unitFocus[panel].page:0)*8+row;
+        const int f=insertFX(tr,slot);v=std::to_string(slot+1)+"  "+insertName(tr,f);on=f>=0&&apiFXGetEnabled&&apiFXGetEnabled(tr,f);accent=rgb(47,191,191);
+      }else if(rack==RackSends&&row<8){
+        const int send=nuageRouteSend(tr,row);const bool exists=auxSendValid(tr,send),pre=exists&&auxValue(tr,send,"I_SENDMODE",0)!=0;
+        on=exists&&auxValue(tr,send,"B_MUTE",0)<.5;accent=sendColor(false,pre);
+        v=std::to_string(row+1)+"  "+(exists?std::string(pre?"P ":"F ")+auxDestinationName(tr,send)+"  "+sendRead(tr,row,false).value:"No Bus");
+      }else if(rack==RackCues&&row<8){
+        const int logical=16+row/2,send=nuageRouteSend(tr,logical);const bool exists=auxSendValid(tr,send),pre=exists&&auxValue(tr,send,"I_SENDMODE",0)!=0;
+        on=exists&&auxValue(tr,send,"B_MUTE",0)<.5;accent=sendColor(true,pre);
+        if(row%2==0)v=std::to_string(row/2+1)+"  "+(exists?auxDestinationName(tr,send):"No Bus");
+        else if(exists)v=sendRead(tr,logical,false).value+"   "+sendRead(tr,logical,true).value;
+      }else if(rack==RackVCA&&row<4){
+        const int group=vcaGroup(tr);v=row==0?vcaGroupName(group):vcaLabels[row-1];on=row==0?group>0:vcaOn(tr,row-1,group);
+      }
+      const COLORREF bg=on?shade(accent,-66):shade(base,-20);
+      rect(dc,left+3,sy,cw-6,sh,bg);
+      if(on)rect(dc,left+3,sy,2,sh,accent);
+      label(dc,v,left+7,sy,cw-12,sh,font,contrastInk(bg));
+    }
+  }
+}
+static void paintChannelPanView(HDC dc,MediaTrack* tr,int panel,int x,int y,int w,int h,bool elevation,COLORREF ink){
+  if(w<12||h<12)return;
+  const COLORREF bg=rgb(17,21,24),grid=rgb(43,51,56),cross=rgb(75,88,96);
+  const int side=std::max(8,std::min(w-8,h-8)),gx=x+(w-side)/2,gy=y+(h-side)/2;
+  rect(dc,gx,gy,side,side,bg);
+  for(int j=0;j<=4;++j){const int d=j*(side-1)/4;line(dc,gx+d,gy,gx+d,gy+side-1,j==2?cross:grid);line(dc,gx,gy+d,gx+side-1,gy+d,j==2?cross:grid);}
+  const int fx=surroundPanFX(tr);
+  if(tr&&fx>=0&&apiFXNormalized){
+    const auto& map=nuagePanMap(panel*8,tr,fx);
+    int count=map.inputs;if(count<1)for(const auto& e:map.axes)count=std::max(count,e.first);
+    for(const auto& e:map.axes){
+      const auto& a=e.second;const int vertical=elevation?a.z:a.y;
+      if(a.x<0||vertical<0)continue;
+      const double nx=apiFXNormalized(tr,fx,a.x),ny=apiFXNormalized(tr,fx,vertical);
+      if(!std::isfinite(nx)||!std::isfinite(ny))continue;
+      const int radius=std::clamp(side/44,2,7),inset=radius+1,range=std::max(0,side-2*inset);
+      const int px=gx+inset+(int)std::lround(clamp01(1.-nx)*range),py=gy+inset+(int)std::lround(clamp01(1.-ny)*range);
+      const auto ob=SelectObject(dc,cachedBrush(nuageInputColor(e.first,count))),op=SelectObject(dc,GetStockObject(NULL_PEN));
+      Ellipse(dc,px-radius,py-radius,px+radius+1,py+radius+1);SelectObject(dc,op);SelectObject(dc,ob);
+    }
+  }else if(tr&&!elevation){const double lr=apiGetVal?clamp01((apiGetVal(tr,"D_PAN")+1.)*.5):.5;nuagePanDot(dc,gx,gy,side,lr,.5,ink);}
+}
+static void paintChannelMiniGraphs(HDC dc,MediaTrack* tr,int panel,int x,int y,int w,int h,COLORREF base,COLORREF ink){
+  const int fx=channelStripFX(tr),hh=std::max(12,h/5),font=std::clamp(hh-3,8,12);
+  const COLORREF bg=rgb(17,21,24),head=shade(base,8);
+  for(int k=0;k<3;++k){
+    const int left=x+k*w/3,right=x+(k+1)*w/3,cw=right-left;
+    rect(dc,left+2,y,cw-4,h,shade(base,-12));
+    rect(dc,left+3,y+1,cw-6,hh,head);
+    label(dc,k==0?"PAN":k==1?"EQ":"CHANNEL STRIP",left+5,y+1,cw-10,hh,font,ink,true,true);
+    const int gy=y+hh+4,gh=h-hh-8;
+    if(k==0)paintChannelPanView(dc,tr,panel,left+5,gy,cw-10,gh,false,ink);
+    else if(k==1)paintNuageEQGraph(dc,tr,fx,left+6,gy,cw-12,gh);
+    else{
+      const int cellW=(cw-12)/5;
+      for(int m=0;m<5;++m){
+        const int bx=left+6+m*cellW;const bool on=stripOn(tr,fx,m);
+        rect(dc,bx+1,gy,cellW-2,gh,bg);
+        label(dc,stripSpecs[m].title,bx+1,gy,cellW-2,std::max(10,gh/3),font,on?stripColor():ink,true,true);
+        if(stripSpecs[m].meter&&gh>16){
+          LiveGR meter{tr,m,bx+3,gy+gh/2,std::max(1,cellW-6),std::max(2,gh/3),false,0,0,0,0,font,bg,rgb(224,189,55),0,0};
+          g_liveGR[panel].push_back(meter);paintLiveGR(dc,meter);
+        }else label(dc,on?"ON":"OFF",bx+1,gy+gh/2,cellW-2,gh/2,font,ink,true);
+      }
+    }
+  }
+}
 static void paintPanel(HDC dc,HWND hwnd,int panel){
   PerfScope perf(PerfFull);RenderCacheScope cacheScope;
-  g_liveGR[panel].clear();for(auto& m:g_liveMeters[panel])m=LiveMeterLayout{};
+  g_liveGR[panel].clear();g_focusMeter[panel]=FocusMeter{};for(auto& m:g_liveMeters[panel])m=LiveMeterLayout{};
   RECT bounds{};GetClientRect(hwnd,&bounds);
   const int width=std::max(1,(int)bounds.right),height=std::max(1,(int)bounds.bottom);
   auto Y=[height](int y){return (int)std::lround(y*height/768.0);};
@@ -3128,87 +3241,66 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
     line(dc,x,focused?encoder:overview,x,height,edge);
   }
   if(focused){
-    // Channel Settings takes the entire area above the eight encoder cells.
-    // Do not render the hidden bank's racks, panners or level meters.
+    // Nuage Channel Settings: constant selected-track overview, fixed
+    // right meter, and lower contextual panel above the encoder displays.
+    const int meterW=std::clamp(width/10,Y(62),Y(150));
+    const int contentRight=width-meterW-Y(8),contentX=Y(8),contentW=std::max(1,contentRight-contentX);
+    const int rack=g_unitFocus[panel].rack;
     rect(dc,3,Y(3),width-6,encoder-Y(6),recess);
     const COLORREF tc=focus&&apiGetTrackColor?(COLORREF)(apiGetTrackColor(focus)&0xffffff):header;
-    rect(dc,5,Y(5),width-10,Y(32),header);
-    rect(dc,5,Y(5),6,Y(32),tc?tc:rgb(133,171,191));
-    label(dc,std::string("CHANNEL FOCUS  |  ")+(focus?trackName(focus,0):"No channel selected")+"  |  "+focusModeName(panel),16,Y(5),width-32,Y(32),font(17),ink,false,true);
-    const int rack=g_unitFocus[panel].rack;
-    const int contentTop=Y(42),contentBottom=encoder-Y(8),contentH=std::max(1,contentBottom-contentTop);
+    rect(dc,5,Y(5),width-10,Y(30),header);
+    rect(dc,5,Y(5),6,Y(30),tc?tc:rgb(133,171,191));
+    label(dc,std::string("Channel: ")+(focus?trackName(focus,0):"No channel selected"),16,Y(5),width-32,Y(30),font(17),ink,true,true);
+    paintChannelOverview(dc,focus,panel,contentX,Y(40),contentW,Y(222),base,ink);
+    paintChannelMiniGraphs(dc,focus,panel,contentX,Y(268),contentW,Y(88),base,ink);
+    const int mt=Y(65),mb=encoder-Y(33),mx=contentRight+Y(8),mr=width-Y(8),scaleW=Y(28);
+    const int barsX=mx+scaleW,barsW=std::max(1,mr-barsX-Y(3));
+    rect(dc,mx,Y(40),mr-mx,encoder-Y(48),shade(base,-18));
+    label(dc,"LEVEL",mx,Y(40),mr-mx,Y(21),font(12),ink,true,true);
+    g_focusMeter[panel]={focus,barsX,mt,barsW,std::max(1,mb-mt)};
+    paintFocusMeterLive(dc,panel);
+    for(int db:{3,0,-12,-24,-36,-48,-60}){
+      const int yy=mt+(int)std::lround((mb-mt)*nuageMeterDepth(db));
+      label(dc,(db>0?"+":"")+std::to_string(db),mx,yy-Y(6),scaleW-2,Y(12),font(10),ink,true);
+    }
+    if(focus&&apiGetVal){const double vol=apiGetVal(focus,"D_VOL");char v[32]{};if(vol>0)std::snprintf(v,sizeof(v),"%+.1f dB",ampDB(vol));else std::snprintf(v,sizeof(v),"-inf dB");label(dc,v,mx,mb+Y(5),mr-mx,Y(20),font(11),ink,true);}
+    const int top=Y(362),bottom=encoder-Y(8),body=top+Y(23),h=std::max(1,bottom-body);
+    rect(dc,contentX,top,contentW,bottom-top,shade(base,-12));
+    rect(dc,contentX,top,contentW,Y(21),header);
+    label(dc,focusModeName(panel),contentX+6,top,contentW-12,Y(21),font(13),ink,true,true);
     if(rack==RackStrip){
-      paintFocusStrip(dc,focus,panel,g_unitFocus[panel].page,8,contentTop,width-16,contentH,base,ink);
+      paintFocusStrip(dc,focus,panel,g_unitFocus[panel].page,contentX+3,body,contentW-6,h,base,ink);
     }else if(rack==RackEQ){
-      // Large EQ response graph with axes; values remain in the encoder row.
-      const int gx=Y(44),gy=contentTop+Y(12),gw=width-gx-Y(16),gh=std::max(8,contentH-Y(46));
+      const int gx=contentX+Y(35),gy=body+Y(6),gw=contentRight-gx-Y(12),gh=std::max(8,h-Y(30));
       paintNuageEQGraph(dc,focus,channelStripFX(focus),gx,gy,gw,gh);
-      const COLORREF axisInk=rgb(154,169,177);
       for(int db=-24;db<=24;db+=12){
         const int yy=gy+3+(int)std::lround((.5-db/48.)*(gh-7));
-        label(dc,(db>0?"+":"")+std::to_string(db),4,yy-Y(8),gx-8,Y(16),font(12),axisInk,true);
+        label(dc,(db>0?"+":"")+std::to_string(db),contentX,yy-Y(6),gx-contentX-3,Y(12),font(10),ink,true);
       }
       for(double hz:{20.,100.,1000.,10000.,20000.}){
         const int xx=gx+3+(int)std::lround(nuageCurve::hzToX(hz)*(gw-7));
-        char t[16]{};
-        if(hz>=1000.)std::snprintf(t,sizeof(t),"%.0fk",hz/1000.);
-        else std::snprintf(t,sizeof(t),"%.0f",hz);
-        const int tw=Y(40),tx=std::clamp(xx-tw/2,4,std::max(4,width-tw-4));
-        label(dc,t,tx,gy+gh+Y(3),tw,Y(20),font(12),axisInk,true);
+        char t[16]{};if(hz>=1000.)std::snprintf(t,sizeof(t),"%.0fk",hz/1000.);else std::snprintf(t,sizeof(t),"%.0f",hz);
+        const int tw=Y(40),tx=std::clamp(xx-tw/2,contentX,std::max(contentX,contentRight-tw));
+        label(dc,t,tx,gy+gh+Y(2),tw,Y(18),font(10),ink,true);
       }
     }else if(rack<0){
-      // Full-size selected-channel spatial graph. Reuse the tested
-      // ReaSurroundPan coordinates and role colours, not the banked graph.
-      const int side=std::max(10,std::min(width-Y(50),contentH-Y(42)));
-      const int gx=(width-side)/2,gy=contentTop+Y(20);
-      const COLORREF bg=rgb(17,21,24),grid=rgb(43,51,56),cross=rgb(75,88,96);
-      rect(dc,gx,gy,side,side,bg);
-      for(int j=0;j<=10;++j){
-        const int d=j*(side-1)/10;
-        line(dc,gx+d,gy,gx+d,gy+side-1,j==5?cross:grid);
-        line(dc,gx,gy+d,gx+side-1,gy+d,j==5?cross:grid);
-      }
-      label(dc,"FRONT",gx,gy-Y(20),side,Y(18),font(12),ink,true,true);
-      label(dc,"REAR",gx,gy+side+Y(2),side,Y(18),font(12),ink,true,true);
-      label(dc,"L",gx-Y(22),gy+side/2-Y(10),Y(20),Y(20),font(13),ink,true,true);
-      label(dc,"R",gx+side+2,gy+side/2-Y(10),Y(20),Y(20),font(13),ink,true,true);
-      const int fx=surroundPanFX(focus);
-      if(focus&&fx>=0&&apiFXNormalized){
-        const auto& map=nuagePanMap(panel*8,focus,fx);
-        int count=map.inputs;
-        if(count<1){count=0;for(const auto& e:map.axes)if(e.second.x>=0&&e.second.y>=0)count=std::max(count,e.first);}
-        for(const auto& e:map.axes){
-          const auto& p=e.second;if(p.x<0||p.y<0)continue;
-          const double nx=apiFXNormalized(focus,fx,p.x),ny=apiFXNormalized(focus,fx,p.y);
-          if(!std::isfinite(nx)||!std::isfinite(ny))continue;
-          const int radius=std::clamp(side/65,3,9),inset=radius+1,range=std::max(0,side-2*inset);
-          const int px=gx+inset+(int)std::lround(clamp01(1.-nx)*range),py=gy+inset+(int)std::lround(clamp01(1.-ny)*range);
-          const auto oldBrush=SelectObject(dc,cachedBrush(nuageInputColor(e.first,count)));
-          const auto oldPen=SelectObject(dc,GetStockObject(NULL_PEN));
-          Ellipse(dc,px-radius,py-radius,px+radius+1,py+radius+1);
-          SelectObject(dc,oldPen);SelectObject(dc,oldBrush);
-          label(dc,std::to_string(e.first),px+radius+2,py-Y(8),Y(25),Y(16),font(10),ink);
-        }
-      }else if(focus){
-        const double lr=apiGetVal?clamp01((apiGetVal(focus,"D_PAN")+1.)*.5):.5;
-        nuagePanDot(dc,gx,gy,side,lr,.5,ink);
-      }
+      const int half=contentW/2;
+      label(dc,"TOP VIEW  /  L-R  F-R",contentX,body,half,Y(18),font(11),ink,true,true);
+      label(dc,"FRONT VIEW  /  L-R  B-T",contentX+half,body,contentW-half,Y(18),font(11),ink,true,true);
+      paintChannelPanView(dc,focus,panel,contentX,body+Y(18),half,h-Y(18),false,ink);
+      paintChannelPanView(dc,focus,panel,contentX+half,body+Y(18),contentW-half,h-Y(18),true,ink);
     }else{
-      // Other knobsets retain their existing parameter cards, expanded to
-      // the available editor canvas without changing encoder bindings.
-      const int cellW=width/4,cellH=std::max(1,contentH/2);
+      const int cellW=contentW/4,cellH=std::max(1,h/2);
       for(int j=0;j<8;++j){
         const auto c=focusCell(focus,panel,j);const auto p=focusRead(focus,c);
-        const int x=(j%4)*cellW+7,y=contentTop+(j/4)*cellH,w=std::max(1,cellW-14),h=std::max(1,cellH-5);
-        rect(dc,x,y,w,h,header);
+        const int x=contentX+(j%4)*cellW+4,y=body+(j/4)*cellH,w=std::max(1,cellW-8),ch=std::max(1,cellH-5);
+        rect(dc,x,y,w,ch,header);
         if(c.kind==FocusNone)continue;
-        const int titleH=Y(30);
-        label(dc,p.title,x+5,y+Y(8),w-10,titleH,font(15),ink,true,true);
-        const int by=y+std::max(Y(40),h/2-Y(18)),bh=std::max(1,std::min(Y(42),h-Y(45)));
-        paintEQSlider(dc,p,x+8,by,w-16,bh,false,true,font(16),focusAccent(panel));
+        label(dc,p.title,x+4,y+Y(4),w-8,Y(22),font(12),ink,true,true);
+        const int by=y+std::max(Y(26),ch/2-Y(12)),bh=std::max(1,std::min(Y(28),ch-Y(30)));
+        paintEQSlider(dc,p,x+6,by,w-12,bh,false,true,font(13),encoderAccent(panel,j));
         const auto sw=focusSwitch(focus,c,panel,j);
-        if(sw.available&&by+bh+Y(20)<y+h)
-          label(dc,sw.label+(sw.on?"  ON":"  OFF"),x+6,by+bh,w-12,Y(24),font(12),sw.on?rgb(133,171,191):ink,true);
+        if(sw.available&&by+bh+Y(14)<y+ch)label(dc,sw.label+(sw.on?"  ON":"  OFF"),x+4,by+bh,w-8,Y(16),font(10),sw.on?encoderAccent(panel,j):ink,true);
       }
     }
   }
