@@ -180,7 +180,8 @@ enum NuageRack {RackRouting,RackPre,RackInserts,RackEQ,RackStrip,RackSends,RackC
 struct UnitFocus {bool active=false;int rack=-1,page=0;MediaTrack* track=nullptr;std::string guid;};
 static UnitFocus g_unitFocus[2];
 static bool unitFocused(int unit){return unit>=0&&unit<2&&g_unitFocus[unit].active;}
-static int g_lastFocusUnit=0;
+static int g_focusOwner=-1;
+static bool g_channelSettings=false;
 static int g_openRack=-1; // shared across both aligned MixConsole banks
 static bool g_routingMode=false,g_rackPreviewMode=false,g_insertMode=false,g_vcaMode=false;
 static int g_insertPage=0,g_vcaPage=0;
@@ -613,22 +614,46 @@ static void setUnitFocusTrack(int unit,MediaTrack* tr){
   if(unit<0||unit>1||!routeValid(tr))return;
   auto& f=g_unitFocus[unit];f.track=tr;f.guid=focusGuid(tr);
 }
-static void toggleChannelFocus(int unit){
-  if(unit<0||unit>1)return;
-  auto& f=g_unitFocus[unit];
-  if(f.active){f=UnitFocus{};redrawNuageRacks();return;}
-  // Prefer the most recently selected channel on this surface, then
-  // the REAPER-selected track within its current eight-channel bank.
-  MediaTrack* tr=nullptr;
-  if(routeValid(f.track)&&(!f.guid.empty()?focusGuid(f.track)==f.guid:true))
-    for(int i=0;i<8;++i)if(trackAt(g_bank+unit*8+i)==f.track&&apiGetVal&&apiGetVal(f.track,"I_SELECTED")>.5){tr=f.track;break;}
-  if(!tr)for(int i=0;i<8;++i){
-    MediaTrack* t=trackAt(g_bank+unit*8+i);
-    if(t&&apiGetVal&&apiGetVal(t,"I_SELECTED")>.5){tr=t;break;}
+// One shared Channel Settings session follows the selected track's actual
+// bank membership. The receiving MIDI port does not determine ownership.
+static int focusOwnerFor(MediaTrack* tr){
+  if(!routeValid(tr))return -1;
+  for(int i=0;i<16;++i)if(trackAt(g_bank+i)==tr)return i/8;
+  return -1;
+}
+static MediaTrack* channelSettingsSelection(){
+  MediaTrack* tr=focusedTrack();
+  if(routeValid(tr)&&apiGetVal&&apiGetVal(tr,"I_SELECTED")>.5)return tr;
+  // GetSelectedTrack omits the master; consider any selected banked track
+  // only when the host did not supply a regular selected track.
+  for(int i=0;i<16;++i){
+    MediaTrack* t=trackAt(g_bank+i);
+    if(routeValid(t)&&apiGetVal&&apiGetVal(t,"I_SELECTED")>.5)return t;
   }
-  if(!tr)return;
-  f.active=true;f.rack=currentInlineRack();f.page=0;setUnitFocusTrack(unit,tr);g_lastFocusUnit=unit;
+  return nullptr;
+}
+static void closeChannelSettings(){
+  g_channelSettings=false;g_focusOwner=-1;
+  for(auto& f:g_unitFocus)f=UnitFocus{};
   redrawNuageRacks();
+}
+static void reconcileChannelSettings(){
+  if(!g_channelSettings)return;
+  MediaTrack* tr=channelSettingsSelection();
+  const int owner=focusOwnerFor(tr);
+  if(owner<0){closeChannelSettings();return;}
+  if(owner==g_focusOwner&&unitFocusTrack(owner)==tr)return;
+  const int rack=g_focusOwner>=0?g_unitFocus[g_focusOwner].rack:currentInlineRack();
+  const int page=g_focusOwner>=0?g_unitFocus[g_focusOwner].page:0;
+  for(auto& f:g_unitFocus)f=UnitFocus{};
+  auto& f=g_unitFocus[owner];f.active=true;f.rack=rack;f.page=page;
+  setUnitFocusTrack(owner,tr);g_focusOwner=owner;
+  redrawNuageRacks();
+}
+static void toggleChannelFocus(){
+  if(g_channelSettings){closeChannelSettings();return;}
+  if(focusOwnerFor(channelSettingsSelection())<0)return;
+  g_channelSettings=true;reconcileChannelSettings();
 }
 static void drawKnob(HDC dc,int cx,int cy,int radius,double pos,COLORREF accent){
   HBRUSH b=CreateSolidBrush(rgb(32,39,49)); HPEN pen=CreatePen(PS_SOLID,2,rgb(65,79,91));
@@ -2776,7 +2801,7 @@ static LRESULT CALLBACK winProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
       else if(wp==VK_LEFT)g_bank=std::max(0,g_bank-16);
       else if(wp==VK_UP)g_bank=std::max(0,g_bank-1);
       else if(wp==VK_DOWN)g_bank=std::min(std::max(0,count-1),g_bank+1);
-      else if(wp=='F'){finishEQDrag();closeRouteMenu();toggleChannelFocus((int)GetWindowLongPtr(hwnd,GWLP_USERDATA));}
+      else if(wp=='F'){finishEQDrag();closeRouteMenu();toggleChannelFocus();}
       else if(wp==VK_NEXT||wp==VK_PRIOR){const auto k=activeKnobset((int)GetWindowLongPtr(hwnd,GWLP_USERDATA));if(k.page)*k.page=std::clamp(*k.page+(wp==VK_NEXT?1:-1),0,k.count-1);}
       else return DefWindowProc(hwnd,msg,wp,lp);
       for(auto w:g_windows)if(w)InvalidateRect(w,nullptr,FALSE);
@@ -3088,6 +3113,8 @@ class ILP2Surface final:public IReaperControlSurface{
       u.touched[i]=false;
       u.altTouchUnity[i]=false;
     }
+    reconcileChannelSettings();
+    if(g_routeMenu.open&&!routeMenuValid())closeRouteMenu();
     sync();
     for(HWND w:g_windows)if(w)InvalidateRect(w,nullptr,FALSE);
   }
@@ -3212,7 +3239,7 @@ class ILP2Surface final:public IReaperControlSurface{
     }
     if(down)markAltUsed();
     if(note==0x33){ // Steinberg MCU EDIT (Global View on stock MCU overlay)
-      if(down){finishEQDrag();closeRouteMenu();toggleChannelFocus(source<2?source:g_lastFocusUnit);}
+      if(down){finishEQDrag();closeRouteMenu();refreshMixerTracks(true);toggleChannelFocus();}
       return true;
     }
     if(note>=0x36&&note<=0x3D){
@@ -3229,7 +3256,7 @@ class ILP2Surface final:public IReaperControlSurface{
       if(down){
         auto& f=g_unitFocus[source];const bool alt=isAltPhysical();
         f.rack=note==0x28?(alt?RackPre:RackRouting):note==0x29?(alt?RackCues:RackSends):note==0x2A?-1:note==0x2B?(alt?RackStrip:RackInserts):note==0x2C?(alt?RackPre:RackEQ):(alt?RackVCA:RackStrip);
-        f.page=0;g_lastFocusUnit=source;redrawNuageRacks();
+        f.page=0;redrawNuageRacks();
       }
       return true;
     }
@@ -3286,11 +3313,11 @@ class ILP2Surface final:public IReaperControlSurface{
     const int trackIndex=g_bank+unit*8+strip;
     MediaTrack* track=trackAt(trackIndex);
     if(!track)return;
-    setUnitFocusTrack(unit,track);g_lastFocusUnit=unit;
-    if(unitFocused(unit)){
+    if(g_channelSettings){
       closeRouteMenu();
       if(apiSetOnlySelected)apiSetOnlySelected(track);
       else if(apiSetTrackSelected){for(int i=0,n=surfaceTrackCount();i<n;++i)if(MediaTrack* t=trackAt(i))apiSetTrackSelected(t,t==track);}
+      reconcileChannelSettings();
       redrawNuageRacks();return;
     }
     const DWORD now=GetTickCount();
@@ -3461,7 +3488,7 @@ public:
       ShowWindow(w,IsZoomed(w)?SW_SHOWMAXIMIZED:SW_SHOWNORMAL);
   }
   ~ILP2Surface() override{
-    g_altLatched=false;for(auto& f:g_unitFocus)f=UnitFocus{};g_lastFocusUnit=0;
+    g_altLatched=false;closeChannelSettings();
     for(int i=0;i<3;++i){g_altHeld[i]=g_altUsed[i]=g_shiftHeld[i]=false;g_altStart[i]=0;}
     // Capture both ILP2 placements while the HWNDs are still valid.
     saveWindowPositions();
@@ -3490,6 +3517,7 @@ public:
     return false;
   }
   void Run() override{
+    reconcileChannelSettings();
     for(int i=0;i<2;++i){
       midi_Input* in=units[i].input;
       if(!in)continue;
@@ -3521,6 +3549,8 @@ public:
       }
       for(HWND w:g_windows)if(w)InvalidateRect(w,nullptr,FALSE);
     }
+    reconcileChannelSettings();
+    if(g_routeMenu.open&&!routeMenuValid())closeRouteMenu();
     sync();
     syncTransport();
   }
