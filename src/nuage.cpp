@@ -184,9 +184,9 @@ static bool g_routingMode=false,g_rackPreviewMode=false;
 static int g_previewRack=RackPre;
 static int g_routingPage=0;
 static const char* g_rackNames[RackCount]={"Routing","Pre","Inserts","EQ","Strip","Sends","Cues","Quick"};
-static int rackSlots(int rack){return rack==RackRouting?9:rack==RackPre?6:rack==RackEQ?4:1;}
+static int rackSlots(int rack){return rack==RackRouting?9:rack==RackPre?6:rack==RackEQ?4:rack==RackStrip?5:rack==RackSends?8:rack==RackCues?4:1;}
 static constexpr int NuageEQGraphH=86;
-static int rackContentHeight(int rack){return rackSlots(rack)*21+(rack==RackEQ?NuageEQGraphH:0);}
+static int rackContentHeight(int rack){return rackSlots(rack)*(rack==RackStrip?36:21)+(rack==RackEQ?NuageEQGraphH:0);}
 static int rackHeaderTop(int rack){
   return 3+rack*20+(g_openRack>=0&&g_openRack<rack?rackContentHeight(g_openRack):0);
 }
@@ -207,8 +207,9 @@ static bool g_eqMode = false;     // MCU EQ assignment, also owns filters graph
 static bool g_filterMode = false; // Nuage Pre knobset
 static int g_prePage=0;
 static bool g_auxMode=false;     // MCU Aux sends 1..8
-static bool g_auxPanMode=false;  // Alt+MCU Aux pan and pre/post
-static int g_auxPage=0;         // four pairs, logical send slots 1..8
+static bool g_cueMode=false,g_stripMode=false;
+static int g_stripPage=0;
+static int g_auxPage=0;         // 8 send pages or 4 cue pages
 static int g_eqPage = 0;         // 0..3: one page per Nuage EQ band
 static bool g_altHeld[3]{},g_altUsed[3]{};
 static DWORD g_altStart[3]{};
@@ -1185,7 +1186,7 @@ static void pressInlineFilter(MediaTrack* tr){
 // Resolve the same fixed logical slots in Sends and Routing.
 static int nuageRouteSend(MediaTrack* tr,int slot);
 static int auxSendIndex(){
-  return (g_auxPage/2)*4+(g_auxPage%2)+(isAltHeld()?2:0);
+  return (g_cueMode?16:0)+g_auxPage;
 }
 static bool auxSendValid(MediaTrack* tr,int index){
   return tr&&apiSendCount&&apiSendValue&&index>=0&&index<apiSendCount(tr,0);
@@ -1218,7 +1219,7 @@ static double auxValue(MediaTrack* tr,int index,const char* key,double fallback)
 static Param getInlineAux(MediaTrack* tr){
   const int logical=auxSendIndex(),send=nuageRouteSend(tr,logical);
   if(!auxSendValid(tr,send))return {"AUX "+std::to_string(logical+1),"--",0.5};
-  const bool pan=g_auxPanMode;
+  const bool pan=isAltHeld();
   if(pan){
     const double v=std::clamp(auxValue(tr,send,"D_PAN",0.),-1.0,1.0);
     char buffer[32]{};
@@ -1238,7 +1239,7 @@ static Param getInlineAux(MediaTrack* tr){
 static void changeAuxEncoder(MediaTrack* tr,int ticks){
   const int send=nuageRouteSend(tr,auxSendIndex());
   if(!ticks||!auxSendValid(tr,send)||!apiSetSendValue)return;
-  if(g_auxPanMode){
+  if(isAltHeld()){
     const double pan=auxValue(tr,send,"D_PAN",0.);
     apiSetSendValue(tr,0,send,"D_PAN",std::clamp(pan+ticks*0.02,-1.0,1.0));
   }else{
@@ -1249,17 +1250,64 @@ static void changeAuxEncoder(MediaTrack* tr,int ticks){
       next<=-90.0?0.0:std::pow(10.0,next/20.0));
   }
 }
-static void pressInlineAux(MediaTrack* tr){
-  const int send=nuageRouteSend(tr,auxSendIndex());
-  if(!auxSendValid(tr,send)||!apiSetSendValue)return;
-  if(g_auxPanMode){
-    // REAPER: 0 = post-fader, 2 = post-FX / pre-fader.
-    const int mode=(int)std::lround(auxValue(tr,send,"I_SENDMODE",0));
-    apiSetSendValue(tr,0,send,"I_SENDMODE",mode==2?0.0:2.0);
-  }else{
-    const bool muted=auxValue(tr,send,"B_MUTE",0)>=0.5;
-    apiSetSendValue(tr,0,send,"B_MUTE",muted?0.0:1.0);
+static Param sendRead(MediaTrack* tr,int logical,bool pan){
+  const int send=nuageRouteSend(tr,logical);
+  if(!auxSendValid(tr,send))return {"","--",0.0};
+  if(pan){
+    const double v=std::clamp(auxValue(tr,send,"D_PAN",0.),-1.,1.);
+    char buf[32]{};std::snprintf(buf,sizeof(buf),"%s%.0f",v<0?"L":v>0?"R":"C",std::abs(v)*100);
+    return {"PAN",buf,(v+1)*.5};
   }
+  const double vol=std::max(0.,auxValue(tr,send,"D_VOL",0.));
+  const double db=vol<=0?-90.:20*std::log10(vol);
+  return {"LEVEL",auxLevelText(tr,send),clamp01((db+90)/102.)};
+}
+static void sendSetNormalized(MediaTrack* tr,int logical,bool pan,double v){
+  const int send=nuageRouteSend(tr,logical);
+  if(!auxSendValid(tr,send)||!apiSetSendValue)return;
+  v=clamp01(v);
+  apiSetSendValue(tr,0,send,pan?"D_PAN":"D_VOL",pan?v*2-1:v<=0?0.:std::pow(10.,(-90+102*v)/20.));
+}
+static void toggleSendPre(MediaTrack* tr,int logical){
+  const int send=nuageRouteSend(tr,logical);
+  if(!auxSendValid(tr,send)||!apiSetSendValue)return;
+  if(apiUndoBegin&&apiUndoEnd)apiUndoBegin(nullptr);
+  apiSetSendValue(tr,0,send,"I_SENDMODE",auxValue(tr,send,"I_SENDMODE",0)==0?2:0);
+  if(apiUndoBegin&&apiUndoEnd)apiUndoEnd(nullptr,"ReaNuage send mode",-1);
+  redrawNuageRacks();
+}
+struct StripSpec {const char* title;const char* enabled;const char* names[2];const char* labels[2];const char* units[2];double lo[2],hi[2],skew[2];const char* meter;};
+static const StripSpec stripSpecs[]={
+ {"GATE","Noise Gate Enabled",{"GATE Threshold","GATE Release"},{"THR","REL"},{"dB","ms"},{-80,5},{0,2000},{1,.4},"Gate Gain Reduction"},
+ {"COMP","Standard Comp Enabled",{"COMP Threshold","COMP Ratio"},{"THR","RATIO"},{"dB",":1"},{-60,1},{0,20},{1,.5},"Comp Gain Reduction"},
+ {"TOOLS","De-Esser Enabled",{"TOOLS Threshold","TOOLS Range"},{"THR","RANGE"},{"dB","dB"},{-60,0},{0,24},{1,1},"De-Esser Gain Reduction"},
+ {"SAT","Tube Saturation Enabled",{"SAT Drive","SAT Output"},{"DRIVE","OUT"},{"dB","dB"},{0,-24},{30,12},{1,1},nullptr},
+ {"LIMIT","TP Brickwall Enabled",{"LIMIT Input","LIMIT Ceiling"},{"IN","CEIL"},{"dB","dBTP"},{-12,-12},{24,0},{1,1},"Limiter Gain Reduction"}
+};
+static COLORREF stripColor(){return rgb(191,95,47);}
+static COLORREF sendColor(bool cue,bool pre){return cue?(pre?rgb(47,191,95):rgb(47,191,167)):(pre?rgb(47,119,191):rgb(47,191,191));}
+static bool stripOn(MediaTrack* tr,int fx,int page){
+  int p=preParam(tr,fx,stripSpecs[page].enabled);
+  return p>=0&&apiFXNormalized&&apiFXNormalized(tr,fx,p)>=.5;
+}
+static Param stripRead(MediaTrack* tr,int fx,int page,bool alt){
+  const auto& sp=stripSpecs[page];const int k=alt?1:0;
+  const int p=preParam(tr,fx,sp.names[k]);
+  const std::string title=std::string(sp.title)+" "+sp.labels[k];
+  if(p<0||!apiFXNormalized)return {title,"--",0};
+  const double n=clamp01(apiFXNormalized(tr,fx,p));
+  const double v=sp.lo[k]+(sp.hi[k]-sp.lo[k])*std::pow(n,1./sp.skew[k]);
+  char b[48]{};std::snprintf(b,sizeof(b),k==1&&page==1?"%.1f%s":"%.1f %s",v,sp.units[k]);
+  return {title,b,n};
+}
+static Param getInlineStrip(MediaTrack* tr){return stripRead(tr,channelStripFX(tr),g_stripPage,isAltHeld());}
+static void changeInlineStrip(MediaTrack* tr,int ticks){
+  const int fx=channelStripFX(tr),p=preParam(tr,fx,stripSpecs[g_stripPage].names[isAltHeld()?1:0]);
+  if(p>=0&&apiFXNormalized&&apiFXSetNormalized)apiFXSetNormalized(tr,fx,p,clamp01(apiFXNormalized(tr,fx,p)+ticks*.005));
+}
+static void toggleStrip(MediaTrack* tr,int page){
+  const int fx=channelStripFX(tr),p=preParam(tr,fx,stripSpecs[page].enabled);
+  if(p>=0&&apiFXNormalized&&apiFXSetNormalized)apiFXSetNormalized(tr,fx,p,stripOn(tr,fx,page)?0.:1.);
 }
 // Nuage v0.1: theme-driven GDI renderer, no external artwork.
 static COLORREF themeColor(const char* key,COLORREF fallback){
@@ -1433,7 +1481,7 @@ static bool routeWouldLoop(MediaTrack* source,MediaTrack* destination){
 }
 struct RouteOption{std::string name;int input=-1;MediaTrack* dest=nullptr;};
 struct RouteMenu{
-  bool open=false;int panel=0,strip=0,slot=0,selected=0,first=0,state=-1;
+  bool open=false;int panel=0,strip=0,slot=0,rack=RackRouting,selected=0,first=0,state=-1;
   MediaTrack* track=nullptr;
   std::vector<RouteOption> options;
 };
@@ -1449,14 +1497,15 @@ static bool routeMenuValid(){
     trackAt(g_bank+g_routeMenu.panel*8+g_routeMenu.strip)==g_routeMenu.track&&
     (!apiProjectChangeCount||apiProjectChangeCount(nullptr)==g_routeMenu.state);
 }
-static void openRouteMenu(int panel,int strip,int slot){
+static int logicalRouteSlot(int rack,int slot){return rack==RackRouting?slot+7:rack==RackCues?slot+16:slot;}
+static void openRouteMenu(int panel,int strip,int slot,int rack=RackRouting){
   closeRouteMenu();
   MediaTrack* tr=trackAt(g_bank+panel*8+strip);
   if(!routeValid(tr)||isSurfaceMaster(tr))return;
-  RouteMenu m;m.open=true;m.panel=panel;m.strip=strip;m.slot=slot;m.track=tr;
+  RouteMenu m;m.open=true;m.panel=panel;m.strip=strip;m.slot=slot;m.rack=rack;m.track=tr;
   m.state=apiProjectChangeCount?apiProjectChangeCount(nullptr):-1;
   m.options.push_back({"No Bus",-1,nullptr});
-  if(slot==0){
+  if(rack==RackRouting&&slot==0){
     const int current=(int)apiGetVal(tr,"I_RECINPUT");
     const int n=apiNumAudioInputs?std::clamp(apiNumAudioInputs(),0,512):0;
     auto add=[&](std::string name,int value){
@@ -1477,7 +1526,7 @@ static void openRouteMenu(int panel,int strip,int slot){
     }
     if(current>=0&&m.selected==0)add(nuageInputRoute(tr),current);
   }else{
-    const int send=nuageRouteSend(tr,slot+7);
+    const int send=nuageRouteSend(tr,logicalRouteSlot(rack,slot));
     MediaTrack* current=nuageSendDest(tr,send);
     const int n=apiCountTracks?apiCountTracks(nullptr):0;
     for(int i=0;i<n;++i){
@@ -1533,11 +1582,11 @@ static bool setRouteDestination(MediaTrack* tr,int slot,MediaTrack* dest){
     for(const char* key:attrs)
       ok=apiSetSendValue(tr,0,created,key,apiSendValue(tr,0,oldNow,key))&&ok;
   }else{
-    const int width=std::clamp(std::min((int)apiGetVal(tr,"I_NCHAN"),(int)apiGetVal(dest,"I_NCHAN")),2,128);
+    const int width=slot>=16?2:std::clamp(std::min((int)apiGetVal(tr,"I_NCHAN"),(int)apiGetVal(dest,"I_NCHAN")),2,128);
     ok=apiSetSendValue(tr,0,created,"I_SRCCHAN",width>2?(width/2)<<10:0)&&ok;
     ok=apiSetSendValue(tr,0,created,"I_DSTCHAN",0)&&ok;
-    ok=apiSetSendValue(tr,0,created,"D_VOL",1.0)&&ok;
-    ok=apiSetSendValue(tr,0,created,"I_SENDMODE",0)&&ok;
+    ok=apiSetSendValue(tr,0,created,"D_VOL",slot>=8&&slot<16?1.0:0.0)&&ok;
+    ok=apiSetSendValue(tr,0,created,"I_SENDMODE",slot>=16?2:0)&&ok;
     ok=apiSetSendValue(tr,0,created,"I_MIDIFLAGS",31)&&ok;
   }
   ok=apiSetSendValue(tr,0,created,"I_SLOT_HINT",slot)&&ok;
@@ -1552,12 +1601,12 @@ static bool setRouteDestination(MediaTrack* tr,int slot,MediaTrack* dest){
 static void confirmRouteMenu(){
   if(!routeMenuValid()){closeRouteMenu();return;}
   const RouteMenu& m=g_routeMenu;const RouteOption choice=m.options[m.selected];
-  MediaTrack* tr=m.track;const int slot=m.slot;
+  MediaTrack* tr=m.track;const int slot=m.slot,rack=m.rack;
   closeRouteMenu();
   if(apiUndoBegin&&apiUndoEnd)apiUndoBegin(nullptr);
-  if(slot==0){
+  if(rack==RackRouting&&slot==0){
     if(!apiSetVal||!apiSetVal(tr,"I_RECINPUT",choice.input))routeNotice("Could not set input");
-  }else setRouteDestination(tr,slot+7,choice.dest);
+  }else setRouteDestination(tr,logicalRouteSlot(rack,slot),choice.dest);
   if(apiUndoBegin&&apiUndoEnd)apiUndoEnd(nullptr,"ReaNuage routing",-1);
   redrawNuageRacks();
 }
@@ -1576,7 +1625,7 @@ static RouteMenuLayout routeMenuLayout(int width,int height){
   l.w=std::min(width-8,std::max(220,width/4));
   l.x=std::clamp(g_routeMenu.strip*width/8+4,4,std::max(4,width-l.w-4));
   l.count=std::min((int)g_routeMenu.options.size(),std::max(1,(height-16)/l.row));
-  const int want=(int)std::lround((rackHeaderTop(RackRouting)+20+g_routeMenu.slot*21+19)*height/768.0);
+  const int want=(int)std::lround((rackHeaderTop(g_routeMenu.rack)+20+g_routeMenu.slot*21+19)*height/768.0);
   l.y=std::clamp(want,4,std::max(4,height-l.count*l.row-4));
   g_routeMenu.first=std::clamp(g_routeMenu.first,0,std::max(0,(int)g_routeMenu.options.size()-l.count));
   if(g_routeMenu.selected<g_routeMenu.first)g_routeMenu.first=g_routeMenu.selected;
@@ -1719,8 +1768,8 @@ static NuageEQRow eqRowGeometry(int x,int w){
   const int ew=std::min(24,std::max(14,w/6)),rem=std::max(2,w-10-ew-4),gain=rem/2;
   return {x+4,ew,x+6+ew,gain,x+8+ew+gain,rem-gain};
 }
-static void paintEQSlider(HDC dc,const Param& p,int x,int y,int w,int h,bool bipolar,bool on,int fontSize){
-  const COLORREF bg=rgb(23,29,32),fill=on?nuageEQColor():rgb(53,72,55);
+static void paintEQSlider(HDC dc,const Param& p,int x,int y,int w,int h,bool bipolar,bool on,int fontSize,COLORREF accent=rgb(35,140,35)){
+  const COLORREF bg=rgb(23,29,32),fill=on?accent:shade(accent,-85);
   rect(dc,x,y,w,h,bg);
   if(p.value!="--"&&w>0){
     const int pos=std::clamp((int)std::lround(p.norm*w),0,w),origin=bipolar?w/2:0;
@@ -1729,18 +1778,21 @@ static void paintEQSlider(HDC dc,const Param& p,int x,int y,int w,int h,bool bip
   }
   label(dc,p.value,x+1,y,w-2,h,fontSize,rgb(230,235,232),true,true);
 }
-struct EQSliderDrag {HWND hwnd=nullptr;MediaTrack* track=nullptr;int panel=0,strip=0,fx=-1,band=0,x=0;bool freq=false,undo=false;double start=0;};
+struct EQSliderDrag {HWND hwnd=nullptr;MediaTrack* track=nullptr;int panel=0,strip=0,fx=-1,band=0,x=0;bool freq=false,undo=false;double start=0;int rack=RackEQ;MediaTrack* dest=nullptr;};
 static EQSliderDrag g_eqDrag;
 static void finishEQDrag(bool release=true){
   if(!g_eqDrag.hwnd)return;
   const HWND hwnd=g_eqDrag.hwnd;const bool undo=g_eqDrag.undo;g_eqDrag=EQSliderDrag{};
-  if(undo&&apiUndoEnd)apiUndoEnd(nullptr,"ReaNuage EQ adjustment",-1);
+  if(undo&&apiUndoEnd)apiUndoEnd(nullptr,"ReaNuage rack adjustment",-1);
   if(release&&GetCapture()==hwnd)ReleaseCapture();
   redrawNuageRacks();
 }
 static bool eqDragValid(){
-  if(!g_eqDrag.hwnd||g_openRack!=RackEQ||!routeValid(g_eqDrag.track))return false;
-  return trackAt(g_bank+g_eqDrag.panel*8+g_eqDrag.strip)==g_eqDrag.track&&channelStripFX(g_eqDrag.track)==g_eqDrag.fx;
+  if(!g_eqDrag.hwnd||g_openRack!=g_eqDrag.rack||!routeValid(g_eqDrag.track))return false;
+  if(trackAt(g_bank+g_eqDrag.panel*8+g_eqDrag.strip)!=g_eqDrag.track)return false;
+  if(g_eqDrag.rack==RackEQ||g_eqDrag.rack==RackStrip)return channelStripFX(g_eqDrag.track)==g_eqDrag.fx;
+  const int send=nuageRouteSend(g_eqDrag.track,logicalRouteSlot(g_eqDrag.rack,g_eqDrag.band));
+  return g_eqDrag.dest&&nuageSendDest(g_eqDrag.track,send)==g_eqDrag.dest;
 }
 static bool beginEQSlider(HWND hwnd,int panel,int px,int py,int width,int height){
   if(g_openRack!=RackEQ||width<=0||height<=0||px<0||px>=width||panel<0||panel>1)return false;
@@ -1771,13 +1823,52 @@ static bool beginEQSlider(HWND hwnd,int panel,int px,int py,int width,int height
 }
 static void updateEQDrag(int px){
   if(!eqDragValid()){finishEQDrag();return;}
-  const int p=nuageEQParam(g_eqDrag.track,g_eqDrag.fx,g_eqDrag.band,g_eqDrag.freq?"Frequency":"Gain");
-  if(p<0){finishEQDrag();return;}
+  const bool sendMode=g_eqDrag.rack==RackSends||g_eqDrag.rack==RackCues;
+  const int p=sendMode?-1:g_eqDrag.rack==RackStrip?preParam(g_eqDrag.track,g_eqDrag.fx,stripSpecs[g_eqDrag.band].names[g_eqDrag.freq?1:0]):nuageEQParam(g_eqDrag.track,g_eqDrag.fx,g_eqDrag.band,g_eqDrag.freq?"Frequency":"Gain");
+  if(!sendMode&&p<0){finishEQDrag();return;}
   if(px==g_eqDrag.x&&!g_eqDrag.undo)return;
   if(!g_eqDrag.undo&&apiUndoBegin&&apiUndoEnd){apiUndoBegin(nullptr);g_eqDrag.undo=true;}
   const double span=(GetKeyState(VK_SHIFT)&0x8000)?800.:160.;
-  apiFXSetNormalized(g_eqDrag.track,g_eqDrag.fx,p,clamp01(g_eqDrag.start+(px-g_eqDrag.x)/span));
+  const double v=clamp01(g_eqDrag.start+(px-g_eqDrag.x)/span);
+  if(sendMode)sendSetNormalized(g_eqDrag.track,logicalRouteSlot(g_eqDrag.rack,g_eqDrag.band),g_eqDrag.freq,v);
+  else apiFXSetNormalized(g_eqDrag.track,g_eqDrag.fx,p,v);
   redrawNuageRacks();
+}
+struct SendRow {int muteX,preX,nameX,nameW,levelX,levelW;};
+static SendRow sendRowGeometry(int x,int w){
+  const int controls=std::min(17,std::max(10,w/10)),left=x+4;
+  const int remain=std::max(2,w-12-2*controls),name=remain*55/100;
+  return {left,left+controls+1,left+2*controls+2,name,left+2*controls+4+name,remain-name};
+}
+static bool beginExtraRack(HWND hwnd,int panel,int px,int py,int width,int height){
+  const int rack=g_openRack;
+  if((rack!=RackStrip&&rack!=RackSends&&rack!=RackCues)||panel<0||panel>1||width<=0||height<=0||px<0||px>=width)return false;
+  auto Y=[height](int v){return (int)std::lround(v*height/768.0);};
+  const int pitch=rack==RackStrip?36:21,top=rackHeaderTop(rack)+20;
+  int slot=-1,sub=0;
+  for(int i=0;i<rackSlots(rack);++i){
+    if(py>=Y(top+i*pitch)&&py<Y(top+(i+1)*pitch-2)){slot=i;sub=py-Y(top+i*pitch);break;}
+  }
+  if(slot<0)return false;
+  int strip=0;while(strip<7&&px>=(strip+1)*width/8)++strip;
+  MediaTrack* tr=trackAt(g_bank+panel*8+strip);if(!routeValid(tr))return true;
+  const int x=strip*width/8,w=(strip+1)*width/8-x;
+  if(rack==RackStrip){
+    const int fx=channelStripFX(tr);if(fx<0)return true;
+    if(sub<Y(14)){if(apiUndoBegin&&apiUndoEnd)apiUndoBegin(nullptr);toggleStrip(tr,slot);if(apiUndoBegin&&apiUndoEnd)apiUndoEnd(nullptr,"ReaNuage strip enable",-1);redrawNuageRacks();return true;}
+    const bool alt=px>=x+w/2;
+    const int p=preParam(tr,fx,stripSpecs[slot].names[alt?1:0]);if(p<0||!apiFXNormalized||!apiFXSetNormalized)return true;
+    finishEQDrag();g_eqDrag={hwnd,tr,panel,strip,fx,slot,px,alt,false,clamp01(apiFXNormalized(tr,fx,p)),rack,nullptr};
+    SetCapture(hwnd);return true;
+  }
+  const auto row=sendRowGeometry(x,w);const int logical=logicalRouteSlot(rack,slot);
+  if(px<row.preX){toggleRouteMute(tr,logical);return true;}
+  if(px<row.nameX){toggleSendPre(tr,logical);return true;}
+  if(px<row.levelX){openRouteMenu(panel,strip,slot,rack);return true;}
+  const int send=nuageRouteSend(tr,logical);if(!auxSendValid(tr,send)){openRouteMenu(panel,strip,slot,rack);return true;}
+  const bool pan=isAltHeld();const Param p=sendRead(tr,logical,pan);
+  finishEQDrag();g_eqDrag={hwnd,tr,panel,strip,-1,slot,px,pan,false,p.norm,rack,nuageSendDest(tr,send)};
+  SetCapture(hwnd);return true;
 }
 static double nuageMeterDepth(double db){return 1.0-clamp01((db+60.0)/63.0);}
 static void paintPanel(HDC dc,HWND hwnd,int panel){
@@ -1809,7 +1900,8 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
       const int start=designTop+20+(r==RackEQ?NuageEQGraphH:0);
       if(r==RackEQ)paintNuageEQGraph(dc,tr,channelStripFX(tr),x+4,Y(designTop+20),w-8,Y(NuageEQGraphH-3));
       for(int slot=0;slot<rackSlots(r);++slot){
-        const int sy=Y(start+slot*21),sh=std::max(1,Y(start+slot*21+19)-sy);
+        const int pitch=r==RackStrip?36:21;
+        const int sy=Y(start+slot*pitch),sh=std::max(1,Y(start+slot*pitch+pitch-2)-sy);
         COLORREF bg=recess,fg=ink;
         std::string value;
         if(r==RackRouting){
@@ -1860,6 +1952,36 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
             const int sx=isAltHeld()?r.freqX:r.gainX,sw=isAltHeld()?r.freqW:r.gainW;
             rect(dc,sx,sy+sh-2,sw,2,rgb(133,171,191));
           }
+        }else if(r==RackStrip){
+          const int fx=channelStripFX(tr);const auto& spec=stripSpecs[slot];const bool on=stripOn(tr,fx,slot);
+          const int hh=std::max(1,Y(14)),sliderY=sy+hh,sliderH=std::max(1,sh-hh);
+          const COLORREF accent=stripColor();
+          rect(dc,x+4,sy,w-8,hh,on?accent:recess);
+          label(dc,spec.title,x+7,sy,w/2-7,hh,font(10),contrastInk(on?accent:recess),false,true);
+          if(spec.meter&&on&&apiFXNormalized){
+            const int p=preParam(tr,fx,spec.meter);
+            if(p>=0){const int mw=std::max(1,w/2-9),mx=right-5-mw,mh=std::max(1,hh-4);
+              rect(dc,mx,sy+2,mw,mh,recess);
+              const int gr=(int)std::lround(mw*clamp01(apiFXNormalized(tr,fx,p)));
+              if(gr>0)rect(dc,mx+mw-gr,sy+2,gr,mh,rgb(224,189,55));}
+          }
+          const int half=(w-10)/2;
+          paintEQSlider(dc,stripRead(tr,fx,slot,false),x+4,sliderY,half,sliderH,false,on,font(10),accent);
+          paintEQSlider(dc,stripRead(tr,fx,slot,true),x+6+half,sliderY,w-10-half,sliderH,false,on,font(10),accent);
+          if(g_stripMode&&!g_focus&&g_stripPage==slot)rect(dc,isAltHeld()?x+6+half:x+4,sy+sh-2,isAltHeld()?w-10-half:half,2,rgb(133,171,191));
+        }else if(r==RackSends||r==RackCues){
+          const bool cue=r==RackCues;const int logical=logicalRouteSlot(r,slot),send=nuageRouteSend(tr,logical);
+          const bool exists=auxSendValid(tr,send),on=exists&&auxValue(tr,send,"B_MUTE",0)<.5,pre=exists&&auxValue(tr,send,"I_SENDMODE",0)!=0;
+          const auto row=sendRowGeometry(x,w);const int cw=row.preX-row.muteX-1;
+          const COLORREF accent=sendColor(cue,pre);
+          rect(dc,row.muteX,sy,cw,sh,on?accent:recess);
+          label(dc,std::to_string(slot+1),row.muteX,sy,cw,sh,font(10),contrastInk(on?accent:recess),true,true);
+          rect(dc,row.preX,sy,cw,sh,pre?accent:recess);
+          label(dc,pre?"P":"F",row.preX,sy,cw,sh,font(10),contrastInk(pre?accent:recess),true);
+          rect(dc,row.nameX,sy,row.nameW,sh,exists?shade(accent,-65):recess);
+          label(dc,exists?auxDestinationName(tr,send):"No Bus",row.nameX+2,sy,row.nameW-4,sh,font(10),contrastInk(exists?shade(accent,-65):recess));
+          paintEQSlider(dc,sendRead(tr,logical,isAltHeld()),row.levelX,sy,row.levelW,sh,isAltHeld(),on,font(10),accent);
+          if(g_auxMode&&!g_focus&&g_cueMode==cue&&g_auxPage==slot)rect(dc,row.levelX,sy+sh-2,row.levelW,2,rgb(133,171,191));
         }else{
           rect(dc,x+4,sy,w-8,sh,recess);
           label(dc,"Not implemented",x+8,sy,w-16,sh,font(10),contrastInk(recess),true);
@@ -1954,12 +2076,13 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
     else if(tr){
       if(g_routingMode)p=getInlineRouting(tr);
       else if(g_rackPreviewMode)p={g_rackNames[g_previewRack],"--",0.0};
+      else if(g_stripMode)p=getInlineStrip(tr);
       else if(g_auxMode)p=getInlineAux(tr);
       else if(g_filterMode)p=getInlineFilter(tr);
       else if(g_eqMode)p=getInlineEQ(tr);
       else p=getInlinePan(tr);
     }
-    const COLORREF accent=g_routingMode?nuageInputRouteColor():g_filterMode?(g_prePage<2?rgb(47,191,47):rgb(133,171,191)):g_auxMode?rgb(58,119,88):g_eqMode?nuageEQColor():rgb(129,61,65);
+    const COLORREF accent=g_routingMode?nuageInputRouteColor():g_filterMode?(g_prePage<2?rgb(47,191,47):rgb(133,171,191)):g_stripMode?stripColor():g_auxMode?sendColor(g_cueMode,false):g_eqMode?nuageEQColor():rgb(129,61,65);
     if(tr||g_focus){
       rect(dc,x+5,encoder+Y(4),w-10,std::max(2,Y(4)),accent);
       label(dc,p.title,x+5,encoder+Y(10),w-10,Y(20),font(12),ink,true,true);
@@ -2092,6 +2215,7 @@ static LRESULT CALLBACK winProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
       const int px=(short)LOWORD(lp),py=(short)HIWORD(lp);
       if(routeMenuClick(panel,px,py,(int)b.right,(int)b.bottom))return 0;
       if(beginEQSlider(hwnd,panel,px,py,(int)b.right,(int)b.bottom))return 0;
+      if(beginExtraRack(hwnd,panel,px,py,(int)b.right,(int)b.bottom))return 0;
       const int rack=rackHit(py,(int)b.bottom);
       if(rack>=0){openNuageRack(g_openRack==rack?-1:rack);return 0;}
       const int slot=routeSlotHit(py,(int)b.bottom);
@@ -2504,7 +2628,9 @@ class ILP2Surface final:public IReaperControlSurface{
     const int index=unit*8+strip;
     MediaTrack* track=g_focus?focusedTrack():trackAt(g_bank+index);
     if(!track)return;
-    if(!g_focus&&g_auxMode){
+    if(!g_focus&&g_stripMode){
+      changeInlineStrip(track,ticks);
+    }else if(!g_focus&&g_auxMode){
       changeAuxEncoder(track,ticks);
     }else if(!g_focus&&g_filterMode){
       changeInlinePre(track,ticks);
@@ -2572,22 +2698,25 @@ class ILP2Surface final:public IReaperControlSurface{
     if(down)markAltUsed();
     if(down&&note>=0x28&&note<=0x31&&g_eqDrag.hwnd)finishEQDrag();
     if(down&&g_routeMenu.open&&((note>=0x28&&note<=0x31)))closeRouteMenu();
+    if(down&&note>=0x28&&note<=0x2D)g_stripMode=false;
     if(note==0x28){ // MCU TRACK = Routing, ALT+TRACK = Pre preview
       if(down){
-        g_routingMode=!isAltHeld();g_rackPreviewMode=false;
-        g_panMode=g_eqMode=g_auxMode=g_focus=false;g_filterMode=isAltHeld();
+        g_routingMode=!isAltPhysical();g_rackPreviewMode=false;
+        g_panMode=g_eqMode=g_auxMode=g_focus=false;g_filterMode=isAltPhysical();
         g_routingPage=0;g_prePage=0;openNuageRack(g_routingMode?RackRouting:RackPre);
       }
     }else if(note==0x29){ // Standard MCU SEND / AUX assignment
       if(down){g_routingMode=g_rackPreviewMode=false;g_panMode=false;g_eqMode=false;g_filterMode=false;
-        g_auxMode=true;g_auxPanMode=isAltHeld();g_focus=false;g_auxPage=0;openNuageRack(RackSends);}
+        g_auxMode=true;g_cueMode=isAltPhysical();g_focus=false;g_auxPage=0;openNuageRack(g_cueMode?RackCues:RackSends);}
     }else if(note==0x2A){ // Standard MCU Pan/Surround assignment
       if(down){g_routingMode=g_rackPreviewMode=false;g_panMode=true;g_eqMode=false;g_filterMode=false;g_auxMode=false;g_focus=false;g_panPage=0;}
     }else if(note==0x2B||note==0x2D){ // MCU PLUG-IN / INSTRUMENT: future racks
       if(down){
         g_routingMode=false;g_rackPreviewMode=true;
         g_panMode=g_eqMode=g_filterMode=g_auxMode=g_focus=false;
-        g_previewRack=note==0x2B?(isAltHeld()?RackStrip:RackInserts):(isAltHeld()?RackCues:RackQuick);
+        g_previewRack=note==0x2B?(isAltPhysical()?RackStrip:RackInserts):(isAltPhysical()?RackCues:RackQuick);
+        if(g_previewRack==RackStrip){g_stripMode=true;g_stripPage=0;g_rackPreviewMode=false;}
+        if(g_previewRack==RackCues){g_auxMode=true;g_cueMode=true;g_auxPage=0;g_rackPreviewMode=false;}
         openNuageRack(g_previewRack);
       }
     }else if(note==0x2C){ // Standard MCU EQ assignment
@@ -2597,8 +2726,10 @@ class ILP2Surface final:public IReaperControlSurface{
       if(down&&g_routingMode&&!g_focus)
         g_routingPage=std::clamp(g_routingPage+(note==0x30?-1:1),0,8);
       else if(down&&g_rackPreviewMode&&!g_focus){}
+      else if(down&&g_stripMode&&!g_focus)
+        g_stripPage=std::clamp(g_stripPage+(note==0x30?-1:1),0,4);
       else if(down&&g_auxMode&&!g_focus)
-        g_auxPage=std::clamp(g_auxPage+(note==0x30?-1:1),0,3);
+        g_auxPage=std::clamp(g_auxPage+(note==0x30?-1:1),0,g_cueMode?3:7);
       else if(down&&g_filterMode&&!g_focus)
         g_prePage=std::clamp(g_prePage+(note==0x30?-1:1),0,2);
       else if(down&&g_eqMode&&!g_focus)
@@ -2660,9 +2791,13 @@ class ILP2Surface final:public IReaperControlSurface{
         return;
       }
       if(!g_focus&&g_rackPreviewMode)return;
-      if(status==0x90&&m[2]!=0&&!g_focus&&g_auxMode){
-        MediaTrack* track=trackAt(g_bank+unit*8+(m[1]-0x20));
-        if(track)pressInlineAux(track);
+      if(status==0x90&&m[2]!=0&&!g_focus&&g_stripMode){
+        toggleStrip(trackAt(g_bank+unit*8+strip),g_stripPage);
+        redrawNuageRacks();
+      }else if(status==0x90&&m[2]!=0&&!g_focus&&g_auxMode){
+        MediaTrack* track=trackAt(g_bank+unit*8+strip);
+        if(isAltHeld()){const int rack=g_cueMode?RackCues:RackSends;openNuageRack(rack);openRouteMenu(unit,strip,g_auxPage,rack);}
+        else if(track)toggleRouteMute(track,auxSendIndex());
         for(HWND w:g_windows)if(w)InvalidateRect(w,nullptr,FALSE);
       }else if(status==0x90&&m[2]!=0&&!g_focus&&g_filterMode){
         MediaTrack* track=trackAt(g_bank+unit*8+(m[1]-0x20));
