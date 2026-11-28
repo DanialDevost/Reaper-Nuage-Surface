@@ -196,6 +196,7 @@ static UnitFocus g_unitFocus[2];
 static bool unitFocused(int unit){return unit>=0&&unit<2&&g_unitFocus[unit].active;}
 static int g_focusOwner=-1;
 static bool g_channelSettings=false;
+static bool g_flip=false;
 static int g_openRack=-1; // shared across both aligned MixConsole banks
 static bool g_routingMode=false,g_rackPreviewMode=false,g_insertMode=false,g_vcaMode=false;
 static int g_insertPage=0,g_vcaPage=0;
@@ -283,6 +284,7 @@ static bool stepKnobsetPage(int delta){
   return handled;
 }
 static int knobsetLED(int note,int unit){
+  if(note==0x32)return g_flip?127:0;
   if(note==0x33)return unitFocused(unit)?127:0;
   const auto k=activeKnobset(unit);
   if(note>=0x28&&note<=0x2D){
@@ -2465,6 +2467,71 @@ static EncoderSwitch focusSwitch(MediaTrack* tr,const FocusCell& c,int panel,int
   if(c.kind==FocusGroup){const int group=vcaGroup(tr);return c.slot==0?EncoderSwitch{"GROUP",true,menu||group>0}:EncoderSwitch{"FOLLOW",group>0,vcaOn(tr,c.slot-1,group)};}
   return {};
 }
+// Resolve FLIP through exactly the same assignment functions used by the
+// encoder layer. Menu-only / unavailable cells never write any parameter.
+struct FlipBinding {
+  MediaTrack* track=nullptr;MediaTrack* dest=nullptr;
+  int fx=-1,param=-1,slot=-1,steps=0,dir=1;
+  bool pan=false,hasGuid=false;GUID guid{};
+  std::string title;
+  bool valid()const{return track&&(param>=0||slot>=0);}
+};
+static FlipBinding flipBinding(int unit,int strip){
+  FlipBinding b;
+  MediaTrack* tr=unitFocused(unit)?unitFocusTrack(unit):trackAt(g_bank+unit*8+strip);
+  if(!routeValid(tr))return b;
+  b.track=tr;
+  if(unitFocused(unit)){
+    const auto c=focusCell(tr,unit,strip);b.title=c.title;
+    if(c.kind==FocusFX){b.fx=c.fx;b.param=c.param;b.steps=c.steps;b.dir=c.dir;}
+    else if(c.kind==FocusSend){b.slot=logicalRouteSlot(c.rack,c.slot);b.pan=c.pan;}
+  }else if(g_stripMode){
+    const auto& spec=stripSpecs[g_stripPage];const int k=isAltHeld()?1:0;
+    b.fx=channelStripFX(tr);b.param=preParam(tr,b.fx,spec.names[k]);b.title=std::string(spec.title)+" "+spec.labels[k];
+  }else if(g_auxMode){
+    b.slot=auxSendIndex();b.pan=isAltHeld();b.title=std::string(g_cueMode?"CUE ":"SEND ")+std::to_string(g_auxPage+1)+(b.pan?" PAN":" LVL");
+  }else if(g_filterMode){
+    const int i=preIndex();b.fx=channelStripFX(tr);b.param=preParam(tr,b.fx,preSpecs[i].name);b.title=preSpecs[i].title;
+    b.steps=i==2||i==3?5:i==5?2:0;
+  }else if(g_eqMode){
+    b.fx=channelStripFX(tr);b.param=nuageEQParam(tr,b.fx,g_eqPage,isAltHeld()?"Frequency":"Gain");
+    b.title=std::string(nuageEQShort[g_eqPage])+(isAltHeld()?" FREQ":" GAIN");
+  }else if(g_panMode){
+    const auto& spec=panSpecs[g_panPage][isAltHeld()?1:0];
+    b.fx=surroundPanFX(tr);b.param=nuageInlinePanParam(tr,b.fx);b.dir=spec.direction;b.title=spec.title;
+  }
+  if(b.slot>=0){
+    const int send=nuageRouteSend(tr,b.slot);
+    b.dest=nuageSendDest(tr,send);
+    if(!auxSendValid(tr,send)||!b.dest||!apiSetSendValue)b.slot=-1;
+  }
+  if(b.param>=0){
+    if(b.fx<0||!apiFXNumParams||b.param>=apiFXNumParams(tr,b.fx)||!apiFXNormalized||!apiFXSetNormalized)b.param=-1;
+    else if(apiFXGUID){if(const GUID* g=apiFXGUID(tr,b.fx)){b.guid=*g;b.hasGuid=true;}}
+  }
+  return b;
+}
+static bool sameFlipBinding(const FlipBinding& a,const FlipBinding& b){
+  return a.valid()&&b.valid()&&a.track==b.track&&a.dest==b.dest&&a.fx==b.fx&&a.param==b.param&&a.slot==b.slot&&a.pan==b.pan&&a.steps==b.steps&&a.dir==b.dir&&a.title==b.title&&a.hasGuid==b.hasGuid&&(!a.hasGuid||std::memcmp(&a.guid,&b.guid,sizeof(GUID))==0);
+}
+static double flipNorm(const FlipBinding& b){
+  if(!b.valid())return 0.;
+  if(b.param>=0){const double n=clamp01(apiFXNormalized(b.track,b.fx,b.param));return b.dir<0?1.-n:n;}
+  return sendRead(b.track,b.slot,b.pan).norm;
+}
+static std::string flipValue(const FlipBinding& b){
+  if(!b.valid())return "--";
+  return b.param>=0?inlinePanParam(b.track,b.fx,b.param,b.title.c_str()).value:sendRead(b.track,b.slot,b.pan).value;
+}
+static void setFlipNorm(const FlipBinding& b,double n){
+  if(!b.valid())return;
+  n=clamp01(n);
+  if(b.param>=0){
+    if(b.dir<0)n=1.-n;
+    if(b.steps>1)n=std::round(n*(b.steps-1))/(b.steps-1);
+    apiFXSetNormalized(b.track,b.fx,b.param,n);
+  }else sendSetNormalized(b.track,b.slot,b.pan,n);
+}
 static void turnFocus(int panel,int strip,int ticks){
   MediaTrack* tr=unitFocusTrack(panel);if(!routeValid(tr))return;
   const auto c=focusCell(tr,panel,strip);
@@ -2656,7 +2723,7 @@ struct LiveMeterLayout {
   COLORREF bg=0,ink=0,base=0;
 };
 static LiveMeterLayout g_liveMeters[2][8]{};
-static void paintLiveMeter(HDC dc,const LiveMeterLayout& l){
+static void paintLiveMeter(HDC dc,const LiveMeterLayout& l,int panel,int strip){
   if(!routeValid(l.tr)||l.bottom<=l.top)return;
   auto Y=[&](int v){return (int)std::lround(v*l.height/768.);};
   const int x=l.x,right=l.right,w=right-x,mH=l.bottom-l.top;
@@ -2672,13 +2739,15 @@ static void paintLiveMeter(HDC dc,const LiveMeterLayout& l){
     if(h>0)rect(dc,bx,l.top+mH-h,barW,h,rgb(220,132,35));
   }
   const double vol=apiGetVal?apiGetVal(l.tr,"D_VOL"):1.,db=ampDB(vol);
-  const double pos=vol<=0?0.:apiDB2Slider?clamp01(apiDB2Slider(db)/1000.):clamp01((db+72.)/84.);
+  const auto b=g_flip?flipBinding(panel,strip):FlipBinding{};
+  const double pos=g_flip?flipNorm(b):vol<=0?0.:apiDB2Slider?clamp01(apiDB2Slider(db)/1000.):clamp01((db+72.)/84.);
   const int fx=meterRight+l.faderW/2,fy=l.bottom-(int)std::lround(pos*mH);
   const int capHalf=std::max(2,std::min(7,(l.faderW-4)/2));
   rect(dc,fx-1,l.top,3,mH,shade(l.bg,-12));
   rect(dc,fx-capHalf,std::clamp(fy-Y(2),l.top,l.bottom),2*capHalf+1,std::max(2,Y(5)),shade(l.base,75));
   char gain[24]{};
-  if(vol>0)std::snprintf(gain,sizeof(gain),"%+.1f dB",db);else std::snprintf(gain,sizeof(gain),"-inf dB");
+  if(g_flip)std::snprintf(gain,sizeof(gain),"%s",flipValue(b).c_str());
+  else if(vol>0)std::snprintf(gain,sizeof(gain),"%+.1f dB",db);else std::snprintf(gain,sizeof(gain),"-inf dB");
   rect(dc,x+3,l.bottom+Y(3),w-6,Y(17),l.bg);
   label(dc,gain,x+3,l.bottom+Y(3),w-6,Y(17),std::max(8,Y(11)),l.ink,true);
 }
@@ -2686,7 +2755,7 @@ static void paintLivePanel(HDC dc,int panel){
   PerfScope perf(PerfLive);RenderCacheScope scope;
   for(int i=0;i<8;++i){
     const auto& l=g_liveMeters[panel][i];
-    if(!unitFocused(panel)&&l.tr==trackAt(g_bank+panel*8+i))paintLiveMeter(dc,l);
+    if(!unitFocused(panel)&&l.tr==trackAt(g_bank+panel*8+i))paintLiveMeter(dc,l,panel,i);
   }
   for(const auto& m:g_liveGR[panel])paintLiveGR(dc,m);
 }
@@ -2895,7 +2964,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
       }
       const int scaleW=std::min(24,w/4),faderW=std::min(23,w/4);
       g_liveMeters[panel][i]={tr,x,right,mTop,mBottom,height,scaleW,faderW,meterBg,meterInk,base};
-      paintLiveMeter(dc,g_liveMeters[panel][i]);
+      paintLiveMeter(dc,g_liveMeters[panel][i],panel,i);
       static constexpr int ticks[]={3,0,-12,-24,-36,-48,-60};
       for(int db:ticks){
         const int yy=mTop+(int)std::lround(mH*nuageMeterDepth(db));
@@ -2919,7 +2988,12 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
     }
     const COLORREF accent=focused?focusAccent(panel):g_routingMode||g_vcaMode?nuageInputRouteColor():g_insertMode?rgb(47,191,191):g_filterMode?(g_prePage<2?rgb(47,191,47):rgb(133,171,191)):g_stripMode?stripColor():g_auxMode?sendColor(g_cueMode,false):g_eqMode?nuageEQColor():rgb(133,171,191);
     if(tr||focused){
-      rect(dc,x+5,encoder+Y(4),w-10,std::max(2,Y(4)),accent);
+      if(g_flip){
+        const auto b=flipBinding(panel,i);
+        if(b.valid())p={std::string("F: ")+b.title,flipValue(b),flipNorm(b)};
+        else p={"F: --","--",0.};
+      }
+      rect(dc,x+5,encoder+Y(4),w-10,std::max(2,Y(4)),g_flip?rgb(191,143,47):accent);
       const auto sw=focused?focusSwitch(focus,focusCell(focus,panel,i),panel,i):encoderSwitch(tr,panel,i);
       const int swW=sw.available?std::min(w/3,std::max(32,Y(48))):0;
       label(dc,p.title,x+5,encoder+Y(10),std::max(1,w-10-swW-(swW?3:0)),Y(20),font(12),ink,true,true);
@@ -2935,7 +3009,13 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
         const int fill=(int)std::lround(bw*clamp01(p.norm));
         if(fill>0)rect(dc,bx,by,fill,bh,accent);
       }
-      label(dc,p.value,bx,by,bw,bh,font(13),contrastInk(recess),true,true);
+      label(dc,p.value,bx,by,bw,g_flip?bh/2:bh,font(13),contrastInk(recess),true,true);
+      if(g_flip&&tr&&apiGetVal){
+        const double vol=apiGetVal(tr,"D_VOL");char v[40]{};
+        if(vol>0)std::snprintf(v,sizeof(v),"ENC VOL %+.1f dB",ampDB(vol));
+        else std::snprintf(v,sizeof(v),"ENC VOL -inf");
+        label(dc,v,bx,by+bh/2,bw,bh-bh/2,font(10),contrastInk(recess),true);
+      }
     }
     line(dc,x,focused?encoder:overview,x,height,edge);
   }
@@ -3323,7 +3403,9 @@ class ILP2Surface final:public IReaperControlSurface{
     bool altTouchUnity[8]{}; // one unity action per physical fader contact
     int lastFader[8]{-1,-1,-1,-1,-1,-1,-1,-1};
     int lastAlt=-1,lastShift=-1;
-    int lastKnobsetLED[15]{};
+    int lastKnobsetLED[16]{};
+    FlipBinding flipTouch[8]{};
+    bool blockedTouch[8]{};
     int lastLights[8][4]{};
     std::string lcd[2][8]{};
     Unit(){for(auto &v:lastLights)for(int &x:v)x=-1;for(int &x:lastKnobsetLED)x=-1;}
@@ -3332,7 +3414,7 @@ class ILP2Surface final:public IReaperControlSurface{
   midi_Input* transportInput=nullptr;
   midi_Output* transportOutput=nullptr;
   int transportLEDs[4]{-1,-1,-1,-1};
-  int transportKnobsetLED[15]{-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
+  int transportKnobsetLED[16]{-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
   int lastSelectTrack=-1;
   DWORD lastSelectTime=0,lastFeedbackTick=0;
   char configString[80]{};
@@ -3467,10 +3549,10 @@ class ILP2Surface final:public IReaperControlSurface{
     transportOutput->SendMsg(message,-1);
     for(int &led:transportLEDs)led=-1;
   }
-  static void syncKnobsetLEDs(midi_Output* output,int (&cache)[15],int unit){
+  static void syncKnobsetLEDs(midi_Output* output,int (&cache)[16],int unit){
     if(!output){for(int& v:cache)v=-1;return;}
-    for(int i=0;i<15;++i){
-      const int note=i==14?0x33:i<6?0x28+i:0x36+i-6;
+    for(int i=0;i<16;++i){
+      const int note=i==15?0x32:i==14?0x33:i<6?0x28+i:0x36+i-6;
       const int value=knobsetLED(note,unit);
       if(cache[i]!=value){output->Send(0x90,(unsigned char)note,(unsigned char)value,-1);cache[i]=value;}
     }
@@ -3478,6 +3560,7 @@ class ILP2Surface final:public IReaperControlSurface{
   void sync(){
     if(!g_perfFeedback)return;
     PerfScope perf(PerfFeedback);
+    std::unique_ptr<RenderCacheScope> flipCache;if(g_flip)flipCache=std::make_unique<RenderCacheScope>();
     // Shared ALT indicator, cached to avoid MIDI floods.
     for(int unit=0;unit<2;++unit){
       Unit &u=units[unit];
@@ -3489,28 +3572,30 @@ class ILP2Surface final:public IReaperControlSurface{
       if(u.lastShift!=shift){u.output->Send(0x90,0x46,(unsigned char)shift,-1);u.lastShift=shift;}
       for(int strip=0;strip<8;++strip){
         MediaTrack* t=trackAt(g_bank+unit*8+strip);
+        const auto binding=g_flip?flipBinding(unit,strip):FlipBinding{};
         if(!t){
-          sendLCD(unit,0,strip,"");
-          sendLCD(unit,1,strip,"");
+          sendLCD(unit,0,strip,g_flip&&binding.valid()?"FLIP":"");
+          sendLCD(unit,1,strip,g_flip&&binding.valid()?(u.touched[strip]?flipValue(binding):binding.title):"");
           for(int c=0;c<4;++c)light(unit,strip,c,
               (c==0?0:c==1?8:c==2?16:24)+strip,false);
           // Explicitly park a banked-out QCon fader at the bottom.
           // Send only on transition, so we do not flood the MIDI port.
-          if(u.lastFader[strip]!=0){
-            u.lastFader[strip]=0;
-            u.output->Send((unsigned char)(0xE0+strip),0,0,-1);
+          const int value=g_flip&&binding.valid()?(int)std::lround(flipNorm(binding)*16383.):0;
+          if(!u.touched[strip]&&u.lastFader[strip]!=value){
+            u.lastFader[strip]=value;
+            u.output->Send((unsigned char)(0xE0+strip),(unsigned char)(value&127),(unsigned char)((value>>7)&127),-1);
           }
           continue;
         }
         const int mode=apiGetAutoMode?apiGetAutoMode(t):0;
         const double vol=apiGetVal?apiGetVal(t,"D_VOL"):1.;
-        sendLCD(unit,0,strip,modeText(mode));
-        sendLCD(unit,1,strip,u.touched[strip]?levelText(vol):trackName(t,g_bank+unit*8+strip));
+        sendLCD(unit,0,strip,g_flip?"FLIP":modeText(mode));
+        sendLCD(unit,1,strip,g_flip?(u.touched[strip]?flipValue(binding):binding.valid()?binding.title:"--"):u.touched[strip]?levelText(vol):trackName(t,g_bank+unit*8+strip));
         light(unit,strip,0,strip,mode==2||mode==3||mode==4||mode==5);
         light(unit,strip,1,8+strip,apiGetVal&&apiGetVal(t,"I_SOLO")>0.5);
         light(unit,strip,2,16+strip,apiGetVal&&apiGetVal(t,"B_MUTE")>0.5);
         light(unit,strip,3,24+strip,apiGetVal&&apiGetVal(t,"I_SELECTED")>0.5);
-        const int value=toFader(vol);
+        const int value=g_flip?(int)std::lround(flipNorm(binding)*16383.):toFader(vol);
         if(!u.touched[strip]&&u.lastFader[strip]!=value){
           u.lastFader[strip]=value;
           u.output->Send((unsigned char)(0xE0+strip),
@@ -3520,7 +3605,7 @@ class ILP2Surface final:public IReaperControlSurface{
     }
   }
   void applyAltTouchUnity(int unit,int strip){
-    if(unit<0||unit>=2||strip<0||strip>=8||!isAltPhysical())return;
+    if(g_flip||unit<0||unit>=2||strip<0||strip>=8||!isAltPhysical())return;
     Unit &u=units[unit];
     if(!u.touched[strip]||u.altTouchUnity[strip])return;
     MediaTrack* track=trackAt(g_bank+unit*8+strip);
@@ -3542,7 +3627,7 @@ class ILP2Surface final:public IReaperControlSurface{
     for(auto &u:units)for(int i=0;i<8;++i){
       u.lastFader[i]=-1;
       u.touched[i]=false;
-      u.altTouchUnity[i]=false;
+      u.altTouchUnity[i]=false;u.flipTouch[i]=FlipBinding{};u.blockedTouch[i]=false;
     }
     reconcileChannelSettings();
     if(g_routeMenu.open&&!routeMenuValid())closeRouteMenu();
@@ -3602,6 +3687,16 @@ class ILP2Surface final:public IReaperControlSurface{
     markAltUsed();
     if(g_routeMenu.open){
       if(g_routeMenu.panel==unit&&g_routeMenu.strip==strip)moveRouteMenu(ticks);
+      return;
+    }
+    if(g_flip){
+      MediaTrack* tr=trackAt(g_bank+unit*8+strip);
+      if(tr&&apiGetVal&&apiVolumeChange){
+        const double vol=apiGetVal(tr,"D_VOL"),db=vol<=0?-90.:ampDB(vol);
+        const double next=std::clamp(db+ticks*(isShiftHeld()?.1:.5),-90.,12.);
+        apiVolumeChange(tr,next<=-90.?0.:std::pow(10.,next/20.),false);
+        redrawNuageRacks();
+      }
       return;
     }
     if(unitFocused(unit)){turnFocus(unit,strip,ticks);return;}
@@ -3671,6 +3766,17 @@ class ILP2Surface final:public IReaperControlSurface{
       return true;
     }
     if(down)markAltUsed();
+    if(note==0x32){ // Standard MCU FLIP
+      if(down){
+        finishEQDrag();closeRouteMenu();g_flip=!g_flip;
+        for(auto& u:units)for(int i=0;i<8;++i){
+          u.lastFader[i]=-1;u.altTouchUnity[i]=false;
+          u.blockedTouch[i]=u.touched[i];u.flipTouch[i]=FlipBinding{};
+        }
+        sync();syncTransport();redrawNuageRacks();
+      }
+      return true;
+    }
     if(note==0x33){ // Steinberg MCU EDIT (Global View on stock MCU overlay)
       if(down){finishEQDrag();closeRouteMenu();refreshMixerTracks(true);toggleChannelFocus();}
       return true;
@@ -3832,12 +3938,20 @@ class ILP2Surface final:public IReaperControlSurface{
       const int strip=m[0]&0x0F;
       if(strip>=8)return;
       const int value=m[1]|(m[2]<<7);
-      // A fader sends pitch bend while it is touched. That must not
-      // immediately overwrite the unity value established by ALT-touch.
-      if(units[unit].altTouchUnity[strip])return;
-      units[unit].lastFader[strip]=value;
-      MediaTrack* t=trackAt(g_bank+unit*8+strip);
-      if(t && apiVolumeChange)apiVolumeChange(t,fromFader(value),false);
+      Unit& u=units[unit];
+      // Motor feedback can itself produce pitch bend; only a physical
+      // touch can write. A held fader cannot cross a FLIP reassignment.
+      if(!u.touched[strip]||u.blockedTouch[strip]||u.altTouchUnity[strip])return;
+      if(g_flip){
+        const auto binding=flipBinding(unit,strip);
+        if(!sameFlipBinding(binding,u.flipTouch[strip])){u.blockedTouch[strip]=true;return;}
+        u.lastFader[strip]=value;setFlipNorm(binding,value/16383.);
+        redrawNuageRacks();
+      }else{
+        u.lastFader[strip]=value;
+        MediaTrack* t=trackAt(g_bank+unit*8+strip);
+        if(t&&apiVolumeChange)apiVolumeChange(t,fromFader(value),false);
+      }
       return;
     }
     if(status!=0x90 && status!=0x80)return;
@@ -3847,10 +3961,15 @@ class ILP2Surface final:public IReaperControlSurface{
       const bool touching=velocity!=0;
       const bool wasTouched=units[unit].touched[strip];
       units[unit].touched[strip]=touching;
-      if(touching)applyAltTouchUnity(unit,strip);
+      if(touching&&!wasTouched){
+        units[unit].blockedTouch[strip]=false;
+        units[unit].flipTouch[strip]=g_flip?flipBinding(unit,strip):FlipBinding{};
+      }
+      if(touching&&!g_flip)applyAltTouchUnity(unit,strip);
       if(!touching&&wasTouched){
         // A completed chord is rearmed only after physical release.
         units[unit].altTouchUnity[strip]=false;
+        units[unit].blockedTouch[strip]=false;units[unit].flipTouch[strip]=FlipBinding{};
         units[unit].lastFader[strip]=-1;
         sync();
       }
@@ -3882,7 +4001,7 @@ public:
   ILP2Surface(){
     OutputDebugStringA("[ReaNuage] MCU surface constructor\n");
     // Procedural ReaNuage drawing: no external artwork loaded.
-    readMidiSettings();startPerfLog();g_folderCollapse.clear();
+    g_flip=false;readMidiSettings();startPerfLog();g_folderCollapse.clear();
     for(int i=0;i<2;++i){
       // Input and output are distinct MIDI devices, selected independently.
       if(g_midiPorts[i*2]>=0 && apiCreateMIDIInput){
@@ -3908,18 +4027,30 @@ public:
   }
   ~ILP2Surface() override{
     reportPerf(true);g_folderCollapse.clear();
-    g_altLatched=false;closeChannelSettings();
+    g_flip=false;g_altLatched=false;closeChannelSettings();
     for(int i=0;i<3;++i){g_altHeld[i]=g_altUsed[i]=g_shiftHeld[i]=false;g_altStart[i]=0;}
     // Capture both ILP2 placements while the HWNDs are still valid.
     saveWindowPositions();
     // Clear all three MCU surfaces before closing their MIDI ports.
+    // Stop receiving before clearing outputs; motor-generated echoes
+    // must not be interpreted as track volume changes on shutdown.
+    for(auto& u:units)if(u.input)u.input->stop();
+    if(transportInput)transportInput->stop();
     for(int i=0;i<2;++i)resetUnit(i);
     resetTransport();
+    // Let queued resets/LCD SysEx drain, then explicitly park the
+    // faders as the last messages on both ports. Do not reset again.
+    if(units[0].output||units[1].output){
+      Sleep(100);
+      for(auto& u:units)if(u.output)for(int strip=0;strip<8;++strip)
+        u.output->Send((unsigned char)(0xE0+strip),0,0,-1);
+      Sleep(60);
+    }
     for(auto &u:units){
-      if(u.input){u.input->stop();delete u.input;u.input=nullptr;}
+      if(u.input){delete u.input;u.input=nullptr;}
       delete u.output;u.output=nullptr;
     }
-    if(transportInput){transportInput->stop();delete transportInput;transportInput=nullptr;}
+    if(transportInput){delete transportInput;transportInput=nullptr;}
     delete transportOutput;transportOutput=nullptr;
     closeWindows();g_panStrip.reset();g_meterBackground.reset();g_blueKnob.reset();g_yellowKnob.reset();g_filterKnob.reset();g_auxKnob.reset();g_panGraphBackground.reset();g_eqGraphBackground.reset();g_panDot.reset();
   }
@@ -3932,7 +4063,7 @@ public:
   }
   void OnTrackSelection(MediaTrack*) override {}
   bool GetTouchState(MediaTrack* tr,int isPan) override{
-    if(isPan!=0)return false;
+    if(isPan!=0||g_flip)return false;
     for(int u=0;u<2;++u)for(int i=0;i<8;++i)
       if(units[u].touched[i] && trackAt(g_bank+u*8+i)==tr)return true;
     return false;
@@ -3971,7 +4102,7 @@ public:
       for(auto& unit:units)for(int strip=0;strip<8;++strip){
         unit.lastFader[strip]=-1;
         unit.touched[strip]=false;
-        unit.altTouchUnity[strip]=false;
+        unit.altTouchUnity[strip]=false;unit.flipTouch[strip]=FlipBinding{};unit.blockedTouch[strip]=false;
       }
       for(HWND w:g_windows)if(w)InvalidateRect(w,nullptr,FALSE);
     }
