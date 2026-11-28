@@ -177,7 +177,7 @@ static void releaseFrameBuffer(int panel){
 }
 static int g_bank = 0;  // zero-based first strip in common 16-channel bank
 static bool g_focus = false;
-static int g_page = 0;
+static int g_page = 0; // independent channel focus page
 enum NuageRack {RackRouting,RackPre,RackInserts,RackEQ,RackStrip,RackSends,RackCues,RackVCA,RackCount};
 static int g_openRack=-1; // shared across both aligned MixConsole banks
 static bool g_routingMode=false,g_rackPreviewMode=false,g_insertMode=false,g_vcaMode=false;
@@ -223,7 +223,10 @@ static void markAltUsed(){for(int i=0;i<3;++i)if(g_altHeld[i])g_altUsed[i]=true;
 // One canonical page/selector description drives direct access and MIDI LEDs.
 struct KnobsetInfo {int* page;int count,selector;};
 static KnobsetInfo activeKnobset(){
-  if(g_focus)return {nullptr,0,-1};
+  if(g_focus){
+    const int sel=g_routingMode?0x28:g_vcaMode||g_stripMode?0x2D:g_insertMode?0x2B:g_auxMode?0x29:g_filterMode?0x28:g_eqMode?0x2C:0x2A;
+    return {&g_page,g_stripMode?5:g_panMode?2:1,sel};
+  }
   if(g_routingMode)return {&g_routingPage,9,0x28};
   if(g_vcaMode)return {&g_vcaPage,4,0x2D};
   if(g_insertMode)return {&g_insertPage,16,0x2B};
@@ -241,6 +244,7 @@ static bool selectKnobsetPage(int key){
   *k.page=page;redrawNuageRacks();return true;
 }
 static int knobsetLED(int note){
+  if(note==0x33)return g_focus?127:0;
   const auto k=activeKnobset();
   if(note>=0x28&&note<=0x2D){
     if(note!=k.selector)return 0;
@@ -254,7 +258,7 @@ static int knobsetLED(int note){
   }
   return 0;
 }
-static MediaTrack* g_focusTrack = nullptr;
+
 
 using CountTracks_t = int (*)(ReaProject*);
 using GetTrack_t = MediaTrack* (*)(ReaProject*, int);
@@ -587,6 +591,11 @@ static MediaTrack* focusedTrack(){
   MediaTrack* selected=apiGetSelectedTrack?apiGetSelectedTrack(nullptr,0):nullptr;
   return selected; // Never retain stale MediaTrack pointers across project changes
 }
+static void toggleChannelFocus(){
+  if(g_focus)g_focus=false;
+  else if(focusedTrack()){g_focus=true;g_page=0;}
+  redrawNuageRacks();
+}
 static void drawKnob(HDC dc,int cx,int cy,int radius,double pos,COLORREF accent){
   HBRUSH b=CreateSolidBrush(rgb(32,39,49)); HPEN pen=CreatePen(PS_SOLID,2,rgb(65,79,91));
   auto ob=SelectObject(dc,b);auto op=SelectObject(dc,pen);
@@ -598,28 +607,6 @@ static void drawKnob(HDC dc,int cx,int cy,int radius,double pos,COLORREF accent)
 }
 struct Param {std::string title;std::string value;double norm=0.5;};
 static int surroundPanFX(MediaTrack* tr);
-static Param getFocusParam(MediaTrack* t,int index){
-  if(!t)return {"--","--",0.5};
-  if(index==0||index==1){
-    const int fx=surroundPanFX(t);
-    const int param=index==0?3:4;
-    if(fx<0||!apiFXNumParams||!apiFXNormalized||param>=apiFXNumParams(t,fx))
-      return {"PAN OFF","--",0.5};
-    char val[128]{};
-    if(apiFXFormatted)apiFXFormatted(t,fx,param,val,sizeof(val));
-    return {index==0?"L-R PAN":"F-R PAN",val[0]?val:"--",
-            clamp01(apiFXNormalized(t,fx,param))};
-  }
-  int param=index-2;
-  if(apiFXCount&&apiFXCount(t)>0 && apiFXNumParams && param<apiFXNumParams(t,0) && param>=0){
-    char name[256]{},val[256]{};
-    if(apiFXName)apiFXName(t,0,param,name,sizeof(name));
-    if(apiFXFormatted)apiFXFormatted(t,0,param,val,sizeof(val));
-    double norm=apiFXNormalized?apiFXNormalized(t,0,param):0.5;
-    return {name[0]?name:"FX Param",val[0]?val:"--",norm};
-  }
-  return {"--","--",0.5};
-}
 // ILP2 v0.3b design canvas: 1366x768 CLIENT pixels.
 // Meter: 0..460, Graph: 460..600, ID: 600..644, Knob: 644..768.
 // Each boundary scales independently when the display is resized.
@@ -1635,7 +1622,7 @@ static Param getInlineInsert(MediaTrack* tr){
 }
 struct RouteOption{std::string name;int input=-1;MediaTrack* dest=nullptr;std::string fxName;};
 struct RouteMenu{
-  bool open=false;int panel=0,strip=0,slot=0,rack=RackRouting,selected=0,first=0,state=-1;
+  bool open=false;int panel=0,strip=0,slot=0,rack=RackRouting,selected=0,first=0,state=-1;bool focus=false;
   MediaTrack* track=nullptr;
   std::vector<RouteOption> options;
 };
@@ -1648,14 +1635,14 @@ static void routeNotice(const char* message){
 static void closeRouteMenu(){g_routeMenu=RouteMenu{};redrawNuageRacks();}
 static bool routeMenuValid(){
   return g_routeMenu.open&&routeValid(g_routeMenu.track)&&
-    trackAt(g_bank+g_routeMenu.panel*8+g_routeMenu.strip)==g_routeMenu.track&&
+    (g_routeMenu.focus?g_focus&&focusedTrack()==g_routeMenu.track:!g_focus&&trackAt(g_bank+g_routeMenu.panel*8+g_routeMenu.strip)==g_routeMenu.track)&&
     (!apiProjectChangeCount||apiProjectChangeCount(nullptr)==g_routeMenu.state);
 }
 static void openVCAMenu(int panel,int strip){
   closeRouteMenu();
-  MediaTrack* tr=trackAt(g_bank+panel*8+strip);
+  MediaTrack* tr=g_focus?focusedTrack():trackAt(g_bank+panel*8+strip);
   if(!routeValid(tr)||isSurfaceMaster(tr))return;
-  RouteMenu m;m.open=true;m.panel=panel;m.strip=strip;m.rack=RackVCA;m.track=tr;
+  RouteMenu m;m.open=true;m.focus=g_focus;m.panel=panel;m.strip=strip;m.rack=RackVCA;m.track=tr;
   m.state=apiProjectChangeCount?apiProjectChangeCount(nullptr):-1;
   const int current=vcaGroup(tr);
   m.options.push_back({"No VCA",0,nullptr});
@@ -1665,9 +1652,9 @@ static void openVCAMenu(int panel,int strip){
 }
 static void openInsertMenu(int panel,int strip,int slot){
   closeRouteMenu();
-  MediaTrack* tr=trackAt(g_bank+panel*8+strip);
+  MediaTrack* tr=g_focus?focusedTrack():trackAt(g_bank+panel*8+strip);
   if(!routeValid(tr)||slot<0||slot>=16)return;
-  RouteMenu m;m.open=true;m.panel=panel;m.strip=strip;m.rack=RackInserts;m.slot=slot;m.track=tr;
+  RouteMenu m;m.open=true;m.focus=g_focus;m.panel=panel;m.strip=strip;m.rack=RackInserts;m.slot=slot;m.track=tr;
   m.state=apiProjectChangeCount?apiProjectChangeCount(nullptr):-1;
   const int fx=insertFX(tr,slot);
   m.options.push_back({fx>=0?"Keep "+insertName(tr,fx):"Cancel / No Effect",-1,nullptr});
@@ -1704,9 +1691,9 @@ static void addInsert(MediaTrack* tr,int slot,const std::string& name){
 static int logicalRouteSlot(int rack,int slot){return rack==RackRouting?slot+7:rack==RackCues?slot+16:slot;}
 static void openRouteMenu(int panel,int strip,int slot,int rack=RackRouting){
   closeRouteMenu();
-  MediaTrack* tr=trackAt(g_bank+panel*8+strip);
+  MediaTrack* tr=g_focus?focusedTrack():trackAt(g_bank+panel*8+strip);
   if(!routeValid(tr)||isSurfaceMaster(tr))return;
-  RouteMenu m;m.open=true;m.panel=panel;m.strip=strip;m.slot=slot;m.rack=rack;m.track=tr;
+  RouteMenu m;m.open=true;m.focus=g_focus;m.panel=panel;m.strip=strip;m.slot=slot;m.rack=rack;m.track=tr;
   m.state=apiProjectChangeCount?apiProjectChangeCount(nullptr):-1;
   m.options.push_back({"No Bus",-1,nullptr});
   if(rack==RackRouting&&slot==0){
@@ -2148,6 +2135,153 @@ static EncoderSwitch encoderSwitch(MediaTrack* tr,int panel,int strip){
   }
   return {};
 }
+// Focus assignments are explicitly resolved by name, not generic FX-index
+// arithmetic. All sixteen encoders address one REAPER-selected track.
+enum FocusKind {FocusNone,FocusFX,FocusSend,FocusRoute,FocusInsert,FocusGroup};
+struct FocusCell {
+  FocusKind kind=FocusNone;int fx=-1,param=-1,toggle=-1,slot=-1,rack=-1,steps=0,dir=1;
+  bool pan=false;std::string title,button;
+};
+static const char* focusStripNames[5][6]={
+ {"GATE Threshold","GATE Range","GATE Attack","GATE Hold","GATE Release",nullptr},
+ {"COMP Threshold","COMP Ratio","COMP Attack","COMP Release","COMP Knee","COMP Makeup"},
+ {"TOOLS Frequency","TOOLS Threshold","TOOLS Range","TOOLS Attack","TOOLS Release",nullptr},
+ {"SAT Drive","SAT Mix","SAT Output",nullptr,nullptr,nullptr},
+ {"LIMIT Input","LIMIT Ceiling","LIMIT Release",nullptr,nullptr,nullptr}
+};
+static const char* focusStripLabels[5][6]={
+ {"THRESHOLD","RANGE","ATTACK","HOLD","RELEASE",nullptr},
+ {"THRESHOLD","RATIO","ATTACK","RELEASE","KNEE","MAKEUP"},
+ {"FREQUENCY","THRESHOLD","RANGE","ATTACK","RELEASE",nullptr},
+ {"DRIVE","MIX","OUTPUT",nullptr,nullptr,nullptr},
+ {"INPUT","CEILING","RELEASE",nullptr,nullptr,nullptr}
+};
+static FocusCell focusCell(MediaTrack* tr,int index){
+  FocusCell c;if(!tr||index<0||index>=16)return c;
+  const int fx=channelStripFX(tr);
+  auto fxCell=[&](const char* title,const char* name,const char* toggle,int steps=0){
+    FocusCell v;v.kind=FocusFX;v.fx=fx;v.title=title;v.param=preParam(tr,fx,name);
+    v.toggle=preParam(tr,fx,toggle);v.steps=steps;v.button=v.toggle>=0?"IN":"";return v;
+  };
+  if(g_filterMode){
+    if(index<6){
+      const auto& p=preSpecs[index];c=fxCell(p.title,p.name,p.press,index==2||index==3?5:index==5?2:0);
+      if(index==5)c.button="PHASE";
+      return c;
+    }
+    if(index==6)return fxCell("PRE IN","Pre Enabled","Pre Enabled",2);
+  }else if(g_eqMode){
+    const int band=index/4,k=index%4;
+    const char* suffix[]={"Gain","Frequency","Q","Type"};
+    const std::string name=std::string(nuageEQNames[band])+" "+suffix[k];
+    const std::string toggle=std::string(nuageEQNames[band])+" Enabled";
+    const std::string title=std::string(nuageEQShort[band])+" "+(k==1?"FREQ":suffix[k]);
+    if(k==3&&band!=0&&band!=3)return c;
+    return fxCell(title.c_str(),name.c_str(),toggle.c_str(),k==3?3:0);
+  }else if(g_stripMode){
+    const int page=std::clamp(g_page,0,4);
+    if(index<6&&focusStripNames[page][index])return fxCell(focusStripLabels[page][index],focusStripNames[page][index],stripSpecs[page].enabled);
+    if(index==7)return fxCell("MODULE IN",stripSpecs[page].enabled,stripSpecs[page].enabled,2);
+  }else if(g_auxMode){
+    const int n=g_cueMode?4:8;
+    if(index>=n*2)return c;
+    c.kind=FocusSend;c.rack=g_cueMode?RackCues:RackSends;c.slot=index%n;c.pan=index>=n;
+    c.title=std::string(g_cueMode?"CUE ":"SEND ")+std::to_string(c.slot+1)+(c.pan?" PAN":" LVL");
+    return c;
+  }else if(g_routingMode){
+    if(index>=9)return c;
+    c.kind=FocusRoute;c.rack=RackRouting;c.slot=index;c.title=index==0?"INPUT":"OUTPUT "+std::to_string(index);return c;
+  }else if(g_insertMode){
+    c.kind=FocusInsert;c.slot=index;c.title="INSERT "+std::to_string(index+1);return c;
+  }else if(g_vcaMode){
+    if(index>=4)return c;c.kind=FocusGroup;c.slot=index;c.title=index==0?"VCA GROUP":vcaLabels[index-1];return c;
+  }else if(g_panMode){
+    const int page=g_page==0?index/2:8,layer=index%2;
+    if(g_page>0&&index>1)return c;
+    const auto& p=panSpecs[page][layer];c.kind=FocusFX;c.fx=surroundPanFX(tr);c.title=p.title;c.dir=p.direction;
+    // Resolve exact scene/source names. Never bind a missing parameter to a different control.
+    for(auto name:p.names){c.param=exactPanParam(tr,c.fx,name);if(c.param>=0)break;}
+    if(page==3&&layer==1&&c.param<0&&nuagePanInputCount(tr,c.fx)==1)c.param=exactPanParam(tr,c.fx,"in 1 LFE");
+    if((page==6||page==7)&&layer==1&&nuagePanInputCount(tr,c.fx)==1)c.param=-1;
+    if(page==0&&layer==0){c.toggle=exactPanParam(tr,c.fx,"pan defeat");c.button="DEFEAT";}
+    return c;
+  }
+  return c;
+}
+static Param focusRead(MediaTrack* tr,const FocusCell& c){
+  if(c.kind==FocusFX)return inlinePanParam(tr,c.fx,c.param,c.title.c_str());
+  if(c.kind==FocusSend){auto p=sendRead(tr,logicalRouteSlot(c.rack,c.slot),c.pan);p.title=c.title;return p;}
+  if(c.kind==FocusRoute)return {c.title,c.slot==0?nuageInputRoute(tr):nuageOutputRoute(tr,c.slot+7),0};
+  if(c.kind==FocusInsert){int fx=insertFX(tr,c.slot);return {c.title,insertName(tr,fx),fx>=0&&apiFXGetEnabled&&apiFXGetEnabled(tr,fx)?1.:0.};}
+  if(c.kind==FocusGroup){
+    const int g=vcaGroup(tr);if(c.slot==0)return {c.title,vcaGroupName(g),0.};
+    const bool on=vcaOn(tr,c.slot-1,g);return {c.title,g==0?"--":on?"ON":"OFF",on?1.:0.};
+  }
+  return {"","--",0};
+}
+static EncoderSwitch focusSwitch(MediaTrack* tr,const FocusCell& c,int panel,int strip){
+  const bool menu=g_routeMenu.open&&g_routeMenu.panel==panel&&g_routeMenu.strip==strip;
+  if(c.kind==FocusFX)return {c.button,c.toggle>=0,c.toggle>=0&&apiFXNormalized&&apiFXNormalized(tr,c.fx,c.toggle)>=.5};
+  if(c.kind==FocusSend){
+    const int send=nuageRouteSend(tr,logicalRouteSlot(c.rack,c.slot));const bool valid=auxSendValid(tr,send);
+    if(isShiftHeld()){const bool pre=valid&&auxValue(tr,send,"I_SENDMODE",0)!=0;return {pre?"PRE":"POST",valid,pre};}
+    if(isAltHeld())return {"SELECT",true,menu};
+    return {"ON",valid,valid&&auxValue(tr,send,"B_MUTE",0)<.5};
+  }
+  if(c.kind==FocusRoute){
+    if(isAltHeld()||c.slot==0)return {"SELECT",true,menu};
+    const int send=nuageRouteSend(tr,c.slot+7);return {"ON",auxSendValid(tr,send),auxSendValid(tr,send)&&auxValue(tr,send,"B_MUTE",0)<.5};
+  }
+  if(c.kind==FocusInsert){
+    const int fx=insertFX(tr,c.slot);if(isShiftHeld()||fx<0)return {"SELECT",true,menu};
+    if(isAltHeld())return {"EDIT",apiFXShow!=nullptr,apiFXGetOpen&&apiFXGetOpen(tr,fx)};
+    return {"ON",apiFXGetEnabled!=nullptr,apiFXGetEnabled&&apiFXGetEnabled(tr,fx)};
+  }
+  if(c.kind==FocusGroup){const int group=vcaGroup(tr);return c.slot==0?EncoderSwitch{"GROUP",true,menu||group>0}:EncoderSwitch{"FOLLOW",group>0,vcaOn(tr,c.slot-1,group)};}
+  return {};
+}
+static void turnFocus(int panel,int strip,int ticks){
+  MediaTrack* tr=focusedTrack();if(!routeValid(tr))return;
+  const auto c=focusCell(tr,panel*8+strip);
+  if(c.kind==FocusFX&&c.param>=0&&apiFXNormalized&&apiFXSetNormalized){
+    double v=clamp01(apiFXNormalized(tr,c.fx,c.param));
+    if(c.steps>1)v=std::clamp((int)std::lround(v*(c.steps-1))+ticks*c.dir,0,c.steps-1)/(double)(c.steps-1);
+    else v=clamp01(v+ticks*c.dir*(isShiftHeld()?.001:.005));
+    apiFXSetNormalized(tr,c.fx,c.param,v);
+  }else if(c.kind==FocusSend){
+    const int logical=logicalRouteSlot(c.rack,c.slot);
+    const auto p=sendRead(tr,logical,c.pan);if(p.value!="--")sendSetNormalized(tr,logical,c.pan,clamp01(p.norm+ticks*(c.pan?.01:.5/102.)));
+  }else if(c.kind==FocusRoute){openRouteMenu(panel,strip,c.slot,RackRouting);if(g_routeMenu.open)moveRouteMenu(ticks);}
+  else if(c.kind==FocusInsert){openInsertMenu(panel,strip,c.slot);if(g_routeMenu.open)moveRouteMenu(ticks);}
+  else if(c.kind==FocusGroup&&c.slot==0){openVCAMenu(panel,strip);if(g_routeMenu.open)moveRouteMenu(ticks);}
+  redrawNuageRacks();
+}
+static void pressFocus(int panel,int strip){
+  MediaTrack* tr=focusedTrack();if(!routeValid(tr))return;
+  const auto c=focusCell(tr,panel*8+strip);
+  if(c.kind==FocusFX&&c.toggle>=0&&apiFXNormalized&&apiFXSetNormalized)
+    apiFXSetNormalized(tr,c.fx,c.toggle,apiFXNormalized(tr,c.fx,c.toggle)>=.5?0.:1.);
+  else if(c.kind==FocusSend){
+    const int logical=logicalRouteSlot(c.rack,c.slot);
+    if(isShiftHeld())toggleSendPre(tr,logical);
+    else if(isAltHeld())openRouteMenu(panel,strip,c.slot,c.rack);
+    else toggleRouteMute(tr,logical);
+  }else if(c.kind==FocusRoute){
+    if(c.slot==0||isAltHeld())openRouteMenu(panel,strip,c.slot,RackRouting);
+    else toggleRouteMute(tr,c.slot+7);
+  }else if(c.kind==FocusInsert){
+    if(isShiftHeld()||insertFX(tr,c.slot)<0)openInsertMenu(panel,strip,c.slot);
+    else if(isAltHeld())openInsertEditor(tr,c.slot);else toggleInsert(tr,c.slot);
+  }else if(c.kind==FocusGroup){
+    if(c.slot==0)openVCAMenu(panel,strip);else toggleVCA(tr,c.slot-1);
+  }
+  redrawNuageRacks();
+}
+static const char* focusModeName(){
+  if(g_filterMode)return "PRE";if(g_eqMode)return "EQ";if(g_stripMode)return stripSpecs[std::clamp(g_page,0,4)].title;
+  if(g_auxMode)return g_cueMode?"CUE SENDS":"SENDS";if(g_insertMode)return "INSERTS";if(g_vcaMode)return "VCA";
+  if(g_routingMode)return "ROUTING";return "PAN";
+}
 static double nuageMeterDepth(double db){return 1.0-clamp01((db+60.0)/63.0);}
 static void paintPanel(HDC dc,HWND hwnd,int panel){
   RECT bounds{};GetClientRect(hwnd,&bounds);
@@ -2168,7 +2302,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
     MediaTrack* tr=trackAt(index);
     const bool selected=tr&&apiGetVal&&apiGetVal(tr,"I_SELECTED")>0.5;
     rect(dc,x+1,overview,w-2,height-overview,selected?shade(base,18):shade(base,i%2?-4:0));
-    for(int r=0;r<RackCount;++r){
+    if(!g_focus)for(int r=0;r<RackCount;++r){
       const int designTop=rackHeaderTop(r),top=Y(designTop);
       const bool expanded=g_openRack==r;
       rect(dc,x+3,top,w-6,std::max(1,Y(designTop+18)-top),expanded?shade(header,8):header);
@@ -2369,7 +2503,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
     }
     rect(dc,x+2,encoder,w-4,height-encoder-Y(3),header);
     Param p{"","--",0.0};
-    if(g_focus)p=getFocusParam(focus,g_page*16+panel*8+i);
+    if(g_focus)p=focusRead(focus,focusCell(focus,panel*8+i));
     else if(tr){
       if(g_routingMode)p=getInlineRouting(tr);
       else if(g_vcaMode)p=getInlineVCA(tr);
@@ -2384,7 +2518,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
     const COLORREF accent=g_routingMode||g_vcaMode?nuageInputRouteColor():g_insertMode?rgb(47,191,191):g_filterMode?(g_prePage<2?rgb(47,191,47):rgb(133,171,191)):g_stripMode?stripColor():g_auxMode?sendColor(g_cueMode,false):g_eqMode?nuageEQColor():rgb(133,171,191);
     if(tr||g_focus){
       rect(dc,x+5,encoder+Y(4),w-10,std::max(2,Y(4)),accent);
-      const auto sw=encoderSwitch(tr,panel,i);
+      const auto sw=g_focus?focusSwitch(focus,focusCell(focus,panel*8+i),panel,i):encoderSwitch(tr,panel,i);
       const int swW=sw.available?std::min(w/3,std::max(32,Y(48))):0;
       label(dc,p.title,x+5,encoder+Y(10),std::max(1,w-10-swW-(swW?3:0)),Y(20),font(12),ink,true,true);
       if(swW){
@@ -2402,6 +2536,29 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
       label(dc,p.value,bx,by,bw,bh,font(13),contrastInk(recess),true,true);
     }
     line(dc,x,overview,x,height,edge);
+  }
+  if(g_focus){
+    // Dedicated wide channel focus area, retaining the banked meters and faders below.
+    rect(dc,3,Y(3),width-6,Y(354),recess);
+    const COLORREF tc=focus&&apiGetTrackColor?(COLORREF)(apiGetTrackColor(focus)&0xffffff):header;
+    rect(dc,5,Y(5),width-10,Y(32),header);
+    rect(dc,5,Y(5),6,Y(32),tc?tc:rgb(133,171,191));
+    label(dc,std::string("CHANNEL FOCUS  |  ")+(focus?trackName(focus,0):"No channel selected")+"  |  "+focusModeName(),16,Y(5),width-32,Y(32),font(17),ink,false,true);
+    const int graphH=g_eqMode?Y(154):0;
+    if(g_eqMode)paintNuageEQGraph(dc,focus,channelStripFX(focus),10,Y(42),width-20,graphH);
+    const int top=Y(48)+graphH;
+    const int cellW=width/4,cellH=std::max(1,(Y(350)-top)/2);
+    for(int j=0;j<8;++j){
+      const auto c=focusCell(focus,panel*8+j);const auto p=focusRead(focus,c);
+      const int x=(j%4)*cellW+7,y=top+(j/4)*cellH,w=std::max(1,cellW-14),h=std::max(1,cellH-5);
+      rect(dc,x,y,w,h,header);
+      if(c.kind==FocusNone)continue;
+      label(dc,p.title,x+5,y,w-10,Y(21),font(13),ink,true,true);
+      const int by=y+Y(26),bh=std::max(1,std::min(Y(33),h-Y(30)));
+      paintEQSlider(dc,p,x+6,by,w-12,bh,false,true,font(13),g_eqMode?nuageEQColor():g_stripMode?stripColor():rgb(133,171,191));
+      const auto sw=focusSwitch(focus,c,panel,j);
+      if(sw.available&&h>Y(63))label(dc,sw.label+(sw.on?"  ON":"  OFF"),x+6,by+bh,w-12,Y(19),font(11),sw.on?rgb(133,171,191):ink,true);
+    }
   }
   line(dc,0,names,width,names,edge);line(dc,0,meters,width,meters,edge);line(dc,0,encoder,width,encoder,edge);
   if(g_routeMenu.open&&g_routeMenu.panel==panel&&routeMenuValid()){
@@ -2521,6 +2678,7 @@ static LRESULT CALLBACK winProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
       const int panel=(int)GetWindowLongPtr(hwnd,GWLP_USERDATA);
       const int px=(short)LOWORD(lp),py=(short)HIWORD(lp);
       if(routeMenuClick(panel,px,py,(int)b.right,(int)b.bottom))return 0;
+      if(g_focus&&py<(int)std::lround(b.bottom*360.0/768.0))return 0; // focus area is display-only initially
       if(beginEQSlider(hwnd,panel,px,py,(int)b.right,(int)b.bottom))return 0;
       if(beginExtraRack(hwnd,panel,px,py,(int)b.right,(int)b.bottom))return 0;
       const int rack=rackHit(py,(int)b.bottom);
@@ -2576,9 +2734,8 @@ static LRESULT CALLBACK winProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
       else if(wp==VK_LEFT)g_bank=std::max(0,g_bank-16);
       else if(wp==VK_UP)g_bank=std::max(0,g_bank-1);
       else if(wp==VK_DOWN)g_bank=std::min(std::max(0,count-1),g_bank+1);
-      else if(wp=='F')g_focus=!g_focus;
-      else if(wp==VK_NEXT)g_page++;
-      else if(wp==VK_PRIOR)g_page=std::max(0,g_page-1);
+      else if(wp=='F'){finishEQDrag();closeRouteMenu();toggleChannelFocus();}
+      else if(wp==VK_NEXT||wp==VK_PRIOR){const auto k=activeKnobset();if(k.page)*k.page=std::clamp(*k.page+(wp==VK_NEXT?1:-1),0,k.count-1);}
       else return DefWindowProc(hwnd,msg,wp,lp);
       for(auto w:g_windows)if(w)InvalidateRect(w,nullptr,FALSE);
       return 0;}
@@ -2670,7 +2827,7 @@ class ILP2Surface final:public IReaperControlSurface{
     bool altTouchUnity[8]{}; // one unity action per physical fader contact
     int lastFader[8]{-1,-1,-1,-1,-1,-1,-1,-1};
     int lastAlt=-1,lastShift=-1;
-    int lastKnobsetLED[14]{};
+    int lastKnobsetLED[15]{};
     int lastLights[8][4]{};
     std::string lcd[2][8]{};
     Unit(){for(auto &v:lastLights)for(int &x:v)x=-1;for(int &x:lastKnobsetLED)x=-1;}
@@ -2679,7 +2836,7 @@ class ILP2Surface final:public IReaperControlSurface{
   midi_Input* transportInput=nullptr;
   midi_Output* transportOutput=nullptr;
   int transportLEDs[4]{-1,-1,-1,-1};
-  int transportKnobsetLED[14]{-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
+  int transportKnobsetLED[15]{-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
   int lastSelectTrack=-1;
   DWORD lastSelectTime=0;
   char configString[80]{};
@@ -2814,10 +2971,10 @@ class ILP2Surface final:public IReaperControlSurface{
     transportOutput->SendMsg(message,-1);
     for(int &led:transportLEDs)led=-1;
   }
-  static void syncKnobsetLEDs(midi_Output* output,int (&cache)[14]){
+  static void syncKnobsetLEDs(midi_Output* output,int (&cache)[15]){
     if(!output){for(int& v:cache)v=-1;return;}
-    for(int i=0;i<14;++i){
-      const int note=i<6?0x28+i:0x36+i-6;
+    for(int i=0;i<15;++i){
+      const int note=i==14?0x33:i<6?0x28+i:0x36+i-6;
       const int value=knobsetLED(note);
       if(cache[i]!=value){output->Send(0x90,(unsigned char)note,(unsigned char)value,-1);cache[i]=value;}
     }
@@ -2945,6 +3102,7 @@ class ILP2Surface final:public IReaperControlSurface{
       if(g_routeMenu.panel==unit&&g_routeMenu.strip==strip)moveRouteMenu(ticks);
       return;
     }
+    if(g_focus){turnFocus(unit,strip,ticks);return;}
     if(!g_focus&&g_vcaMode){
       if(g_vcaPage==0){openNuageRack(RackVCA);openVCAMenu(unit,strip);if(g_routeMenu.open)moveRouteMenu(ticks);}
       return;
@@ -2974,23 +3132,6 @@ class ILP2Surface final:public IReaperControlSurface{
       // relative to the physical QCon rotation. B-T and LFE are unchanged.
       const int direction=panSpecs[g_panPage][isAltHeld()?1:0].direction;
       apiFXSetNormalized(track,fx,parameter,clamp01(value+direction*ticks*0.01));
-    }else{
-      // Retain earlier selected-channel Focus-mode parameter navigation.
-      const int parameter=g_page*16+index;
-      if(parameter==0||parameter==1){
-        const int fx=surroundPanFX(track);
-        const int fxParam=parameter==0?3:4;
-        if(fx<0||!apiFXNumParams||fxParam>=apiFXNumParams(track,fx)
-           ||!apiFXNormalized||!apiFXSetNormalized)return;
-        apiFXSetNormalized(track,fx,fxParam,
-          clamp01(apiFXNormalized(track,fx,fxParam)-ticks*0.01));
-      }else{
-        const int fxParam=parameter-2;
-        if(!apiFXCount||!apiFXNumParams||!apiFXNormalized||!apiFXSetNormalized)return;
-        if(apiFXCount(track)<=0||fxParam>=apiFXNumParams(track,0))return;
-        apiFXSetNormalized(track,0,fxParam,
-          clamp01(apiFXNormalized(track,0,fxParam)+ticks*0.01));
-      }
     }
     for(HWND w:g_windows)if(w)InvalidateRect(w,nullptr,FALSE);
   }
@@ -3028,6 +3169,10 @@ class ILP2Surface final:public IReaperControlSurface{
       return true;
     }
     if(down)markAltUsed();
+    if(note==0x33){ // Steinberg MCU EDIT (Global View on stock MCU overlay)
+      if(down){finishEQDrag();closeRouteMenu();toggleChannelFocus();}
+      return true;
+    }
     if(note>=0x36&&note<=0x3D){
       if(down){
         if(g_eqDrag.hwnd)finishEQDrag();
@@ -3038,22 +3183,22 @@ class ILP2Surface final:public IReaperControlSurface{
     }
     if(down&&note>=0x28&&note<=0x31&&g_eqDrag.hwnd)finishEQDrag();
     if(down&&g_routeMenu.open&&((note>=0x28&&note<=0x31)))closeRouteMenu();
-    if(down&&note>=0x28&&note<=0x2D)g_stripMode=g_insertMode=g_vcaMode=false;
+    if(down&&note>=0x28&&note<=0x2D){g_stripMode=g_insertMode=g_vcaMode=false;g_page=0;}
     if(note==0x28){ // MCU TRACK = Routing, ALT+TRACK = Pre preview
       if(down){
         g_routingMode=!isAltPhysical();g_rackPreviewMode=false;
-        g_panMode=g_eqMode=g_auxMode=g_focus=false;g_filterMode=isAltPhysical();
+        g_panMode=g_eqMode=g_auxMode=false;g_filterMode=isAltPhysical();
         g_routingPage=0;g_prePage=0;openNuageRack(g_routingMode?RackRouting:RackPre);
       }
     }else if(note==0x29){ // Standard MCU SEND / AUX assignment
       if(down){g_routingMode=g_rackPreviewMode=false;g_panMode=false;g_eqMode=false;g_filterMode=false;
-        g_auxMode=true;g_cueMode=isAltPhysical();g_focus=false;g_auxPage=0;openNuageRack(g_cueMode?RackCues:RackSends);}
+        g_auxMode=true;g_cueMode=isAltPhysical();g_auxPage=0;openNuageRack(g_cueMode?RackCues:RackSends);}
     }else if(note==0x2A){ // Standard MCU Pan/Surround assignment
-      if(down){g_routingMode=g_rackPreviewMode=false;g_panMode=true;g_eqMode=false;g_filterMode=false;g_auxMode=false;g_focus=false;g_panPage=0;openNuageRack(-1);}
+      if(down){g_routingMode=g_rackPreviewMode=false;g_panMode=true;g_eqMode=false;g_filterMode=false;g_auxMode=false;g_panPage=0;openNuageRack(-1);}
     }else if(note==0x2B||note==0x2D){ // PLUG-IN = Inserts; INSTRUMENT/DYN = Strip; physical ALT+INSTRUMENT = VCA
       if(down){
         g_routingMode=false;g_rackPreviewMode=true;
-        g_panMode=g_eqMode=g_filterMode=g_auxMode=g_focus=false;
+        g_panMode=g_eqMode=g_filterMode=g_auxMode=false;
         g_previewRack=note==0x2B?(isAltPhysical()?RackStrip:RackInserts):(isAltPhysical()?RackVCA:RackStrip);
         if(g_previewRack==RackStrip){g_stripMode=true;g_stripPage=0;g_rackPreviewMode=false;}
         if(g_previewRack==RackVCA){g_vcaMode=true;g_vcaPage=0;g_rackPreviewMode=false;}
@@ -3061,10 +3206,11 @@ class ILP2Surface final:public IReaperControlSurface{
         openNuageRack(g_previewRack);
       }
     }else if(note==0x2C){ // Standard MCU EQ assignment
-      if(down){g_routingMode=g_rackPreviewMode=false;g_panMode=false;g_eqMode=true;g_filterMode=isAltPhysical();g_auxMode=false;g_focus=false;g_eqPage=0;g_prePage=0;
+      if(down){g_routingMode=g_rackPreviewMode=false;g_panMode=false;g_eqMode=true;g_filterMode=isAltPhysical();g_auxMode=false;g_eqPage=0;g_prePage=0;
         openNuageRack(g_filterMode?RackPre:RackEQ);}
     }else if(note==0x30||note==0x31){ // MCU Channel left/right = inline page navigation
-      if(down&&g_routingMode&&!g_focus)
+      if(down&&g_focus){const auto k=activeKnobset();if(k.page)*k.page=std::clamp(*k.page+(note==0x30?-1:1),0,k.count-1);}
+      else if(down&&g_routingMode&&!g_focus)
         g_routingPage=std::clamp(g_routingPage+(note==0x30?-1:1),0,8);
       else if(down&&g_insertMode&&!g_focus)g_insertPage=std::clamp(g_insertPage+(note==0x30?-1:1),0,15);
       else if(down&&g_vcaMode&&!g_focus)g_vcaPage=std::clamp(g_vcaPage+(note==0x30?-1:1),0,3);
@@ -3090,6 +3236,12 @@ class ILP2Surface final:public IReaperControlSurface{
     const int trackIndex=g_bank+unit*8+strip;
     MediaTrack* track=trackAt(trackIndex);
     if(!track)return;
+    if(g_focus){
+      closeRouteMenu();
+      if(apiSetOnlySelected)apiSetOnlySelected(track);
+      else if(apiSetTrackSelected){for(int i=0,n=surfaceTrackCount();i<n;++i)if(MediaTrack* t=trackAt(i))apiSetTrackSelected(t,t==track);}
+      redrawNuageRacks();return;
+    }
     const DWORD now=GetTickCount();
     const bool twice=lastSelectTrack==trackIndex&&(now-lastSelectTime)<=350;
     lastSelectTrack=trackIndex;
@@ -3126,6 +3278,7 @@ class ILP2Surface final:public IReaperControlSurface{
         if(status==0x90&&m[2]!=0&&g_routeMenu.panel==unit&&g_routeMenu.strip==strip)confirmRouteMenu();
         return;
       }
+      if(g_focus){if(status==0x90&&m[2]!=0)pressFocus(unit,strip);return;}
       if(!g_focus&&g_routingMode){
         if(status==0x90&&m[2]!=0){
           if(isAltHeld()){openNuageRack(RackRouting);openRouteMenu(unit,strip,g_routingPage);}
@@ -3257,7 +3410,7 @@ public:
       ShowWindow(w,IsZoomed(w)?SW_SHOWMAXIMIZED:SW_SHOWNORMAL);
   }
   ~ILP2Surface() override{
-    g_altLatched=false;
+    g_altLatched=false;g_focus=false;g_page=0;
     for(int i=0;i<3;++i){g_altHeld[i]=g_altUsed[i]=g_shiftHeld[i]=false;g_altStart[i]=0;}
     // Capture both ILP2 placements while the HWNDs are still valid.
     saveWindowPositions();
