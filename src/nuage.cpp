@@ -1213,6 +1213,16 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
       line(dc,gx,gy+d,gx+graphSide,gy+d,shade(base,-8));
     }
     const int mTop=gy+graphSide+Y(12),mBottom=encoder-Y(25),mH=std::max(1,mBottom-mTop);
+    // One recessed meter well for the entire section, not separate dark
+    // troughs behind each leg. Keep a theme-derived tint even on light themes.
+    const int meterMax=std::max({1,(int)GetRValue(recess),(int)GetGValue(recess),(int)GetBValue(recess)});
+    const double meterTint=std::min(1.0,55.0/meterMax);
+    const COLORREF meterBg=rgb((int)std::lround(GetRValue(recess)*meterTint),
+                             (int)std::lround(GetGValue(recess)*meterTint),
+                             (int)std::lround(GetBValue(recess)*meterTint));
+    const COLORREF meterInk=contrastInk(meterBg);
+    const int wellTop=mTop-Y(6);
+    rect(dc,x+2,wellTop,w-4,std::max(1,encoder-Y(3)-wellTop),meterBg);
     if(tr){
       const int panFX=surroundPanFX(tr);
       double lr=apiGetVal?clamp01((apiGetVal(tr,"D_PAN")+1.0)*0.5):0.5,fr=0.5;
@@ -1233,7 +1243,6 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
       for(int c=0;c<ch;++c){
         const int bx=left+c*usable/ch+c*gap;
         const int barW=(c+1)*usable/ch-c*usable/ch;
-        rect(dc,bx,mTop,barW,mH,recess);
         const double peak=apiGetTrackUIPeak?apiGetTrackUIPeak(tr,c):0.0;
         const int h=(int)std::lround(mH*(1.0-nuageMeterDepth(ampDB(peak))));
         if(h>0)rect(dc,bx,mTop+mH-h,barW,h,orange);
@@ -1241,17 +1250,17 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
       static constexpr int ticks[]={3,0,-12,-24,-36,-48,-60};
       for(int db:ticks){
         const int yy=mTop+(int)std::lround(mH*nuageMeterDepth(db));
-        label(dc,(db>0?"+":"")+std::to_string(db),x+2,yy-Y(6),std::max(1,scaleW-4),Y(12),font(9),ink,true);
+        label(dc,(db>0?"+":"")+std::to_string(db),x+2,yy-Y(6),std::max(1,scaleW-4),Y(12),font(9),meterInk,true);
       }
       const double vol=apiGetVal?apiGetVal(tr,"D_VOL"):1.0,db=ampDB(vol);
       const double faderPos=vol<=0?0.0:apiDB2Slider?clamp01(apiDB2Slider(db)/1000.0):clamp01((db+72.0)/84.0);
       const int fx=meterRight+faderW/2,fy=mBottom-(int)std::lround(faderPos*mH);
       const int capHalf=std::max(2,std::min(7,(faderW-4)/2));
-      rect(dc,fx-1,mTop,3,mH,recess);
+      rect(dc,fx-1,mTop,3,mH,shade(meterBg,-12));
       rect(dc,fx-capHalf,std::clamp(fy-Y(2),mTop,mBottom),2*capHalf+1,std::max(2,Y(5)),shade(base,75));
       char gain[24]{};
       if(vol>0)std::snprintf(gain,sizeof(gain),"%+.1f dB",db);else std::snprintf(gain,sizeof(gain),"-inf dB");
-      label(dc,gain,x+3,mBottom+Y(3),w-6,Y(17),font(11),ink,true);
+      label(dc,gain,x+3,mBottom+Y(3),w-6,Y(17),font(11),meterInk,true);
     }
     rect(dc,x+2,encoder,w-4,height-encoder-Y(3),header);
     Param p{"","--",0.0};
