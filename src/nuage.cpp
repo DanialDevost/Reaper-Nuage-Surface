@@ -202,7 +202,7 @@ static int rackHit(int y,int height){
 }
 static void redrawNuageRacks(){for(HWND w:g_windows)if(w)InvalidateRect(w,nullptr,FALSE);}
 static void openNuageRack(int rack){g_openRack=rack;redrawNuageRacks();}
-static int g_panPage = 0;          // Dual ILP2 pair 1: L-R/Div; 2: F-B/Rotate; 3/4: B-T/LFE extension
+static int g_panPage = 0;          // Nuage surround pages 1..8 plus immersive elevation
 static bool g_panMode = true;     // The initial MCU encoder assignment
 static bool g_eqMode = false;     // MCU EQ assignment, also owns filters graph
 static bool g_filterMode = false; // Nuage Pre knobset
@@ -231,7 +231,7 @@ static KnobsetInfo activeKnobset(){
   if(g_auxMode)return {&g_auxPage,g_cueMode?4:8,0x29};
   if(g_filterMode)return {&g_prePage,3,0x28};
   if(g_eqMode)return {&g_eqPage,4,0x2C};
-  if(g_panMode)return {&g_panPage,4,0x2A};
+  if(g_panMode)return {&g_panPage,9,0x2A};
   return {nullptr,0,-1};
 }
 static bool selectKnobsetPage(int key){
@@ -254,14 +254,6 @@ static int knobsetLED(int note){
   }
   return 0;
 }
-// The two original Dual Controller pan encoder/switch pairs are split
-// into one-encoder inline pages. Elevation and LFE remain as extensions.
-static int inlinePanBaseParam(){return g_panPage==0?3:g_panPage==1?4:g_panPage==2?5:10;}
-static const char* inlinePanBaseTitle(){
-  return g_panPage==0?"L-R":g_panPage==1?"F-B":g_panPage==2?"D-U":"LFE";
-}
-static int activePanParam(){return inlinePanBaseParam();}
-static const char* activePanTitle(){return inlinePanBaseTitle();}
 static MediaTrack* g_focusTrack = nullptr;
 
 using CountTracks_t = int (*)(ReaProject*);
@@ -762,43 +754,47 @@ static void observePanInstance(int slot,MediaTrack* tr,int fx){
 // Resolve optional Fairlight pan functions by their actual exposed REAPER
 // parameter names. Never assume numerical indices for Divergence, Rotation,
 // Pan Defeat or Divergence Mode; they vary across panner versions.
-static int panParamByName(MediaTrack* track,int fx,const char* fragment){
-  if(!track||fx<0||!apiFXNumParams||!apiFXName)return -1;
-  std::string needle(fragment);
-  for(char &ch:needle)ch=(char)std::tolower((unsigned char)ch);
-  const int count=apiFXNumParams(track,fx);
-  for(int i=0;i<count;++i){
-    char name[256]{};
-    if(!apiFXName(track,fx,i,name,sizeof(name)))continue;
-    std::string low(name);
-    for(char &ch:low)ch=(char)std::tolower((unsigned char)ch);
-    if(low.find(needle)!=std::string::npos)return i;
+// Nuage Fader V1.2 surround subparameter layout. Bind only exact
+// names to avoid accidentally manipulating an individual source instead
+// of a scene control. ReaSurroundPan lacks several Nuendo multipanner
+// parameters; leave those assignments unavailable until a suitable panner exists.
+struct NuagePanSpec {const char* title;const char* names[4];int direction;};
+static const NuagePanSpec panSpecs[9][2]={
+ {{"L-R PAN",{"scene X","Left-Right Pan","L-R Pan",nullptr},-1},{"F-R PAN",{"scene Y","Front-Rear Pan","F-R Pan",nullptr},-1}},
+ {{"ROTATE SIG",{"Rotate Signal","Scene Rotation","Rotation",nullptr},1},{"ORBIT CTR",{"Orbit Center","Orbit Centre",nullptr,nullptr},1}},
+ {{"SIG WIDTH",{"Signal Width","Scene Width",nullptr,nullptr},1},{"SIG DEPTH",{"Signal Depth","Scene Depth",nullptr,nullptr},1}},
+ {{"RADIUS",{"Radius","Orbit Radius",nullptr,nullptr},1},{"LFE",{"LFE Level","Global LFE","LFE",nullptr},1}},
+ {{"CENTER DIST",{"Center Distribution","Centre Distribution",nullptr,nullptr},1},{"FRONT FOCUS",{"Front Focus",nullptr,nullptr,nullptr},1}},
+ {{"SIDE FOCUS",{"Side Focus",nullptr,nullptr,nullptr},1},{"REAR FOCUS",{"Rear Focus",nullptr,nullptr,nullptr},1}},
+ {{"L PAN",{"in 1 X","Left Pan",nullptr,nullptr},-1},{"R PAN",{"in 2 X","Right Pan",nullptr,nullptr},-1}},
+ {{"FRONT PAN",{"in 1 Y","Front Pan",nullptr,nullptr},-1},{"REAR PAN",{"in 2 Y","Rear Pan",nullptr,nullptr},-1}},
+ {{"B-T PAN",{"scene Z","Bottom-Top Pan","B-T Pan","Elevation"},1},{"", {nullptr,nullptr,nullptr,nullptr},1}}
+};
+static int exactPanParam(MediaTrack* t,int fx,const char* wanted){
+  if(!t||fx<0||!wanted||!apiFXName||!apiFXNumParams)return -1;
+  std::string needle(wanted);for(char& ch:needle)ch=(char)std::tolower((unsigned char)ch);
+  for(int p=0,n=apiFXNumParams(t,fx);p<n;++p){
+    char b[256]{};if(!apiFXName(t,fx,p,b,sizeof(b)))continue;
+    std::string name(b);for(char& ch:name)ch=(char)std::tolower((unsigned char)ch);
+    if(name==needle)return p;
   }
   return -1;
 }
-static int inlinePanAltParam(MediaTrack* t,int fx){
-  if(g_panPage==0){
-    // Don't accidentally pick the similarly named Divergence Mode switch.
-    if(!t||fx<0||!apiFXName||!apiFXNumParams)return -1;
-    for(int i=0;i<apiFXNumParams(t,fx);++i){
-      char name[256]{};
-      if(!apiFXName(t,fx,i,name,sizeof(name)))continue;
-      std::string low(name);
-      for(char &ch:low)ch=(char)std::tolower((unsigned char)ch);
-      if(low.find("diverg")!=std::string::npos&&
-         low.find("mode")==std::string::npos)return i;
-    }
-    return -1;
+static int nuagePanInputCount(MediaTrack* tr,int fx);
+static int nuageInlinePanParam(MediaTrack* t,int fx){
+  const auto& spec=panSpecs[g_panPage][isAltHeld()?1:0];
+  // The original joystick pages address independent sources. Never
+  // operate on a dormant second input exposed by ReaSurroundPan.
+  if((g_panPage==6||g_panPage==7)&&isAltHeld()&&nuagePanInputCount(t,fx)==1)return -1;
+  for(const auto* name:spec.names){
+    const int p=exactPanParam(t,fx,name);if(p>=0)return p;
   }
-  if(g_panPage==1)return panParamByName(t,fx,"rotat");
-  return -1;  // no alternate assignment on extra immersive pages
+  // Per-input LFE is equivalent to global LFE only on a mono input.
+  if(g_panPage==3&&isAltHeld()&&nuagePanInputCount(t,fx)==1)return exactPanParam(t,fx,"in 1 LFE");
+  return -1;
 }
 static int inlinePanSwitchParam(MediaTrack* t,int fx){
-  if(g_panPage!=0)return -1; // Fairlight Dual Controller switch 2 is empty
-  return panParamByName(t,fx,isAltHeld()?"divergence mode":"pan defeat");
-}
-static const char* inlinePanAltTitle(){
-  return g_panPage==0?"DIVERGE":g_panPage==1?"ROTATE":"";
+  return g_panPage==0&&!isAltHeld()?exactPanParam(t,fx,"pan defeat"):-1;
 }
 static Param inlinePanParam(MediaTrack* track,int fx,int param,const char* title){
   if(fx<0||param<0||!apiFXNumParams||!apiFXNormalized||
@@ -809,13 +805,8 @@ static Param inlinePanParam(MediaTrack* track,int fx,int param,const char* title
 }
 static Param getInlinePan(MediaTrack* track){
   const int fx=surroundPanFX(track);
-  if(fx<0)return {"PAN OFF","--",0.5};
-  const int normal=inlinePanBaseParam();
-  const int alternate=inlinePanAltParam(track,fx);
-  if(isAltHeld()&&alternate>=0)
-    return inlinePanParam(track,fx,alternate,inlinePanAltTitle());
-  return inlinePanParam(track,fx,isAltHeld()&&g_panPage<2?-1:normal,
-                        isAltHeld()&&g_panPage<2?inlinePanAltTitle():activePanTitle());
+  const auto& spec=panSpecs[g_panPage][isAltHeld()?1:0];
+  return inlinePanParam(track,fx,nuageInlinePanParam(track,fx),spec.title);
 }
 // Dream II AIR EQ VST3, based on the supplied exact 33-parameter order.
 // Each original Fairlight Dual Controller EQ page becomes two inline pages:
@@ -2153,7 +2144,7 @@ static EncoderSwitch encoderSwitch(MediaTrack* tr,int panel,int strip){
   }
   if(g_panMode){
     const int fx=surroundPanFX(tr),p=inlinePanSwitchParam(tr,fx);
-    return {isAltHeld()?"DIV":"DEFEAT",p>=0,p>=0&&apiFXNormalized&&apiFXNormalized(tr,fx,p)>=.5};
+    return {"DEFEAT",p>=0,p>=0&&apiFXNormalized&&apiFXNormalized(tr,fx,p)>=.5};
   }
   return {};
 }
@@ -2390,7 +2381,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
       else if(g_eqMode)p=getInlineEQ(tr);
       else p=getInlinePan(tr);
     }
-    const COLORREF accent=g_routingMode||g_vcaMode?nuageInputRouteColor():g_insertMode?rgb(47,191,191):g_filterMode?(g_prePage<2?rgb(47,191,47):rgb(133,171,191)):g_stripMode?stripColor():g_auxMode?sendColor(g_cueMode,false):g_eqMode?nuageEQColor():rgb(129,61,65);
+    const COLORREF accent=g_routingMode||g_vcaMode?nuageInputRouteColor():g_insertMode?rgb(47,191,191):g_filterMode?(g_prePage<2?rgb(47,191,47):rgb(133,171,191)):g_stripMode?stripColor():g_auxMode?sendColor(g_cueMode,false):g_eqMode?nuageEQColor():rgb(133,171,191);
     if(tr||g_focus){
       rect(dc,x+5,encoder+Y(4),w-10,std::max(2,Y(4)),accent);
       const auto sw=encoderSwitch(tr,panel,i);
@@ -2975,14 +2966,13 @@ class ILP2Surface final:public IReaperControlSurface{
       changeInlineEQ(track,ticks);
     }else if(!g_focus&&g_panMode){
       const int fx=surroundPanFX(track);
-      const int parameter=isAltHeld()&&g_panPage<2?
-        inlinePanAltParam(track,fx):activePanParam();
+      const int parameter=nuageInlinePanParam(track,fx);
       if(fx<0||parameter<0||!apiFXNumParams||parameter>=apiFXNumParams(track,fx)
          ||!apiFXNormalized||!apiFXSetNormalized)return;
       const double value=apiFXNormalized(track,fx,parameter);
       // ReaSurroundPan's L-R and F-R encoder directions are reversed
       // relative to the physical QCon rotation. B-T and LFE are unchanged.
-      const int direction=(parameter==3||parameter==4)?-1:1;
+      const int direction=panSpecs[g_panPage][isAltHeld()?1:0].direction;
       apiFXSetNormalized(track,fx,parameter,clamp01(value+direction*ticks*0.01));
     }else{
       // Retain earlier selected-channel Focus-mode parameter navigation.
@@ -3088,7 +3078,7 @@ class ILP2Surface final:public IReaperControlSurface{
       else if(down&&g_eqMode&&!g_focus)
         g_eqPage=std::clamp(g_eqPage+(note==0x30?-1:1),0,3);
       else if(down&&g_panMode&&!g_focus)
-        g_panPage=std::clamp(g_panPage+(note==0x30?-1:1),0,3);
+        g_panPage=std::clamp(g_panPage+(note==0x30?-1:1),0,8);
       else if(down)bankBy(note==0x30?-1:1);
     }else if(note==0x2E||note==0x2F){ // Bank 16 tracks
       if(down)bankBy(note==0x2E?-16:16);
