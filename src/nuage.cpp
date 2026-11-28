@@ -1846,23 +1846,25 @@ static void openVCAMenu(int panel,int strip){
   m.selected=current;
   g_routeMenu=std::move(m);redrawNuageRacks();
 }
-static void openInsertMenu(int panel,int strip,int slot){
+static void openInsertMenu(int panel,int strip,int slot,bool replace=false){
   closeRouteMenu();
   MediaTrack* tr=unitFocused(panel)?unitFocusTrack(panel):trackAt(g_bank+panel*8+strip);
   if(!routeValid(tr)||slot<0||slot>=16)return;
   RouteMenu m;m.open=true;m.focus=unitFocused(panel);m.panel=panel;m.strip=strip;m.rack=RackInserts;m.slot=slot;m.track=tr;
   m.state=apiProjectChangeCount?apiProjectChangeCount(nullptr):-1;
   const int fx=insertFX(tr,slot);
+  if(replace&&fx<0)return;
   m.options.push_back({fx>=0?"Keep "+insertName(tr,fx):"Cancel / No Effect",-1,nullptr});
-  if(fx>=0){
+  if(fx>=0&&!replace){
     m.options.push_back({"Open plug-in editor",-2,nullptr});
     m.options.push_back({"Select in FX chain",-3,nullptr});
     m.options.push_back({apiFXGetEnabled&&apiFXGetEnabled(tr,fx)?"Bypass":"Enable",-4,nullptr});
+    if(apiEnumFX&&apiFXAdd&&apiFXDelete&&apiFXGUID)m.options.push_back({"Replace plug-in...",-6,nullptr});
   }else if(apiEnumFX&&apiFXAdd){
     for(int i=0;i<16384;++i){
       const char* name=nullptr;const char* ident=nullptr;
       if(!apiEnumFX(i,&name,&ident))break;
-      if(name&&*name)m.options.push_back({name,-5,nullptr,name});
+      if(name&&*name)m.options.push_back({name,replace?-7:-5,nullptr,name});
     }
     std::stable_sort(m.options.begin()+1,m.options.end(),[](const RouteOption& a,const RouteOption& b){return a.name<b.name;});
   }
@@ -1882,6 +1884,51 @@ static void addInsert(MediaTrack* tr,int slot,const std::string& name){
     if(insertSlot(tr,fx)!=slot){apiFXDelete(tr,fx);routeNotice("Could not place FX in requested slot");}
   }else routeNotice("Could not instantiate FX");
   if(apiUndoBegin&&apiUndoEnd)apiUndoEnd(nullptr,"ReaNuage add insert",-1);
+  redrawNuageRacks();
+}
+// Instantiate first, then remove the old instance only when the new
+// instance is confirmed in the requested chain position. One undo block.
+static void replaceInsert(MediaTrack* tr,int slot,const std::string& name){
+  if(!routeValid(tr)||!apiFXCount||!apiFXAdd||!apiFXDelete||!apiFXGUID||name.empty())return;
+  const int old=insertFX(tr,slot),count=apiFXCount(tr);
+  if(old<0)return;
+  const GUID* oldId=apiFXGUID(tr,old);if(!oldId)return;
+  const GUID oldGuid=*oldId;
+  const bool enabled=!apiFXGetEnabled||apiFXGetEnabled(tr,old);
+  if(apiUndoBegin&&apiUndoEnd)apiUndoBegin(nullptr);
+  const int added=apiFXAdd(tr,name.c_str(),false,-1000-old);
+  bool success=false;
+  if(added>=0&&apiFXCount(tr)==count+1){
+    const GUID* id=apiFXGUID(tr,added);
+    if(id&&std::memcmp(id,&oldGuid,sizeof(GUID))!=0){
+      const GUID newGuid=*id;
+      auto findGuid=[&](const GUID& g){
+        for(int i=0,n=apiFXCount(tr);i<n;++i){const GUID* p=apiFXGUID(tr,i);if(p&&std::memcmp(p,&g,sizeof(GUID))==0)return i;}
+        return -1;
+      };
+      const int original=findGuid(oldGuid);
+      if(added==old&&original==old+1){
+        if(apiFXSetConfig)apiFXSetConfig(tr,added,"slot_hint",std::to_string(slot).c_str());
+        if(apiFXSetEnabled)apiFXSetEnabled(tr,added,false);
+        if(insertSlot(tr,added)==slot&&apiFXDelete(tr,original)){
+          const int now=findGuid(newGuid);
+          if(now>=0){
+            if(apiFXSetConfig)apiFXSetConfig(tr,now,"slot_hint",std::to_string(slot).c_str());
+            if(apiFXSetEnabled)apiFXSetEnabled(tr,now,enabled);
+            success=now==old&&insertSlot(tr,now)==slot;
+            if(!success)routeNotice("FX replaced; slot changed. Undo to restore.");
+          }
+        }else{
+          const int now=findGuid(newGuid);if(now>=0)apiFXDelete(tr,now);
+          routeNotice("Could not preserve insert slot; old FX kept");
+        }
+      }else{
+        const int now=findGuid(newGuid);if(now>=0)apiFXDelete(tr,now);
+        routeNotice("Could not preserve FX chain position; old FX kept");
+      }
+    }
+  }else routeNotice("Could not instantiate replacement FX");
+  if(apiUndoBegin&&apiUndoEnd)apiUndoEnd(nullptr,success?"ReaNuage replace insert":"ReaNuage replace insert attempt",-1);
   redrawNuageRacks();
 }
 static int logicalRouteSlot(int rack,int slot){return rack==RackRouting?slot+7:rack==RackCues?slot+16:slot;}
@@ -1988,7 +2035,7 @@ static bool setRouteDestination(MediaTrack* tr,int slot,MediaTrack* dest){
 static void confirmRouteMenu(){
   if(!routeMenuValid()){closeRouteMenu();return;}
   const RouteMenu& m=g_routeMenu;const RouteOption choice=m.options[m.selected];
-  MediaTrack* tr=m.track;const int slot=m.slot,rack=m.rack;
+  MediaTrack* tr=m.track;const int slot=m.slot,rack=m.rack,panel=m.panel,strip=m.strip;
   closeRouteMenu();
   if(rack==RackVCA){selectVCAGroup(tr,choice.input);redrawNuageRacks();return;}
   if(rack==RackInserts){
@@ -1997,6 +2044,8 @@ static void confirmRouteMenu(){
     else if(choice.input==-3){if(fx>=0&&apiFXShow)apiFXShow(tr,fx,1);}
     else if(choice.input==-4)toggleInsert(tr,slot);
     else if(choice.input==-5)addInsert(tr,slot,choice.fxName);
+    else if(choice.input==-6)openInsertMenu(panel,strip,slot,true);
+    else if(choice.input==-7)replaceInsert(tr,slot,choice.fxName);
     return;
   }
   if(apiUndoBegin&&apiUndoEnd)apiUndoBegin(nullptr);
@@ -2574,10 +2623,33 @@ static const char* focusModeName(int unit){
   if(f.rack==RackStrip)return stripSpecs[std::clamp(f.page,0,4)].title;
   return f.rack>=0&&f.rack<RackCount?g_rackNames[f.rack]:"PAN";
 }
-static COLORREF focusAccent(int unit){
-  const int r=g_unitFocus[unit].rack;
-  return r==RackEQ?nuageEQColor():r==RackStrip?stripColor():r==RackSends||r==RackCues?sendColor(r==RackCues,false):rgb(133,171,191);
+// N8 UserPreferences.xml mixer-racks.* palette. Use actual assignment
+// rather than the currently expanded rack, including pre/post send state.
+static COLORREF encoderAccent(int unit,int strip){
+  const bool focus=unitFocused(unit);
+  MediaTrack* tr=focus?unitFocusTrack(unit):trackAt(g_bank+unit*8+strip);
+  const int r=focus?g_unitFocus[unit].rack:currentInlineRack();
+  if(r==RackEQ)return nuageEQColor();
+  if(r==RackStrip)return stripColor();
+  if(r==RackInserts)return rgb(47,191,191);
+  if(r==RackPre){
+    const int i=focus?strip:preIndex();
+    return i<4?rgb(47,191,47):rgb(133,171,191);
+  }
+  if(r==RackSends||r==RackCues){
+    int logical=auxSendIndex();
+    if(focus){const auto c=focusCell(tr,unit,strip);if(c.kind==FocusSend)logical=logicalRouteSlot(c.rack,c.slot);else return sendColor(r==RackCues,false);}
+    const int send=nuageRouteSend(tr,logical);
+    const bool pre=auxSendValid(tr,send)&&auxValue(tr,send,"I_SENDMODE",0)!=0;
+    return sendColor(r==RackCues,pre);
+  }
+  if(r==RackRouting){
+    const int slot=focus?focusCell(tr,unit,strip).slot:g_routingPage;
+    return slot>0?nuageOutputRouteColor():nuageInputRouteColor();
+  }
+  return rgb(133,171,191);
 }
+static COLORREF focusAccent(int unit){return encoderAccent(unit,0);}
 // Static processor response previews use the same equations as the
 // Channel Strip VST3 (StripDSP.h / ChannelStrip.cpp). The GR meters, in
 // contrast, read actual measured attenuation exported by the plug-in.
@@ -2723,6 +2795,22 @@ struct LiveMeterLayout {
   COLORREF bg=0,ink=0,base=0;
 };
 static LiveMeterLayout g_liveMeters[2][8]{};
+static void paintNuendoMeter(HDC dc,int x,int bottom,int w,int h,int fullH){
+  if(w<=0||h<=0||fullH<=0)return;
+  // A fixed 256-sample ramp anchored to the meter scale, not to each peak.
+  // Top-down DIB, RGB values stored as 0x00RRGGBB.
+  static const auto ramp=[](){
+    std::array<DWORD,256> p{};
+    for(int i=0;i<256;++i){const double t=i/255.;
+      p[i]=(DWORD((int)std::lround(255.-17.*t))<<16)|(DWORD((int)std::lround(150.*t))<<8);}
+    return p;
+  }();
+  BITMAPINFO info{};info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
+  info.bmiHeader.biWidth=1;info.bmiHeader.biHeight=-256;
+  info.bmiHeader.biPlanes=1;info.bmiHeader.biBitCount=32;info.bmiHeader.biCompression=BI_RGB;
+  const int samples=std::clamp((int)std::lround(256.*h/fullH),1,256);
+  StretchDIBits(dc,x,bottom-h,w,h,0,256-samples,1,samples,ramp.data(),&info,DIB_RGB_COLORS,SRCCOPY);
+}
 static void paintLiveMeter(HDC dc,const LiveMeterLayout& l,int panel,int strip){
   if(!routeValid(l.tr)||l.bottom<=l.top)return;
   auto Y=[&](int v){return (int)std::lround(v*l.height/768.);};
@@ -2736,7 +2824,7 @@ static void paintLiveMeter(HDC dc,const LiveMeterLayout& l,int panel,int strip){
     const int bx=left+c*usable/ch+c*gap,barW=(c+1)*usable/ch-c*usable/ch;
     const double peak=apiGetTrackUIPeak?apiGetTrackUIPeak(l.tr,c):0.;
     const int h=(int)std::lround(mH*(1.-nuageMeterDepth(ampDB(peak))));
-    if(h>0)rect(dc,bx,l.top+mH-h,barW,h,rgb(220,132,35));
+    if(h>0)paintNuendoMeter(dc,bx,l.top+mH,barW,h,mH);
   }
   const double vol=apiGetVal?apiGetVal(l.tr,"D_VOL"):1.,db=ampDB(vol);
   const auto b=g_flip?flipBinding(panel,strip):FlipBinding{};
@@ -2986,17 +3074,21 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
       else if(g_eqMode)p=getInlineEQ(tr);
       else p=getInlinePan(tr);
     }
-    const COLORREF accent=focused?focusAccent(panel):g_routingMode||g_vcaMode?nuageInputRouteColor():g_insertMode?rgb(47,191,191):g_filterMode?(g_prePage<2?rgb(47,191,47):rgb(133,171,191)):g_stripMode?stripColor():g_auxMode?sendColor(g_cueMode,false):g_eqMode?nuageEQColor():rgb(133,171,191);
+    const COLORREF accent=encoderAccent(panel,i);
     if(tr||focused){
       if(g_flip){
         const auto b=flipBinding(panel,i);
         if(b.valid())p={std::string("F: ")+b.title,flipValue(b),flipNorm(b)};
         else p={"F: --","--",0.};
       }
-      rect(dc,x+5,encoder+Y(4),w-10,std::max(2,Y(4)),g_flip?rgb(191,143,47):accent);
+      // Nuage-style tinted parameter face, matching the rack assignment
+      // instead of a neutral grey cell with only a narrow colour stripe.
+      const COLORREF face=shade(accent,-72),valueBg=shade(accent,-105);
+      rect(dc,x+4,encoder+Y(3),w-8,Y(28),face);
+      rect(dc,x+5,encoder+Y(4),w-10,std::max(2,Y(4)),accent);
       const auto sw=focused?focusSwitch(focus,focusCell(focus,panel,i),panel,i):encoderSwitch(tr,panel,i);
       const int swW=sw.available?std::min(w/3,std::max(32,Y(48))):0;
-      label(dc,p.title,x+5,encoder+Y(10),std::max(1,w-10-swW-(swW?3:0)),Y(20),font(12),ink,true,true);
+      label(dc,p.title,x+5,encoder+Y(10),std::max(1,w-10-swW-(swW?3:0)),Y(20),font(12),contrastInk(face),true,true);
       if(swW){
         const int sx=right-5-swW,sy=encoder+Y(10),sh=Y(20);
         const COLORREF sbg=sw.on?accent:recess;
@@ -3004,17 +3096,17 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
         label(dc,sw.label,sx+1,sy,swW-2,sh,font(10),contrastInk(sbg),true,true);
       }
       const int bx=x+5,bw=w-10,by=encoder+Y(32),bh=Y(32);
-      rect(dc,bx,by,bw,bh,recess);
+      rect(dc,bx,by,bw,bh,valueBg);
       if(p.value!="--"){
         const int fill=(int)std::lround(bw*clamp01(p.norm));
-        if(fill>0)rect(dc,bx,by,fill,bh,accent);
+        if(fill>0)rect(dc,bx,by,fill,std::max(2,Y(3)),accent);
       }
-      label(dc,p.value,bx,by,bw,g_flip?bh/2:bh,font(13),contrastInk(recess),true,true);
+      label(dc,p.value,bx,by,bw,g_flip?bh/2:bh,font(13),contrastInk(valueBg),true,true);
       if(g_flip&&tr&&apiGetVal){
         const double vol=apiGetVal(tr,"D_VOL");char v[40]{};
         if(vol>0)std::snprintf(v,sizeof(v),"ENC VOL %+.1f dB",ampDB(vol));
         else std::snprintf(v,sizeof(v),"ENC VOL -inf");
-        label(dc,v,bx,by+bh/2,bw,bh-bh/2,font(10),contrastInk(recess),true);
+        label(dc,v,bx,by+bh/2,bw,bh-bh/2,font(10),contrastInk(valueBg),true);
       }
     }
     line(dc,x,focused?encoder:overview,x,height,edge);
