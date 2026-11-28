@@ -211,7 +211,8 @@ static bool g_cueMode=false,g_stripMode=false;
 static int g_stripPage=0;
 static int g_auxPage=0;         // 8 send pages or 4 cue pages
 static int g_eqPage = 0;         // 0..3: one page per Nuage EQ band
-static bool g_altHeld[3]{},g_altUsed[3]{};
+static bool g_altHeld[3]{},g_altUsed[3]{},g_shiftHeld[3]{};
+static bool isShiftHeld(){return g_shiftHeld[0]||g_shiftHeld[1]||g_shiftHeld[2];}
 static DWORD g_altStart[3]{};
 static bool g_altLatched=false;
 static constexpr DWORD AltTapMs=250;
@@ -1218,14 +1219,15 @@ static double auxValue(MediaTrack* tr,int index,const char* key,double fallback)
 }
 static Param getInlineAux(MediaTrack* tr){
   const int logical=auxSendIndex(),send=nuageRouteSend(tr,logical);
-  if(!auxSendValid(tr,send))return {"AUX "+std::to_string(logical+1),"--",0.5};
+  const std::string title=std::string(g_cueMode?"CUE ":"SEND ")+std::to_string(g_auxPage+1);
+  if(!auxSendValid(tr,send))return {title,"--",0.5};
   const bool pan=isAltHeld();
   if(pan){
     const double v=std::clamp(auxValue(tr,send,"D_PAN",0.),-1.0,1.0);
     char buffer[32]{};
     std::snprintf(buffer,sizeof(buffer),"%s%.0f",
       v<0?"L":v>0?"R":"C",std::abs(v)*100.0);
-    return {"A"+std::to_string(logical+1)+" PAN",buffer,(v+1.)*0.5};
+    return {title+" PAN",buffer,(v+1.)*0.5};
   }
   const double volume=std::max(0.0,auxValue(tr,send,"D_VOL",1.0));
   char buffer[32]{};
@@ -1233,7 +1235,7 @@ static Param getInlineAux(MediaTrack* tr){
   else std::snprintf(buffer,sizeof(buffer),"%+.1f",20*std::log10(volume));
   // 0 dB near three quarters of the knob travel; encoder works in dB.
   const double db=volume<=0?-90.0:20*std::log10(volume);
-  return {"A"+std::to_string(logical+1)+" LVL",buffer,
+  return {title+" LVL",buffer,
           std::clamp((db+90.0)/102.0,0.0,1.0)};
 }
 static void changeAuxEncoder(MediaTrack* tr,int ticks){
@@ -2362,7 +2364,7 @@ class ILP2Surface final:public IReaperControlSurface{
     bool touched[8]{};
     bool altTouchUnity[8]{}; // one unity action per physical fader contact
     int lastFader[8]{-1,-1,-1,-1,-1,-1,-1,-1};
-    int lastAlt=-1;
+    int lastAlt=-1,lastShift=-1;
     int lastLights[8][4]{};
     std::string lcd[2][8]{};
     Unit(){for(auto &v:lastLights)for(int &x:v)x=-1;}
@@ -2509,9 +2511,11 @@ class ILP2Surface final:public IReaperControlSurface{
     // Shared ALT indicator, cached to avoid MIDI floods.
     for(int unit=0;unit<2;++unit){
       Unit &u=units[unit];
-      if(!u.output){u.lastAlt=-1;continue;}
+      if(!u.output){u.lastAlt=u.lastShift=-1;continue;}
       const int alt=isAltHeld()?127:0;
       if(u.lastAlt!=alt){u.output->Send(0x90,0x49,(unsigned char)alt,-1);u.lastAlt=alt;}
+      const int shift=isShiftHeld()?127:0;
+      if(u.lastShift!=shift){u.output->Send(0x90,0x46,(unsigned char)shift,-1);u.lastShift=shift;}
       for(int strip=0;strip<8;++strip){
         MediaTrack* t=trackAt(g_bank+unit*8+strip);
         if(!t){
@@ -2676,6 +2680,11 @@ class ILP2Surface final:public IReaperControlSurface{
     if(kind!=0x90&&kind!=0x80)return false;
     const bool down=kind==0x90&&m[2]!=0;
     const int note=m[1];
+    if(note==0x46){ // Standard MCU SHIFT, shared momentary modifier.
+      if(source>=0&&source<3)g_shiftHeld[source]=down;
+      if(down)markAltUsed();
+      redrawNuageRacks();return true;
+    }
     if(note==0x49){
       if(source<0||source>=3)return true;
       if(down&&!g_altHeld[source]){
@@ -2710,13 +2719,12 @@ class ILP2Surface final:public IReaperControlSurface{
         g_auxMode=true;g_cueMode=isAltPhysical();g_focus=false;g_auxPage=0;openNuageRack(g_cueMode?RackCues:RackSends);}
     }else if(note==0x2A){ // Standard MCU Pan/Surround assignment
       if(down){g_routingMode=g_rackPreviewMode=false;g_panMode=true;g_eqMode=false;g_filterMode=false;g_auxMode=false;g_focus=false;g_panPage=0;}
-    }else if(note==0x2B||note==0x2D){ // MCU PLUG-IN / INSTRUMENT: future racks
+    }else if(note==0x2B||note==0x2D){ // PLUG-IN = Inserts; INSTRUMENT/DYN = Strip; physical ALT+INSTRUMENT = Quick
       if(down){
         g_routingMode=false;g_rackPreviewMode=true;
         g_panMode=g_eqMode=g_filterMode=g_auxMode=g_focus=false;
-        g_previewRack=note==0x2B?(isAltPhysical()?RackStrip:RackInserts):(isAltPhysical()?RackCues:RackQuick);
+        g_previewRack=note==0x2B?(isAltPhysical()?RackStrip:RackInserts):(isAltPhysical()?RackQuick:RackStrip);
         if(g_previewRack==RackStrip){g_stripMode=true;g_stripPage=0;g_rackPreviewMode=false;}
-        if(g_previewRack==RackCues){g_auxMode=true;g_cueMode=true;g_auxPage=0;g_rackPreviewMode=false;}
         openNuageRack(g_previewRack);
       }
     }else if(note==0x2C){ // Standard MCU EQ assignment
@@ -2796,7 +2804,9 @@ class ILP2Surface final:public IReaperControlSurface{
         redrawNuageRacks();
       }else if(status==0x90&&m[2]!=0&&!g_focus&&g_auxMode){
         MediaTrack* track=trackAt(g_bank+unit*8+strip);
-        if(isAltHeld()){const int rack=g_cueMode?RackCues:RackSends;openNuageRack(rack);openRouteMenu(unit,strip,g_auxPage,rack);}
+        // SHIFT takes priority over ALT, including a latched ALT layer.
+        if(isShiftHeld()){if(track)toggleSendPre(track,auxSendIndex());}
+        else if(isAltHeld()){const int rack=g_cueMode?RackCues:RackSends;openNuageRack(rack);openRouteMenu(unit,strip,g_auxPage,rack);}
         else if(track)toggleRouteMute(track,auxSendIndex());
         for(HWND w:g_windows)if(w)InvalidateRect(w,nullptr,FALSE);
       }else if(status==0x90&&m[2]!=0&&!g_focus&&g_filterMode){
@@ -2899,7 +2909,7 @@ public:
   }
   ~ILP2Surface() override{
     g_altLatched=false;
-    for(int i=0;i<3;++i){g_altHeld[i]=g_altUsed[i]=false;g_altStart[i]=0;}
+    for(int i=0;i<3;++i){g_altHeld[i]=g_altUsed[i]=g_shiftHeld[i]=false;g_altStart[i]=0;}
     // Capture both ILP2 placements while the HWNDs are still valid.
     saveWindowPositions();
     // Clear all three MCU surfaces before closing their MIDI ports.
