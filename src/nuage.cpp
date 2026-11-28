@@ -3620,7 +3620,8 @@ static bool ensureWindows(){
 // Original APS.SRF resources were used as layout reference only.
 namespace MasterMFD {
 static HWND window=nullptr;
-static int page=4,sub=0,offset=0;
+static int page=4,sub=0,offset=0,processingPage=0;
+static bool moving=false;static POINT moveOrigin{};static RECT moveBounds{};
 static double (*cursor)(ReaProject*)=nullptr;
 static double (*playpos)(ReaProject*)=nullptr;
 static void (*fmt)(double,char*,int,int)=nullptr;
@@ -3650,9 +3651,88 @@ static MediaTrack* selected(){return channelSettingsSelection();}
 static void card(int i,const std::string& n,const std::string& v,int a=0,bool on=false,COLORREF c=RGB(47,119,191)){
  add(12+(i%4)*195,140+(i/4)*126,190,118,n,v,a,on,c);bottom(i,n,v,a,on,c);
 }
+
+// Independent Master assignments; do not change the QCon knobset or focus owner.
+enum BindKind {BNone,BFX,BSend,BVolume,BPan,BInsert};
+struct Binding {
+ BindKind kind=BNone; MediaTrack* track=nullptr; std::string trackGuid,destGuid;
+ int fx=-1,param=-1,logical=-1,steps=0,dir=1; bool pan=false,sw=false,hasFXGuid=false; GUID fxGuid{};
+};
+static std::map<int,Binding> bindings;
+static Binding dragBinding;static int dragAction=0,dragY=0;static double dragNorm=0.;static bool editing=false,changed=false;
+static int pressedAction=0;static std::string pressedTrack;
+static Binding base(MediaTrack* tr,BindKind kind){Binding b;b.kind=kind;b.track=tr;b.trackGuid=focusGuid(tr);return b;}
+static Binding fxBind(MediaTrack* tr,int fx,int p,int steps=0,int dir=1,bool sw=false){
+ Binding b=base(tr,BFX);b.fx=fx;b.param=p;b.steps=steps;b.dir=dir;b.sw=sw;
+ if(fx<0||p<0||!apiFXNumParams||p>=apiFXNumParams(tr,fx)||!apiFXGUID||!apiFXSetNormalized||!apiFXNormalized)return {};
+ if(const GUID* g=apiFXGUID(tr,fx)){b.fxGuid=*g;b.hasFXGuid=true;}else return {};
+ return b;
+}
+static Binding sendBind(MediaTrack* tr,int logical,bool pan,bool sw=false){
+ int send=nuageRouteSend(tr,logical);if(!auxSendValid(tr,send)||!apiSetSendValue)return {};
+ MediaTrack* d=nuageSendDest(tr,send);if(!routeValid(d))return {};
+ Binding b=base(tr,BSend);b.logical=logical;b.pan=pan;b.sw=sw;b.destGuid=focusGuid(d);return b;
+}
+static Binding insertBind(MediaTrack* tr,int slot,bool sw){
+ int fx=insertFX(tr,slot);if(fx<0||!apiFXGUID)return {};
+ Binding b=base(tr,BInsert);b.fx=fx;b.logical=slot;b.sw=sw;
+ if(const GUID* g=apiFXGUID(tr,fx)){b.fxGuid=*g;b.hasFXGuid=true;}else return {};
+ return b;
+}
+static bool valid(const Binding& b){
+ if(b.kind==BNone||!routeValid(b.track)||selected()!=b.track||b.trackGuid.empty()||focusGuid(b.track)!=b.trackGuid)return false;
+ if(b.kind==BFX||b.kind==BInsert){
+  if(!b.hasFXGuid||!apiFXGUID||!apiFXCount||b.fx<0||b.fx>=apiFXCount(b.track))return false;
+  const GUID* g=apiFXGUID(b.track,b.fx);if(!g||std::memcmp(g,&b.fxGuid,sizeof(GUID)))return false;
+  if(b.kind==BFX&&(!apiFXNumParams||b.param<0||b.param>=apiFXNumParams(b.track,b.fx)))return false;
+  if(b.kind==BInsert&&insertFX(b.track,b.logical)!=b.fx)return false;
+ }
+ if(b.kind==BSend){int send=nuageRouteSend(b.track,b.logical);if(!auxSendValid(b.track,send))return false;MediaTrack* d=nuageSendDest(b.track,send);if(!routeValid(d)||b.destGuid.empty()||focusGuid(d)!=b.destGuid)return false;}
+ return true;
+}
+static double norm(const Binding& b){
+ if(b.kind==BFX)return clamp01(apiFXNormalized(b.track,b.fx,b.param));
+ if(b.kind==BSend)return sendRead(b.track,b.logical,b.pan).norm;
+ if(b.kind==BVolume)return clamp01((ampDB(apiGetVal(b.track,"D_VOL"))+90.)/102.);
+ if(b.kind==BPan)return clamp01((apiGetVal(b.track,"D_PAN")+1.)*.5);
+ return 0.;
+}
+static bool active(const Binding& b){
+ if(b.kind==BFX)return norm(b)>=.5;
+ if(b.kind==BSend)return auxValue(b.track,nuageRouteSend(b.track,b.logical),"B_MUTE",1)<.5;
+ if(b.kind==BInsert)return apiFXGetEnabled&&apiFXGetEnabled(b.track,b.fx);
+ return false;
+}
+static void write(const Binding& b,double n){
+ if(!valid(b))return;n=clamp01(n);
+ if(b.steps>1)n=std::round(n*(b.steps-1))/(b.steps-1);
+ if(b.kind==BFX)apiFXSetNormalized(b.track,b.fx,b.param,n);
+ else if(b.kind==BSend)sendSetNormalized(b.track,b.logical,b.pan,n);
+ else if(b.kind==BVolume&&apiVolumeChange)apiVolumeChange(b.track,n<=0?0.:std::pow(10.,(-90.+102.*n)/20.),false);
+ else if(b.kind==BPan&&apiPanChange)apiPanChange(b.track,n*2.-1.,false);
+ redrawNuageRacks();
+}
+static void clickBinding(const Binding& b){
+ if(!valid(b))return;
+ if(b.kind==BFX&&b.sw)write(b,active(b)?0.:1.);
+ else if(b.kind==BSend&&b.sw){if(GetKeyState(VK_SHIFT)&0x8000)toggleSendPre(b.track,b.logical);else toggleRouteMute(b.track,b.logical);}
+ else if(b.kind==BInsert){if(b.sw)toggleInsert(b.track,b.logical);else openInsertEditor(b.track,b.logical);}
+}
+static void parameterCard(int i,const Param& p,const Binding& b,const Binding& sw,COLORREF c,const std::string& switchLabel="IN"){
+ const int x=12+(i%4)*195,y=140+(i/4)*126;
+ const bool has=b.kind!=BNone,hasSw=sw.kind!=BNone;
+ if(has)bindings[600+i]=b;
+ if(hasSw)bindings[620+i]=sw;
+ add(x,y,190,hasSw?88:118,p.title,p.value,has?600+i:0,false,c);
+ if(hasSw)add(x,y+89,190,29,switchLabel,"",620+i,active(sw),c);
+ bottom(i,p.title,p.value,has?600+i:hasSw?620+i:0,false,c);
+}
 static void model(){
+ RenderCacheScope cache;
+ bindings.clear();
  cells.clear();
- for(int i=0;i<7;++i)add(5+i*113,5,110,34,pages[i],"",100+i,page==i);
+ for(int i=0;i<7;++i)add(5+i*103,5,100,34,pages[i],"",100+i,page==i);
+ add(727,5,33,34,"MOVE","",90);add(763,5,32,34,IsZoomed(window)?"REST":"MAX","",91);
  MediaTrack* tr=selected();
  const int state=apiPlayState?apiPlayState():0;
  const double cur=cursor?cursor(nullptr):0.;
@@ -3683,22 +3763,60 @@ static void model(){
    add(398,190,390,90,"Right Locator",time(rr,5),32);add(12,288,776,96,"Loop Length",time(std::max(0.,rr-l)));
   }else add(12,90,776,300,"ADR","Not yet implemented");
  }else if(page==0){
-  tab(0,"Main");tab(1,"EQ");tab(2,"DYN");tab(3,"Sends");tab(4,"Cues");tab(5,"Pan");tab(6,"Inserts");
-  add(12,82,776,46,tr?trackName(tr,0):"No selected channel");
+  const char* tabs[]={"Main","EQ","DYN","Sends","Cues","Pan","Inserts","Pre"};
+  for(int i=0;i<8;++i)add(5+i*99,47,96,28,tabs[i],"",200+i,sub==i);
+  add(12,82,sub==0||sub==7||sub==4?776:294,46,tr?trackName(tr,0):"No selected channel");
+  if(sub==1){add(318,82,226,46,"Gain / Freq","",240,processingPage==0);add(550,82,238,46,"Type / Q","",241,processingPage==1);}
+  if(sub==2){for(int i=0;i<5;++i)add(310+i*96,82,93,46,stripSpecs[i].title,"",240+i,processingPage==i);}
+  if(sub==3||sub==5||sub==6){int count=sub==5?3:2;for(int i=0;i<count;++i)add(318+i*153,82,149,46,sub==3?(i==0?"Sends 1-4":"Sends 5-8"):sub==6?(i==0?"Inserts 1-8":"Inserts 9-16"):"Page "+std::to_string(i+1),"",240+i,processingPage==i);}
   if(tr&&sub==0){
-   card(0,"Level",num(ampDB(apiGetVal(tr,"D_VOL")))+" dB");
-   card(1,"Pan",num(apiGetVal(tr,"D_PAN")*100,0));
+   parameterCard(0,{"Level",num(ampDB(apiGetVal(tr,"D_VOL")))+" dB",0},apiVolumeChange?base(tr,BVolume):Binding{}, {},rgb(47,119,191));
+   parameterCard(1,{"Pan",num(apiGetVal(tr,"D_PAN")*100,0),0},apiPanChange?base(tr,BPan):Binding{}, {},rgb(170,55,55));
    card(2,"Mute","",41,apiGetVal(tr,"B_MUTE")>.5,rgb(155,125,35));
    card(3,"Solo","",42,apiGetVal(tr,"I_SOLO")>.5,rgb(158,45,45));
    card(4,"Channel Settings","",43,g_channelSettings);card(5,"Record Enable","",44,apiGetVal(tr,"I_RECARM")>.5,rgb(158,45,45));
   }else if(tr){
-   for(int i=0;i<8;++i){Param p{"","--",0};COLORREF col=rgb(47,119,191);
-    if(sub==1){p=nuageEQRead(tr,channelStripFX(tr),i/2,(i%2)!=0);col=nuageEQColor();}
-    else if(sub==2){p=stripRead(tr,channelStripFX(tr),i/2,(i%2)!=0);col=stripColor();}
-    else if(sub==3||sub==4){int logical=(sub==4?16:0)+i/2;p=sendRead(tr,logical,(i%2)!=0);p.title=std::string(sub==4?"CUE ":"SEND ")+std::to_string(i/2+1)+(i%2?" PAN":" LEVEL");col=sendColor(sub==4,false);}
-    else if(sub==5){const auto& spec=panSpecs[i/2][i%2];int fx=surroundPanFX(tr),k=-1;for(const char* name:spec.names){if(name&&*name){k=exactPanParam(tr,fx,name);if(k>=0)break;}}p=inlinePanParam(tr,fx,k,spec.title);col=rgb(170,55,55);}
-    else if(sub==6){int fx=insertFX(tr,i);p={std::string("INSERT ")+std::to_string(i+1),insertName(tr,fx),0};}
-    card(i,p.title,p.value,sub==6?500+i:0,false,col);
+   const int fx=channelStripFX(tr);
+   for(int i=0;i<8;++i){
+    Param p{"","--",0};Binding b,sw;COLORREF col=rgb(47,119,191);std::string switchLabel="IN";
+    if(sub==1){
+     const int band=i/2,k=i%2+2*processingPage;const char* suffix[]={"Gain","Frequency","Type","Q"};const char* n[]={"GAIN","FREQ","TYPE","Q"};
+     const int param=nuageEQParam(tr,fx,band,suffix[k]);const int en=nuageEQParam(tr,fx,band,"Enabled");
+     p=k<2?nuageEQRead(tr,fx,band,k==1):inlinePanParam(tr,fx,param,(std::string(nuageEQShort[band])+" "+n[k]).c_str());
+     if(k==2&&param<0&&(band==1||band==2)&&fx>=0)p.value="Bell";
+     b=fxBind(tr,fx,param,k==2?3:0);sw=fxBind(tr,fx,en,2,1,true);col=nuageEQColor();
+    }else if(sub==2){
+     int mod=std::clamp(processingPage,0,4);
+     if(i<6&&focusStripNames[mod][i]){int param=preParam(tr,fx,focusStripNames[mod][i]);p=inlinePanParam(tr,fx,param,focusStripLabels[mod][i]);b=fxBind(tr,fx,param);}
+     else if(i==7){int en=preParam(tr,fx,stripSpecs[mod].enabled);sw=fxBind(tr,fx,en,2,1,true);p={"MODULE IN",sw.kind!=BNone?(active(sw)?"ON":"OFF"):"--",0};}
+     else continue;
+     col=stripColor();
+    }else if(sub==3||sub==4){
+     int slot=i/2+(sub==3?4*processingPage:0),logical=(sub==4?16:0)+slot;
+     int send=nuageRouteSend(tr,logical);bool pan=(i%2)!=0;
+     p=sendRead(tr,logical,pan);p.title=std::string(sub==4?"CUE ":"SEND ")+std::to_string(slot+1)+(pan?" PAN":" LVL");
+     if(auxSendValid(tr,send))p.title=std::to_string(slot+1)+" "+auxDestinationName(tr,send)+(pan?" PAN":" LVL");
+     b=sendBind(tr,logical,pan);sw=sendBind(tr,logical,pan,true);switchLabel=auxValue(tr,send,"I_SENDMODE",0)==0?"ON / POST":"ON / PRE";col=sendColor(sub==4,false);
+    }else if(sub==5){
+     int pg=processingPage*4+i/2,layer=i%2;if(pg>=9)continue;
+     const auto& spec=panSpecs[pg][layer];if(!*spec.title)continue;
+     int pf=surroundPanFX(tr),k=-1;
+     for(const char* name:spec.names){if(name&&*name){k=exactPanParam(tr,pf,name);if(k>=0)break;}}
+     if(pg==3&&layer==1&&k<0&&nuagePanInputCount(tr,pf)==1)k=exactPanParam(tr,pf,"in 1 LFE");
+     if((pg==6||pg==7)&&layer==1&&nuagePanInputCount(tr,pf)==1)k=-1;
+     p=inlinePanParam(tr,pf,k,spec.title);b=fxBind(tr,pf,k,0,spec.direction);col=rgb(170,55,55);
+     if(pg==0&&layer==0){sw=fxBind(tr,pf,exactPanParam(tr,pf,"pan defeat"),2,1,true);switchLabel="DEFEAT";}
+    }else if(sub==6){
+     int slot=processingPage*8+i,ins=insertFX(tr,slot);p={std::string("INSERT ")+std::to_string(slot+1),insertName(tr,ins),0};
+     b=insertBind(tr,slot,false);sw=insertBind(tr,slot,true);switchLabel="IN";
+    }else if(sub==7){
+     if(i<6){const auto& spec=preSpecs[i];int k=preParam(tr,fx,spec.name);p=preRead(tr,fx,i);
+      if(i==5){sw=fxBind(tr,fx,k,2,1,true);switchLabel="PHASE";}
+      else{b=fxBind(tr,fx,k,(i==2||i==3)?5:0);if(spec.press)sw=fxBind(tr,fx,preParam(tr,fx,spec.press),2,1,true);}
+     }else if(i==6){sw=fxBind(tr,fx,preParam(tr,fx,"Pre Enabled"),2,1,true);p={"PRE IN",sw.kind!=BNone?(active(sw)?"ON":"OFF"):"--",0};}
+     else continue;col=rgb(47,119,191);
+    }
+    parameterCard(i,p,b,sw,col,switchLabel);
    }
   }
  }else if(page==1){
@@ -3743,8 +3861,10 @@ static void refresh(bool force=false){
  if(force||sig!=fingerprint){fingerprint=std::move(sig);InvalidateRect(window,nullptr,FALSE);}
 }
 static void invoke(int a){
- if(a>=100&&a<107){page=a-100;sub=offset=0;}
- else if(a>=200&&a<207){sub=a-200;offset=0;}
+ if(a==91){ShowWindow(window,IsZoomed(window)?SW_RESTORE:SW_MAXIMIZE);}
+ else if(a>=100&&a<107){page=a-100;sub=offset=processingPage=0;}
+ else if(a>=200&&a<208){sub=a-200;offset=processingPage=0;}
+ else if(a>=240&&a<245){processingPage=a-240;}
  else if(a==1&&apiStop)apiStop();else if(a==2&&apiPlay)apiPlay();else if(a==3&&apiRecord)apiRecord();
  else if(a==4&&apiRepeat)apiRepeat(apiRepeat(-1)?0:1);
  else if((a==5||a==6)&&apiRewFwd)apiRewFwd(0,a==5?-1:1);
@@ -3792,15 +3912,58 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
  switch(msg){
  case WM_ERASEBKGND:return 1;
  case WM_TIMER:if(g_perfDisplay)refresh();return 0;
- case WM_SIZE:InvalidateRect(hwnd,nullptr,FALSE);return 0;
+ case WM_SIZE:refresh(true);InvalidateRect(hwnd,nullptr,FALSE);return 0;
  case WM_PAINT:{PAINTSTRUCT ps{};HDC dc=BeginPaint(hwnd,&ps);RECT r{};GetClientRect(hwnd,&r);int w=std::max(1,(int)r.right),h=std::max(1,(int)r.bottom);
   if(!buffer||bw!=w||bh!=h){freeBuffer();buffer=CreateCompatibleDC(dc);bitmap=CreateCompatibleBitmap(dc,w,h);if(buffer&&bitmap){oldBitmap=SelectObject(buffer,bitmap);bw=w;bh=h;}}
   if(buffer&&bitmap&&oldBitmap){paint(buffer,w,h);BitBlt(dc,0,0,w,h,buffer,0,0,SRCCOPY);}else paint(dc,w,h);
   EndPaint(hwnd,&ps);return 0;}
- case WM_LBUTTONUP:{RECT r{};GetClientRect(hwnd,&r);if(r.right<=0||r.bottom<=0)return 0;int x=(int)(short)LOWORD(lp)*800/r.right,y=(int)(short)HIWORD(lp)*480/r.bottom;
-  int action=0;for(const auto& c:cells)if(c.action&&x>=c.x&&x<c.x+c.w&&y>=c.y&&y<c.y+c.h){action=c.action;break;}if(action)invoke(action);return 0;}
- case WM_RBUTTONDOWN:if(!IsZoomed(hwnd)){ReleaseCapture();SendMessage(hwnd,WM_NCLBUTTONDOWN,HTCAPTION,0);}return 0;
- case WM_SYSKEYDOWN:if(wp==VK_RETURN){ShowWindow(hwnd,IsZoomed(hwnd)?SW_RESTORE:SW_MAXIMIZE);return 0;}break;
+ case WM_NCCALCSIZE:if(wp)return 0;break;
+ case WM_GETMINMAXINFO:{
+  HMONITOR mon=MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST);MONITORINFO info{sizeof(info)};
+  if(GetMonitorInfoA(mon,&info)){auto* mm=reinterpret_cast<MINMAXINFO*>(lp);mm->ptMaxPosition.x=info.rcWork.left-info.rcMonitor.left;mm->ptMaxPosition.y=info.rcWork.top-info.rcMonitor.top;mm->ptMaxSize.x=info.rcWork.right-info.rcWork.left;mm->ptMaxSize.y=info.rcWork.bottom-info.rcWork.top;mm->ptMinTrackSize.x=440;mm->ptMinTrackSize.y=264;return 0;}break;}
+ case WM_NCHITTEST:{
+  if(IsZoomed(hwnd))return HTCLIENT;RECT r{};GetWindowRect(hwnd,&r);int x=(short)LOWORD(lp),y=(short)HIWORD(lp);
+  bool l=x<r.left+5,rr=x>=r.right-5,t=y<r.top+5,b=y>=r.bottom-5;
+  if(t&&l)return HTTOPLEFT;if(t&&rr)return HTTOPRIGHT;if(b&&l)return HTBOTTOMLEFT;if(b&&rr)return HTBOTTOMRIGHT;
+  if(l)return HTLEFT;if(rr)return HTRIGHT;if(t)return HTTOP;if(b)return HTBOTTOM;return HTCLIENT;}
+ case WM_LBUTTONDOWN:{
+  RECT r{};GetClientRect(hwnd,&r);if(r.right<=0||r.bottom<=0)return 0;
+  const int x=(int)(short)LOWORD(lp)*800/r.right,y=(int)(short)HIWORD(lp)*480/r.bottom;
+  pressedAction=0;pressedTrack=focusGuid(selected());
+  for(auto it=cells.rbegin();it!=cells.rend();++it)if(it->action&&x>=it->x&&x<it->x+it->w&&y>=it->y&&y<it->y+it->h){pressedAction=it->action;break;}
+  if(pressedAction==90){pressedAction=0;if(IsZoomed(hwnd))ShowWindow(hwnd,SW_RESTORE);GetCursorPos(&moveOrigin);GetWindowRect(hwnd,&moveBounds);moving=true;SetCapture(hwnd);return 0;}
+  auto it=bindings.find(pressedAction);
+  if(it!=bindings.end()&&valid(it->second)&&!it->second.sw&&it->second.kind!=BInsert){
+   dragBinding=it->second;dragAction=pressedAction;dragY=y;dragNorm=norm(dragBinding);editing=true;changed=false;
+  }
+  if(pressedAction)SetCapture(hwnd);return 0;}
+ case WM_MOUSEMOVE:{
+  if(moving){POINT pt{};GetCursorPos(&pt);SetWindowPos(hwnd,nullptr,moveBounds.left+pt.x-moveOrigin.x,moveBounds.top+pt.y-moveOrigin.y,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);return 0;}
+  if(editing){RECT r{};GetClientRect(hwnd,&r);if(r.bottom>0&&valid(dragBinding)){
+   int dy=dragY-(int)(short)HIWORD(lp)*480/r.bottom;
+   if(std::abs(dy)>=2||changed){changed=true;double n=dragNorm+dy*dragBinding.dir*((GetKeyState(VK_SHIFT)&0x8000)?.001:.006);
+    if(dragBinding.steps>1)n=dragNorm+std::round(dy/18.0)*dragBinding.dir/(dragBinding.steps-1);
+    write(dragBinding,n);refresh();}
+  }return 0;}break;}
+ case WM_LBUTTONUP:{
+  if(moving){moving=false;if(GetCapture()==hwnd)ReleaseCapture();save();return 0;}
+  if(editing){editing=false;pressedAction=0;dragAction=0;if(GetCapture()==hwnd)ReleaseCapture();refresh(true);return 0;}
+  int a=pressedAction;pressedAction=0;if(GetCapture()==hwnd)ReleaseCapture();
+  RECT r{};GetClientRect(hwnd,&r);if(r.right<=0||r.bottom<=0)return 0;int x=(int)(short)LOWORD(lp)*800/r.right,y=(int)(short)HIWORD(lp)*480/r.bottom;
+  bool hit=false;for(const auto& c:cells)if(c.action==a&&x>=c.x&&x<c.x+c.w&&y>=c.y&&y<c.y+c.h){hit=true;break;}
+  if(a&&hit){auto it=bindings.find(a);if(it!=bindings.end()){if(pressedTrack==focusGuid(selected()))clickBinding(it->second);refresh(true);}
+   else if(!(page==0&&a>=41&&a<=44)||pressedTrack==focusGuid(selected()))invoke(a);}
+  return 0;}
+ case WM_MOUSEWHEEL:{
+  POINT p{(short)LOWORD(lp),(short)HIWORD(lp)};ScreenToClient(hwnd,&p);RECT r{};GetClientRect(hwnd,&r);if(r.right<=0||r.bottom<=0)return 0;int x=p.x*800/r.right,y=p.y*480/r.bottom;
+  for(auto it=cells.rbegin();it!=cells.rend();++it)if(it->action&&x>=it->x&&x<it->x+it->w&&y>=it->y&&y<it->y+it->h){
+   auto b=bindings.find(it->action);if(b!=bindings.end()&&valid(b->second)&&!b->second.sw&&b->second.kind!=BInsert){const auto& v=b->second;double ticks=(short)HIWORD(wp)/120.;if(ticks!=0)write(v,norm(v)+ticks*v.dir*(v.steps>1?1./(v.steps-1):(GetKeyState(VK_SHIFT)&0x8000)?.001:.01));refresh(true);}break;}return 0;}
+ case WM_RBUTTONDOWN:case WM_NCRBUTTONDOWN:{
+  if(IsZoomed(hwnd))ShowWindow(hwnd,SW_RESTORE);GetCursorPos(&moveOrigin);GetWindowRect(hwnd,&moveBounds);moving=true;SetCapture(hwnd);return 0;}
+ case WM_RBUTTONUP:if(moving){moving=false;if(GetCapture()==hwnd)ReleaseCapture();save();}return 0;
+ case WM_RBUTTONDBLCLK:case WM_NCRBUTTONDBLCLK:moving=false;if(GetCapture()==hwnd)ReleaseCapture();ShowWindow(hwnd,IsZoomed(hwnd)?SW_RESTORE:SW_MAXIMIZE);save();return 0;
+ case WM_CAPTURECHANGED:moving=editing=false;pressedAction=dragAction=0;return 0;
+ case WM_SYSKEYDOWN:if(wp==VK_RETURN){ShowWindow(hwnd,IsZoomed(hwnd)?SW_RESTORE:SW_MAXIMIZE);save();return 0;}break;
  case WM_CLOSE:save();ShowWindow(hwnd,SW_MINIMIZE);return 0;
  case WM_DESTROY:KillTimer(hwnd,1);freeBuffer();return 0;
  }return DefWindowProc(hwnd,msg,wp,lp);
@@ -3812,9 +3975,9 @@ static void open(){
  fmt=(decltype(fmt))load("format_timestr_pos");loop=(decltype(loop))load("GetSet_LoopTimeRange2");locate=(decltype(locate))load("SetEditCurPos2");
  marker=(decltype(marker))load("EnumProjectMarkers3");tempo=(decltype(tempo))load("Master_GetTempo");toggle=(decltype(toggle))load("GetToggleCommandState");command=(decltype(command))load("Main_OnCommand");
  itemCount=(decltype(itemCount))load("CountSelectedMediaItems");itemAt=(decltype(itemAt))load("GetSelectedMediaItem");itemValue=(decltype(itemValue))load("GetMediaItemInfo_Value");
- WNDCLASSA wc{};wc.hInstance=g_dll;wc.lpfnWndProc=proc;wc.lpszClassName="ReaNuageMasterMFD";wc.hCursor=LoadCursor(nullptr,IDC_ARROW);
+ WNDCLASSA wc{};wc.hInstance=g_dll;wc.lpfnWndProc=proc;wc.lpszClassName="ReaNuageMasterMFD";wc.hCursor=LoadCursor(nullptr,IDC_ARROW);wc.style=CS_DBLCLKS;
  if(!RegisterClassA(&wc)&&GetLastError()!=ERROR_CLASS_ALREADY_EXISTS)return;
- page=4;sub=offset=0;
+ page=4;sub=offset=processingPage=0;moving=editing=false;pressedAction=0;
  window=CreateWindowExA(WS_EX_APPWINDOW,wc.lpszClassName,"ReaNuage Master",WS_POPUP|WS_THICKFRAME|WS_MAXIMIZEBOX|WS_MINIMIZEBOX,160,120,800,480,nullptr,nullptr,g_dll,nullptr);
  if(!window)return;
  auto ini=windowSettingsPath();RECT r{(LONG)GetPrivateProfileIntA("Master","Left",160,ini.c_str()),(LONG)GetPrivateProfileIntA("Master","Top",120,ini.c_str()),(LONG)GetPrivateProfileIntA("Master","Right",960,ini.c_str()),(LONG)GetPrivateProfileIntA("Master","Bottom",600,ini.c_str())};
@@ -3822,7 +3985,7 @@ static void open(){
  ShowWindow(window,GetPrivateProfileIntA("Master","Maximized",0,ini.c_str())?SW_SHOWMAXIMIZED:SW_SHOWNORMAL);
  refresh(true);SetTimer(window,1,100,nullptr);
 }
-static void close(){if(window){save();DestroyWindow(window);window=nullptr;}cells.clear();fingerprint.clear();}
+static void close(){if(window){save();DestroyWindow(window);window=nullptr;}cells.clear();bindings.clear();fingerprint.clear();moving=editing=false;pressedAction=0;}
 }
 
 static void closeWindows(){MasterMFD::close();finishEQDrag();closeRouteMenu();for(HWND &w:g_windows){if(w){DestroyWindow(w);w=nullptr;}}for(int i=0;i<2;++i)releaseFrameBuffer(i);clearArtCache();releaseDrawObjects();}
