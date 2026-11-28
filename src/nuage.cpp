@@ -3615,7 +3615,217 @@ static bool ensureWindows(){
   }
   return true;
 }
-static void closeWindows(){finishEQDrag();closeRouteMenu();for(HWND &w:g_windows){if(w){DestroyWindow(w);w=nullptr;}}for(int i=0;i<2;++i)releaseFrameBuffer(i);clearArtCache();releaseDrawObjects();}
+
+// NUAGE Master MFD: 800x480 logical canvas, independently rendered.
+// Original APS.SRF resources were used as layout reference only.
+namespace MasterMFD {
+static HWND window=nullptr;
+static int page=4,sub=0,offset=0;
+static double (*cursor)(ReaProject*)=nullptr;
+static double (*playpos)(ReaProject*)=nullptr;
+static void (*fmt)(double,char*,int,int)=nullptr;
+static void (*loop)(ReaProject*,bool,bool,double*,double*,bool)=nullptr;
+static void (*locate)(ReaProject*,double,bool,bool)=nullptr;
+static int (*marker)(ReaProject*,int,bool*,double*,double*,const char**,int*,int*)=nullptr;
+static double (*tempo)()=nullptr;
+static int (*toggle)(int)=nullptr;
+static void (*command)(int,int)=nullptr;
+static int (*itemCount)(ReaProject*)=nullptr;
+static MediaItem* (*itemAt)(ReaProject*,int)=nullptr;
+static double (*itemValue)(MediaItem*,const char*)=nullptr;
+static HDC buffer=nullptr;static HBITMAP bitmap=nullptr;static HGDIOBJ oldBitmap=nullptr;
+static int bw=0,bh=0;
+struct Cell {int x,y,w,h;std::string name,value;int action;bool on;COLORREF color;};
+static std::vector<Cell> cells;
+static std::string fingerprint;
+static const char* pages[]={"Channel","Track List","Automation","Control Room","Transport","Edit","User Assignable"};
+static std::string time(double pos,int mode=0){char b[96]{};if(fmt)fmt(pos,b,sizeof(b),mode);else std::snprintf(b,sizeof(b),"%.3f",pos);return b;}
+static std::string num(double v,int decimals=1){char b[48]{};std::snprintf(b,sizeof(b),"%.*f",decimals,v);return b;}
+static void add(int x,int y,int w,int h,std::string n,std::string v="",int a=0,bool on=false,COLORREF col=RGB(47,119,191)){
+ cells.push_back({x,y,w,h,n,v,a,on,col});
+}
+static void bottom(int i,const std::string& n,const std::string& v,int a=0,bool on=false,COLORREF c=RGB(47,119,191)){add(3+i*99,411,97,66,n,v,a,on,c);}
+static void tab(int i,const char* name){add(9+i*112,47,108,28,name,"",200+i,sub==i);}
+static MediaTrack* selected(){return channelSettingsSelection();}
+static void card(int i,const std::string& n,const std::string& v,int a=0,bool on=false,COLORREF c=RGB(47,119,191)){
+ add(12+(i%4)*195,140+(i/4)*126,190,118,n,v,a,on,c);bottom(i,n,v,a,on,c);
+}
+static void model(){
+ cells.clear();
+ for(int i=0;i<7;++i)add(5+i*113,5,110,34,pages[i],"",100+i,page==i);
+ MediaTrack* tr=selected();
+ const int state=apiPlayState?apiPlayState():0;
+ const double cur=cursor?cursor(nullptr):0.;
+ double l=0.,rr=0.;if(loop)loop(nullptr,false,true,&l,&rr,false);
+ if(page==4){
+  tab(0,"Main");tab(1,"Markers");tab(2,"ADR");tab(3,"Overview");
+  if(sub==0){
+   add(28,83,524,65,"Position",time((state&1)&&playpos?playpos(nullptr):cur,5));
+   add(28,155,212,76,"Left Locator",time(l,5),31);add(249,155,213,76,"Right Locator",time(rr,5),32);
+   add(561,83,213,63,"Tempo",tempo?num(tempo())+" BPM":"--");
+   add(561,151,213,36,"Click","",33,toggle&&toggle(40364)>0);add(561,191,213,40,"Cycle","",4,apiRepeat&&apiRepeat(-1));
+   const char* n[]={"Rewind","Forward","Cycle","Stop","Play","Record"};int ids[]={5,6,4,1,2,3};
+   bool on[]={false,false,apiRepeat&&apiRepeat(-1),(state&1)==0,(state&1)!=0,(state&4)!=0};
+   for(int i=0;i<6;++i)add(33+i*123,272,117,92,n[i],"",ids[i],on[i],i==5?rgb(158,44,40):rgb(47,119,191));
+   bottom(0,"Left Locator",time(l,5),31);bottom(1,"Right Locator",time(rr,5),32);
+   bottom(2,"Pre-roll","--");bottom(3,"Post-roll","--");bottom(4,"Tempo",tempo?num(tempo()):"--");
+   bottom(5,"Click",toggle&&toggle(40364)>0?"ON":"OFF",33,toggle&&toggle(40364)>0);
+   bottom(6,"Position",time(cur,5));bottom(7,"Cycle",apiRepeat&&apiRepeat(-1)?"ON":"OFF",4,apiRepeat&&apiRepeat(-1));
+  }else if(sub==1){
+   add(12,82,776,30,"ID                    Description                         Position / End");
+   for(int i=0;i<7&&marker;++i){bool rg=false;double p=0,e=0;const char* name=nullptr;int id=0,c=0;
+    if(!marker(nullptr,offset+i,&rg,&p,&e,&name,&id,&c))break;
+    add(12,116+i*39,776,36,std::string(rg?"R ":"M ")+std::to_string(id)+"    "+(name?name:""),time(p,5)+(rg?"  -  "+time(e,5):""),400+i);
+   }
+   bottom(0,"Previous","Page",21);bottom(1,"Next","Page",22);bottom(7,"Locate","Touch row");
+  }else if(sub==3){
+   add(12,90,776,94,"Edit Cursor",time(cur,5));add(12,190,380,90,"Left Locator",time(l,5),31);
+   add(398,190,390,90,"Right Locator",time(rr,5),32);add(12,288,776,96,"Loop Length",time(std::max(0.,rr-l)));
+  }else add(12,90,776,300,"ADR","Not yet implemented");
+ }else if(page==0){
+  tab(0,"Main");tab(1,"EQ");tab(2,"DYN");tab(3,"Sends");tab(4,"Cues");tab(5,"Pan");tab(6,"Inserts");
+  add(12,82,776,46,tr?trackName(tr,0):"No selected channel");
+  if(tr&&sub==0){
+   card(0,"Level",num(ampDB(apiGetVal(tr,"D_VOL")))+" dB");
+   card(1,"Pan",num(apiGetVal(tr,"D_PAN")*100,0));
+   card(2,"Mute","",41,apiGetVal(tr,"B_MUTE")>.5,rgb(155,125,35));
+   card(3,"Solo","",42,apiGetVal(tr,"I_SOLO")>.5,rgb(158,45,45));
+   card(4,"Channel Settings","",43,g_channelSettings);card(5,"Record Enable","",44,apiGetVal(tr,"I_RECARM")>.5,rgb(158,45,45));
+  }else if(tr){
+   for(int i=0;i<8;++i){Param p{"","--",0};COLORREF col=rgb(47,119,191);
+    if(sub==1){p=nuageEQRead(tr,channelStripFX(tr),i/2,(i%2)!=0);col=nuageEQColor();}
+    else if(sub==2){p=stripRead(tr,channelStripFX(tr),i/2,(i%2)!=0);col=stripColor();}
+    else if(sub==3||sub==4){int logical=(sub==4?16:0)+i/2;p=sendRead(tr,logical,(i%2)!=0);p.title=std::string(sub==4?"CUE ":"SEND ")+std::to_string(i/2+1)+(i%2?" PAN":" LEVEL");col=sendColor(sub==4,false);}
+    else if(sub==5){const auto& spec=panSpecs[i/2][i%2];int fx=surroundPanFX(tr),k=-1;for(const char* name:spec.names){if(name&&*name){k=exactPanParam(tr,fx,name);if(k>=0)break;}}p=inlinePanParam(tr,fx,k,spec.title);col=rgb(170,55,55);}
+    else if(sub==6){int fx=insertFX(tr,i);p={std::string("INSERT ")+std::to_string(i+1),insertName(tr,fx),0};}
+    card(i,p.title,p.value,sub==6?500+i:0,false,col);
+   }
+  }
+ }else if(page==1){
+  tab(0,"Select");tab(1,"Mute");tab(2,"Solo");tab(3,"Tr Arming");tab(4,"Visibility");
+  for(int i=0;i<8;++i){int idx=offset+i;MediaTrack* t=apiGetTrack?apiGetTrack(nullptr,idx):nullptr;if(!t)break;
+   bool on=apiGetVal(t,sub==1?"B_MUTE":sub==2?"I_SOLO":sub==3?"I_RECARM":sub==4?"B_SHOWINMIXER":"I_SELECTED")>.5;
+   add(12,82+i*39,776,36,std::to_string(idx+1)+"   "+trackName(t,idx),"",300+i,on);
+  }
+  bottom(0,"Previous","Page",23);bottom(1,"Next","Page",24);
+ }else if(page==2){
+  add(12,82,776,45,tr?trackName(tr,0):"No selected channel","Selected track automation");
+  int mode=tr&&apiGetAutoMode?apiGetAutoMode(tr):-1;
+  const char* n[]={"Trim / Read","Read","Touch","Write","Latch","Latch Preview"};
+  for(int i=0;i<6;++i)card(i,n[i],mode==i?"ON":"",tr?60+i:0,mode==i,i==3?rgb(158,45,45):rgb(35,140,35));
+  bottom(6,"Join / Fill","--");bottom(7,"Preview / Punch","--");
+ }else if(page==5){
+  tab(0,"Event");tab(1,"Range");
+  if(sub==0){
+   MediaItem* item=itemAt&&itemCount&&itemCount(nullptr)==1?itemAt(nullptr,0):nullptr;
+   const char* n[]={"Start","Length","Offset","Volume","Fade-In","Fade-Out","Snap Point","Muted"};
+   const char* props[]={"D_POSITION","D_LENGTH","D_SNAPOFFSET","D_VOL","D_FADEINLEN","D_FADEOUTLEN","D_SNAPOFFSET","B_MUTE"};
+   add(12,82,776,48,item?"Selected media item":"Select one media item");
+   for(int i=0;i<8;++i){std::string v="--";if(item&&itemValue&&i!=2){double x=itemValue(item,props[i]);v=i==3?num(ampDB(x))+" dB":i==7?(x>.5?"ON":"OFF"):time(x);}card(i,n[i],v);}
+  }else{
+   double a=0,b=0;if(loop)loop(nullptr,false,false,&a,&b,false);
+   add(12,90,776,95,"Range Start",time(a,5));add(12,192,776,95,"Range End",time(b,5));add(12,294,776,95,"Range Length",time(std::max(0.,b-a)));
+   bottom(0,"Range Start",time(a,5));bottom(1,"Range End",time(b,5));bottom(2,"Range Length",time(std::max(0.,b-a)));
+  }
+ }else if(page==3){
+  tab(0,"Main");tab(1,"Speakers");tab(2,"Inserts");
+  add(12,82,776,48,"Control Room","Monitoring FX integration pending");
+  const char* n[]={"Control Room","Phones","Talkback","External","Cue 1","Cue 2","Monitors","Source"};
+  for(int i=0;i<8;++i)card(i,n[i],"--");
+ }else{
+  const char* n[]={"Bank 1","Bank 2","Bank 3","Bank 4"};for(int i=0;i<4;++i)tab(i,n[i]);
+  for(int i=0;i<12;++i)add(12+(i%4)*195,85+(i/4)*104,190,96,"U"+std::to_string(12*sub+i+1),"Unassigned");
+ }
+}
+static void refresh(bool force=false){
+ if(!window||!IsWindowVisible(window)||IsIconic(window))return;
+ model();std::string sig;for(const auto& c:cells){sig+=c.name;sig+='|';sig+=c.value;sig+=c.on?'1':'0';sig+=std::to_string(c.action);sig+=std::to_string(c.color);}
+ if(force||sig!=fingerprint){fingerprint=std::move(sig);InvalidateRect(window,nullptr,FALSE);}
+}
+static void invoke(int a){
+ if(a>=100&&a<107){page=a-100;sub=offset=0;}
+ else if(a>=200&&a<207){sub=a-200;offset=0;}
+ else if(a==1&&apiStop)apiStop();else if(a==2&&apiPlay)apiPlay();else if(a==3&&apiRecord)apiRecord();
+ else if(a==4&&apiRepeat)apiRepeat(apiRepeat(-1)?0:1);
+ else if((a==5||a==6)&&apiRewFwd)apiRewFwd(0,a==5?-1:1);
+ else if(a==21)offset=std::max(0,offset-7);
+ else if(a==22&&marker){bool rg;double p,e;const char* n;int i,c;if(marker(nullptr,offset+7,&rg,&p,&e,&n,&i,&c))offset+=7;}
+ else if(a==23)offset=std::max(0,offset-8);
+ else if(a==24&&apiCountTracks&&offset+8<apiCountTracks(nullptr))offset+=8;
+ else if((a==31||a==32)&&loop&&locate){double l=0,r=0;loop(nullptr,false,true,&l,&r,false);locate(nullptr,a==31?l:r,true,false);}
+ else if(a==33&&command)command(40364,0);
+ else if(a>=400&&a<407&&marker&&locate){bool rg=false;double p=0,e=0;const char* n=nullptr;int i=0,c=0;if(marker(nullptr,offset+a-400,&rg,&p,&e,&n,&i,&c))locate(nullptr,p,true,false);}
+ else if(a>=300&&a<308&&apiGetTrack){MediaTrack* t=apiGetTrack(nullptr,offset+a-300);if(t&&apiGetVal){
+  if(sub==0&&apiSetOnlySelected)apiSetOnlySelected(t);
+  else if(sub==1&&apiMuteChange)apiMuteChange(t,apiGetVal(t,"B_MUTE")>.5?0:1);
+  else if(sub==2&&apiSoloChange)apiSoloChange(t,apiGetVal(t,"I_SOLO")>.5?0:1);
+  else if(sub==3&&apiSetVal)apiSetVal(t,"I_RECARM",apiGetVal(t,"I_RECARM")>.5?0.:1.);
+  else if(sub==4&&apiSetVal){apiSetVal(t,"B_SHOWINMIXER",apiGetVal(t,"B_SHOWINMIXER")>.5?0.:1.);g_lastMixerMapScan=0;}
+ }}
+ else if(MediaTrack* tr=selected()){
+  if(a==41&&apiMuteChange)apiMuteChange(tr,apiGetVal(tr,"B_MUTE")>.5?0:1);
+  else if(a==42&&apiSoloChange)apiSoloChange(tr,apiGetVal(tr,"I_SOLO")>.5?0:1);
+  else if(a==43)toggleChannelFocus();
+  else if(a==44&&apiSetVal)apiSetVal(tr,"I_RECARM",apiGetVal(tr,"I_RECARM")>.5?0.:1.);
+  else if(a>=60&&a<66&&apiSetAutoMode)apiSetAutoMode(tr,a-60);
+  else if(a>=500&&a<508)openInsertEditor(tr,a-500);
+ }
+ redrawNuageRacks();refresh(true);
+}
+static void freeBuffer(){if(buffer&&oldBitmap)SelectObject(buffer,oldBitmap);if(bitmap)DeleteObject(bitmap);if(buffer)DeleteDC(buffer);buffer=nullptr;bitmap=nullptr;oldBitmap=nullptr;bw=bh=0;}
+static void save(){if(!window)return;WINDOWPLACEMENT wp{};wp.length=sizeof(wp);if(!GetWindowPlacement(window,&wp))return;auto ini=windowSettingsPath();auto set=[&](const char* key,int v){auto str=std::to_string(v);WritePrivateProfileStringA("Master",key,str.c_str(),ini.c_str());};set("Left",wp.rcNormalPosition.left);set("Top",wp.rcNormalPosition.top);set("Right",wp.rcNormalPosition.right);set("Bottom",wp.rcNormalPosition.bottom);set("Maximized",IsZoomed(window)?1:0);}
+static void paint(HDC dc,int w,int h){
+ const int saved=SaveDC(dc);SetMapMode(dc,MM_ANISOTROPIC);SetWindowExtEx(dc,800,480,nullptr);SetViewportExtEx(dc,w,h,nullptr);
+ rect(dc,0,0,800,480,rgb(0,0,0));rect(dc,5,43,790,360,rgb(94,94,94));line(dc,5,43,795,43,rgb(149,149,149));line(dc,4,405,796,405,rgb(160,160,160),2);
+ for(const auto& c:cells){
+  COLORREF bg=c.on?c.color:rgb(17,17,17);rect(dc,c.x,c.y,c.w,c.h,bg);
+  line(dc,c.x,c.y,c.x+c.w,c.y,c.on?rgb(180,180,180):rgb(100,100,100));line(dc,c.x,c.y,c.x,c.y+c.h,rgb(80,80,80));
+  if(c.y>=140&&c.y<400&&c.w<=195&&!c.value.empty())rect(dc,c.x,c.y,4,c.h,c.color);
+  COLORREF fg=c.action||c.on?rgb(230,230,230):rgb(177,177,177);
+  bool two=!c.value.empty();int ts=c.y<80?13:c.y>=411?12:14;
+  if(two){int hh=std::min(23,c.h/2);label(dc,c.name,c.x+5,c.y+2,c.w-10,hh,ts,fg,false,true);label(dc,c.value,c.x+5,c.y+hh,c.w-10,c.h-hh-1,c.y>=411?13:c.h>=65?22:13,rgb(226,226,226),true);}
+  else label(dc,c.name,c.x+5,c.y,c.w-10,c.h,ts,fg,true,true);
+ }
+ RestoreDC(dc,saved);
+}
+static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
+ switch(msg){
+ case WM_ERASEBKGND:return 1;
+ case WM_TIMER:if(g_perfDisplay)refresh();return 0;
+ case WM_SIZE:InvalidateRect(hwnd,nullptr,FALSE);return 0;
+ case WM_PAINT:{PAINTSTRUCT ps{};HDC dc=BeginPaint(hwnd,&ps);RECT r{};GetClientRect(hwnd,&r);int w=std::max(1,(int)r.right),h=std::max(1,(int)r.bottom);
+  if(!buffer||bw!=w||bh!=h){freeBuffer();buffer=CreateCompatibleDC(dc);bitmap=CreateCompatibleBitmap(dc,w,h);if(buffer&&bitmap){oldBitmap=SelectObject(buffer,bitmap);bw=w;bh=h;}}
+  if(buffer&&bitmap&&oldBitmap){paint(buffer,w,h);BitBlt(dc,0,0,w,h,buffer,0,0,SRCCOPY);}else paint(dc,w,h);
+  EndPaint(hwnd,&ps);return 0;}
+ case WM_LBUTTONUP:{RECT r{};GetClientRect(hwnd,&r);if(r.right<=0||r.bottom<=0)return 0;int x=(int)(short)LOWORD(lp)*800/r.right,y=(int)(short)HIWORD(lp)*480/r.bottom;
+  int action=0;for(const auto& c:cells)if(c.action&&x>=c.x&&x<c.x+c.w&&y>=c.y&&y<c.y+c.h){action=c.action;break;}if(action)invoke(action);return 0;}
+ case WM_RBUTTONDOWN:if(!IsZoomed(hwnd)){ReleaseCapture();SendMessage(hwnd,WM_NCLBUTTONDOWN,HTCAPTION,0);}return 0;
+ case WM_SYSKEYDOWN:if(wp==VK_RETURN){ShowWindow(hwnd,IsZoomed(hwnd)?SW_RESTORE:SW_MAXIMIZE);return 0;}break;
+ case WM_CLOSE:save();ShowWindow(hwnd,SW_MINIMIZE);return 0;
+ case WM_DESTROY:KillTimer(hwnd,1);freeBuffer();return 0;
+ }return DefWindowProc(hwnd,msg,wp,lp);
+}
+static void open(){
+ if(window||!g_host)return;
+ auto load=[](const char* n){return g_host->GetFunc(n);};
+ cursor=(decltype(cursor))load("GetCursorPositionEx");playpos=(decltype(playpos))load("GetPlayPositionEx");
+ fmt=(decltype(fmt))load("format_timestr_pos");loop=(decltype(loop))load("GetSet_LoopTimeRange2");locate=(decltype(locate))load("SetEditCurPos2");
+ marker=(decltype(marker))load("EnumProjectMarkers3");tempo=(decltype(tempo))load("Master_GetTempo");toggle=(decltype(toggle))load("GetToggleCommandState");command=(decltype(command))load("Main_OnCommand");
+ itemCount=(decltype(itemCount))load("CountSelectedMediaItems");itemAt=(decltype(itemAt))load("GetSelectedMediaItem");itemValue=(decltype(itemValue))load("GetMediaItemInfo_Value");
+ WNDCLASSA wc{};wc.hInstance=g_dll;wc.lpfnWndProc=proc;wc.lpszClassName="ReaNuageMasterMFD";wc.hCursor=LoadCursor(nullptr,IDC_ARROW);
+ if(!RegisterClassA(&wc)&&GetLastError()!=ERROR_CLASS_ALREADY_EXISTS)return;
+ page=4;sub=offset=0;
+ window=CreateWindowExA(WS_EX_APPWINDOW,wc.lpszClassName,"ReaNuage Master",WS_POPUP|WS_THICKFRAME|WS_MAXIMIZEBOX|WS_MINIMIZEBOX,160,120,800,480,nullptr,nullptr,g_dll,nullptr);
+ if(!window)return;
+ auto ini=windowSettingsPath();RECT r{(LONG)GetPrivateProfileIntA("Master","Left",160,ini.c_str()),(LONG)GetPrivateProfileIntA("Master","Top",120,ini.c_str()),(LONG)GetPrivateProfileIntA("Master","Right",960,ini.c_str()),(LONG)GetPrivateProfileIntA("Master","Bottom",600,ini.c_str())};
+ if(r.right-r.left>=400&&r.bottom-r.top>=240&&r.right-r.left<16000&&r.bottom-r.top<16000&&MonitorFromRect(&r,MONITOR_DEFAULTTONULL))SetWindowPos(window,nullptr,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOZORDER|SWP_NOACTIVATE);
+ ShowWindow(window,GetPrivateProfileIntA("Master","Maximized",0,ini.c_str())?SW_SHOWMAXIMIZED:SW_SHOWNORMAL);
+ refresh(true);SetTimer(window,1,100,nullptr);
+}
+static void close(){if(window){save();DestroyWindow(window);window=nullptr;}cells.clear();fingerprint.clear();}
+}
+
+static void closeWindows(){MasterMFD::close();finishEQDrag();closeRouteMenu();for(HWND &w:g_windows){if(w){DestroyWindow(w);w=nullptr;}}for(int i=0;i<2;++i)releaseFrameBuffer(i);clearArtCache();releaseDrawObjects();}
 // Hardware bank: two individually connected MCU-compliant eight-fader QCons.
 class ILP2Surface final:public IReaperControlSurface{
   struct Unit {
@@ -4280,6 +4490,7 @@ public:
     refreshMixerTracks(true);
     ensureWindows();for(HWND w:g_windows)if(w)
       ShowWindow(w,IsZoomed(w)?SW_SHOWMAXIMIZED:SW_SHOWNORMAL);
+    MasterMFD::open();
   }
   ~ILP2Surface() override{
     reportPerf(true);g_folderCollapse.clear();
