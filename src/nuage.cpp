@@ -3059,7 +3059,7 @@ class ILP2Surface final:public IReaperControlSurface{
       if(down){g_routingMode=g_rackPreviewMode=false;g_panMode=false;g_eqMode=false;g_filterMode=false;
         g_auxMode=true;g_cueMode=isAltPhysical();g_focus=false;g_auxPage=0;openNuageRack(g_cueMode?RackCues:RackSends);}
     }else if(note==0x2A){ // Standard MCU Pan/Surround assignment
-      if(down){g_routingMode=g_rackPreviewMode=false;g_panMode=true;g_eqMode=false;g_filterMode=false;g_auxMode=false;g_focus=false;g_panPage=0;}
+      if(down){g_routingMode=g_rackPreviewMode=false;g_panMode=true;g_eqMode=false;g_filterMode=false;g_auxMode=false;g_focus=false;g_panPage=0;openNuageRack(-1);}
     }else if(note==0x2B||note==0x2D){ // PLUG-IN = Inserts; INSTRUMENT/DYN = Strip; physical ALT+INSTRUMENT = VCA
       if(down){
         g_routingMode=false;g_rackPreviewMode=true;
