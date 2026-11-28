@@ -4204,10 +4204,15 @@ class ILP2Surface final:public IReaperControlSurface{
   Unit units[2];
   midi_Input* transportInput=nullptr;
   midi_Output* transportOutput=nullptr;
-  int transportLEDs[4]{-1,-1,-1,-1};
+  int transportLEDs[5]{-1,-1,-1,-1,-1};
   int transportKnobsetLED[16]{-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
   DWORD lastFeedbackTick=0;
   int transportLastCtrl=-1,transportLastShift=-1;
+  // MCU ZOOM is a wheel-mode selector, not an encoder assignment.
+  bool jogZoomMode=false,jogZoomHeld=false,jogZoomUsed=false,jogZoomPrevious=false;
+  DWORD jogZoomDownAt=0;
+  static constexpr DWORD JogZoomHoldMs=300;
+  static constexpr int MCUZoomNote=0x64;
   // The Artist Transport supplies direction but not acceleration in MCU mode.
   struct JogTick {int delta;int offset;};
   double lastJogTime=-1.0,jogInterval=80.0,lastJogBatch=-1.0;
@@ -4222,9 +4227,39 @@ class ILP2Surface final:public IReaperControlSurface{
     if(value>0&&value<64)return -value;
     return value>65?value-64:0;
   }
+  void applyZoomBatch(const std::vector<JogTick>& ticks){
+    if(!apiJogCommand)return;
+    // Momentary surface modifiers, not the latched QCon ALT knobset layer.
+    const bool shift=selectionShift(),ctrl=selectionCtrl();
+    const bool alt=isAltPhysical()||(GetAsyncKeyState(VK_MENU)&0x8000)!=0;
+    int in=1012,out=1011; // horizontal
+    if(alt&&shift){in=40155;out=40156;} // waveform display only
+    else if(alt&&ctrl){in=41325;out=41326;} // selected track heights
+    else if(alt){in=40111;out=40112;} // all-track vertical zoom
+    int steps=0;
+    for(const auto& t:ticks)steps+=t.delta>0?std::clamp(t.delta,1,8):-std::clamp(-t.delta,1,8);
+    if(!steps)return;
+    // Zoom is deliberately not accelerated like cursor navigation:
+    // each detent is one native zoom step, bounded per UI batch.
+    steps=std::clamp(steps,-16,16);
+    {
+      JogRefreshScope refresh;
+      for(int i=0;i<std::abs(steps);++i)apiJogCommand(steps>0?in:out,0);
+      // In stopped stationary mode keep horizontal zoom anchored on the edit cursor.
+      // During playback leave the native REAPER zoom anchor/scroll behavior untouched.
+      if(!alt&&stoppedForJog()&&g_stationaryCursor&&apiJogArrange&&apiJogCursor){
+        double start=0,end=0;
+        apiJogArrange(nullptr,false,0,0,&start,&end);
+        centerJogView(apiJogCursor(nullptr),end-start);
+      }
+    }
+    if(apiJogUpdateArrange)apiJogUpdateArrange();
+  }
   void applyJogBatch(const std::vector<JogTick>& ticks){
     if(ticks.empty())return;
     markAltUsed();
+    if(jogZoomHeld)jogZoomUsed=true;
+    if(jogZoomMode){applyZoomBatch(ticks);return;}
     // Do not replace native transport/scrub behavior while playing, paused or recording.
     if(!stoppedForJog()||!apiJogCursor||!apiJogLocate||!apiJogZoom||!apiJogToggle||!apiJogCommand){
       resetJogAcceleration();
@@ -4523,12 +4558,29 @@ class ILP2Surface final:public IReaperControlSurface{
     transportLight(1,0x5D,(state&1)==0);
     transportLight(2,0x5E,(state&1)!=0);
     transportLight(3,0x5F,(state&4)!=0);
+    transportLight(4,MCUZoomNote,jogZoomMode);
   }
   void processTransport(const MIDI_event_t* event){
     if(!event||event->size<3)return;
-    if(processGlobalMCU(2,event))return;
     const unsigned char* msg=event->midi_message;
     const int status=msg[0]&0xF0;
+    if((status==0x90||status==0x80)&&msg[1]==MCUZoomNote){
+      const bool down=status==0x90&&msg[2]!=0;
+      if(down&&!jogZoomHeld){
+        markAltUsed();
+        jogZoomHeld=true;jogZoomUsed=false;jogZoomDownAt=GetTickCount();
+        jogZoomPrevious=jogZoomMode;jogZoomMode=!jogZoomMode;
+        resetJogAcceleration();
+      }else if(!down&&jogZoomHeld){
+        // A short tap latches; holding and turning (or a long hold)
+        // restores the previous mode on release, as on the Nuage Master.
+        if(jogZoomUsed||GetTickCount()-jogZoomDownAt>=JogZoomHoldMs)jogZoomMode=jogZoomPrevious;
+        jogZoomHeld=false;jogZoomUsed=false;resetJogAcceleration();
+      }
+      transportLight(4,MCUZoomNote,jogZoomMode);
+      return;
+    }
+    if(processGlobalMCU(2,event))return;
     // Run() batches contiguous jog events before entering this handler.
     if(decodeJog(event)){applyJogBatch({{decodeJog(event),event->frame_offset}});return;}
     if(status!=0x90&&status!=0x80)return;
