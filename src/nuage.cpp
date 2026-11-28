@@ -204,9 +204,9 @@ static int g_panPage = 0;          // Dual ILP2 pair 1: L-R/Div; 2: F-B/Rotate; 
 static bool g_panMode = true;     // The initial MCU encoder assignment
 static bool g_eqMode = false;     // MCU EQ assignment, also owns filters graph
 static bool g_filterMode = false; // ALT+MCU EQ selects original Dual Controller Filters
-static bool g_auxMode=false;     // MCU Aux sends 1..12
+static bool g_auxMode=false;     // MCU Aux sends 1..8
 static bool g_auxPanMode=false;  // Alt+MCU Aux pan and pre/post
-static int g_auxPage=0;         // six Dual Controller pairs
+static int g_auxPage=0;         // four pairs, logical send slots 1..8
 static int g_eqPage = 0;         // 0..7: four Fairlight dual pages, split into two
 static bool g_altHeld[3]{};       // Press state for QCon 1, QCon 2, Artist Transport
 static bool isAltHeld(){return g_altHeld[0]||g_altHeld[1]||g_altHeld[2];}
@@ -1111,6 +1111,8 @@ static void pressInlineFilter(MediaTrack* tr){
 // MCU SEND (0x29): six inline pages for 12 native REAPER sends.
 // Pages 1/2 select Aux 1/2, ALT selects Aux 3/4; repeat for 5..12.
 // ALT+SEND assigns pan and pre/post to the same six pages.
+// Resolve the same fixed logical slots in Sends and Routing.
+static int nuageRouteSend(MediaTrack* tr,int slot);
 static int auxSendIndex(){
   return (g_auxPage/2)*4+(g_auxPage%2)+(isAltHeld()?2:0);
 }
@@ -1143,15 +1145,15 @@ static double auxValue(MediaTrack* tr,int index,const char* key,double fallback)
   return auxSendValid(tr,index)?apiSendValue(tr,0,index,key):fallback;
 }
 static Param getInlineAux(MediaTrack* tr){
-  const int send=auxSendIndex();
-  if(!auxSendValid(tr,send))return {"AUX "+std::to_string(send+1),"--",0.5};
+  const int logical=auxSendIndex(),send=nuageRouteSend(tr,logical);
+  if(!auxSendValid(tr,send))return {"AUX "+std::to_string(logical+1),"--",0.5};
   const bool pan=g_auxPanMode;
   if(pan){
     const double v=std::clamp(auxValue(tr,send,"D_PAN",0.),-1.0,1.0);
     char buffer[32]{};
     std::snprintf(buffer,sizeof(buffer),"%s%.0f",
       v<0?"L":v>0?"R":"C",std::abs(v)*100.0);
-    return {"A"+std::to_string(send+1)+" PAN",buffer,(v+1.)*0.5};
+    return {"A"+std::to_string(logical+1)+" PAN",buffer,(v+1.)*0.5};
   }
   const double volume=std::max(0.0,auxValue(tr,send,"D_VOL",1.0));
   char buffer[32]{};
@@ -1159,11 +1161,11 @@ static Param getInlineAux(MediaTrack* tr){
   else std::snprintf(buffer,sizeof(buffer),"%+.1f",20*std::log10(volume));
   // 0 dB near three quarters of the knob travel; encoder works in dB.
   const double db=volume<=0?-90.0:20*std::log10(volume);
-  return {"A"+std::to_string(send+1)+" LVL",buffer,
+  return {"A"+std::to_string(logical+1)+" LVL",buffer,
           std::clamp((db+90.0)/102.0,0.0,1.0)};
 }
 static void changeAuxEncoder(MediaTrack* tr,int ticks){
-  const int send=auxSendIndex();
+  const int send=nuageRouteSend(tr,auxSendIndex());
   if(!ticks||!auxSendValid(tr,send)||!apiSetSendValue)return;
   if(g_auxPanMode){
     const double pan=auxValue(tr,send,"D_PAN",0.);
@@ -1177,7 +1179,7 @@ static void changeAuxEncoder(MediaTrack* tr,int ticks){
   }
 }
 static void pressInlineAux(MediaTrack* tr){
-  const int send=auxSendIndex();
+  const int send=nuageRouteSend(tr,auxSendIndex());
   if(!auxSendValid(tr,send)||!apiSetSendValue)return;
   if(g_auxPanMode){
     // REAPER: 0 = post-fader, 2 = post-FX / pre-fader.
@@ -1444,16 +1446,21 @@ static bool setRouteDestination(MediaTrack* tr,int slot,MediaTrack* dest){
     if(!apiSetSendValue(tr,0,kv.second,"I_SLOT_HINT",kv.first)){
       routeNotice("Could not assign send slot");return false;
     }
-  if(!dest)return old<0||apiRemoveSend(tr,0,old);
+  if(!dest){
+    if(old<0||apiRemoveSend(tr,0,old))return true;
+    routeNotice("Could not disconnect send");return false;
+  }
   const int created=apiCreateSend(tr,dest);
   if(created<0){routeNotice("Could not create send");return false;}
+  // Account for native insertion before the old route, if applicable.
+  const int oldNow=old>=0&&created<=old?old+1:old;
   // Keep the new path muted until all attributes are configured.
   bool ok=apiSetSendValue(tr,0,created,"B_MUTE",1.0);
   const char* attrs[]={"B_PHASE","B_MONO","D_VOL","D_PAN","D_PANLAW","I_SENDMODE","I_AUTOMODE","I_SRCCHAN","I_DSTCHAN","I_MIDIFLAGS"};
-  const double mute=old>=0?apiSendValue(tr,0,old,"B_MUTE"):0.0;
-  if(old>=0){
+  const double mute=oldNow>=0?apiSendValue(tr,0,oldNow,"B_MUTE"):0.0;
+  if(oldNow>=0){
     for(const char* key:attrs)
-      ok=apiSetSendValue(tr,0,created,key,apiSendValue(tr,0,old,key))&&ok;
+      ok=apiSetSendValue(tr,0,created,key,apiSendValue(tr,0,oldNow,key))&&ok;
   }else{
     const int width=std::clamp(std::min((int)apiGetVal(tr,"I_NCHAN"),(int)apiGetVal(dest,"I_NCHAN")),2,128);
     ok=apiSetSendValue(tr,0,created,"I_SRCCHAN",width>2?(width/2)<<10:0)&&ok;
@@ -1464,10 +1471,10 @@ static bool setRouteDestination(MediaTrack* tr,int slot,MediaTrack* dest){
   }
   ok=apiSetSendValue(tr,0,created,"I_SLOT_HINT",slot)&&ok;
   if(!ok){apiRemoveSend(tr,0,created);routeNotice("Could not configure send");return false;}
-  if(old>=0&&!apiRemoveSend(tr,0,old)){
+  if(oldNow>=0&&!apiRemoveSend(tr,0,oldNow)){
     apiRemoveSend(tr,0,created);routeNotice("Could not replace send");return false;
   }
-  const int index=created-(old>=0&&old<created?1:0);
+  const int index=created-(oldNow>=0&&oldNow<created?1:0);
   if(!apiSetSendValue(tr,0,index,"B_MUTE",mute)){routeNotice("New send remains muted");return false;}
   return true;
 }
@@ -2306,7 +2313,7 @@ class ILP2Surface final:public IReaperControlSurface{
         g_routingPage=std::clamp(g_routingPage+(note==0x30?-1:1),0,8);
       else if(down&&g_rackPreviewMode&&!g_focus){}
       else if(down&&g_auxMode&&!g_focus)
-        g_auxPage=std::clamp(g_auxPage+(note==0x30?-1:1),0,5);
+        g_auxPage=std::clamp(g_auxPage+(note==0x30?-1:1),0,3);
       else if(down&&g_filterMode&&!g_focus)
         g_eqPage=std::clamp(g_eqPage+(note==0x30?-1:1),0,1);
       else if(down&&g_eqMode&&!g_focus)
