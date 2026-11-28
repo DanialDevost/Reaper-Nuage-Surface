@@ -1221,9 +1221,18 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
       }
       const int dotX=gx+3+(int)std::lround(lr*std::max(0,graphSide-6)),dotY=gy+3+(int)std::lround(fr*std::max(0,graphSide-6));
       rect(dc,dotX-2,dotY-2,5,5,contrastInk(recess));
-      const int ch=channelCount(tr),meterArea=std::max(1,w*2/3-25),step=std::max(1,std::min(10,meterArea/ch)),barW=std::max(1,step-1),left=x+24;
+      // Fill the entire available meter lane between the dB scale and
+      // the fader. Distribute leftover pixels across the channel legs;
+      // no fixed maximum bar width, and no trailing inter-leg gap.
+      const int ch=channelCount(tr);
+      const int scaleW=std::min(24,w/4),faderW=std::min(23,w/4);
+      const int left=x+scaleW,meterRight=right-faderW;
+      const int meterArea=std::max(1,meterRight-left);
+      const int gap=meterArea>=ch*4?2:meterArea>=ch*2?1:0;
+      const int usable=std::max(ch,meterArea-gap*(ch-1));
       for(int c=0;c<ch;++c){
-        const int bx=left+c*step;
+        const int bx=left+c*usable/ch+c*gap;
+        const int barW=(c+1)*usable/ch-c*usable/ch;
         rect(dc,bx,mTop,barW,mH,recess);
         const double peak=apiGetTrackUIPeak?apiGetTrackUIPeak(tr,c):0.0;
         const int h=(int)std::lround(mH*(1.0-nuageMeterDepth(ampDB(peak))));
@@ -1232,13 +1241,14 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
       static constexpr int ticks[]={3,0,-12,-24,-36,-48,-60};
       for(int db:ticks){
         const int yy=mTop+(int)std::lround(mH*nuageMeterDepth(db));
-        label(dc,(db>0?"+":"")+std::to_string(db),x+2,yy-Y(6),20,Y(12),font(9),ink,true);
+        label(dc,(db>0?"+":"")+std::to_string(db),x+2,yy-Y(6),std::max(1,scaleW-4),Y(12),font(9),ink,true);
       }
       const double vol=apiGetVal?apiGetVal(tr,"D_VOL"):1.0,db=ampDB(vol);
       const double faderPos=vol<=0?0.0:apiDB2Slider?clamp01(apiDB2Slider(db)/1000.0):clamp01((db+72.0)/84.0);
-      const int fx=x+w-14,fy=mBottom-(int)std::lround(faderPos*mH);
-      rect(dc,fx,mTop,3,mH,recess);
-      rect(dc,fx-6,std::clamp(fy-Y(2),mTop,mBottom),15,std::max(2,Y(5)),shade(base,75));
+      const int fx=meterRight+faderW/2,fy=mBottom-(int)std::lround(faderPos*mH);
+      const int capHalf=std::max(2,std::min(7,(faderW-4)/2));
+      rect(dc,fx-1,mTop,3,mH,recess);
+      rect(dc,fx-capHalf,std::clamp(fy-Y(2),mTop,mBottom),2*capHalf+1,std::max(2,Y(5)),shade(base,75));
       char gain[24]{};
       if(vol>0)std::snprintf(gain,sizeof(gain),"%+.1f dB",db);else std::snprintf(gain,sizeof(gain),"-inf dB");
       label(dc,gain,x+3,mBottom+Y(3),w-6,Y(17),font(11),ink,true);
