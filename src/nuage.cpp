@@ -587,6 +587,10 @@ static void beginWheelUndo(ReaProject* p,WheelMode m){
 }
 static void finishWheelRange(){g_wheelRangeActive=false;g_rangeProject=nullptr;g_rangeTracks.clear();}
 static void refreshWheelActions();
+static std::vector<MediaItem*> g_wheelSelectHits;
+static ReaProject* g_wheelSelectProject=nullptr;
+static int g_wheelSelectModifiers=-1;
+static void resetWheelSelectHits(){g_wheelSelectHits.clear();g_wheelSelectProject=nullptr;g_wheelSelectModifiers=-1;}
 static void selectWheelObjects();
 static void splitWheelObjects();
 static void activateWheelSelect();
@@ -625,7 +629,7 @@ static void setWheelMode(WheelMode mode){
   if(g_wheelMode==mode)return;
   finishWheelUndo();
   if(mode!=WheelMode::Select)finishWheelRange();
-  g_wheelMode=mode;refreshWheelActions();
+  resetWheelSelectHits();g_wheelMode=mode;refreshWheelActions();
 }
 static bool quickZoomActive(){
   return g_quickZoom&&apiWheelProject&&apiWheelProject(-1,nullptr,0)==g_quickZoomProject;
@@ -694,9 +698,25 @@ static void selectWheelObjects(){
   }
   if(!hasTrack)return;
   auto previous=wheelItems(p);
+  // Explicit Select mode supports additive and toggle selection. Ordinary
+  // Auto Select retains its existing exclusive behavior.
+  const bool ctrl=g_wheelMode==WheelMode::Select&&selectionCtrl();
+  const bool shift=g_wheelMode==WheelMode::Select&&selectionShift();
+  const int mods=(shift?1:0)|(ctrl?2:0);
+  if(g_wheelSelectProject!=p||g_wheelSelectModifiers!=mods)resetWheelSelectHits();
   bool changed=false;
-  for(auto* item:previous)if(std::find(hits.begin(),hits.end(),item)==hits.end()){wheelSetItemSelected(item,false);changed=true;}
-  for(auto* item:hits)if(std::find(previous.begin(),previous.end(),item)==previous.end()){wheelSetItemSelected(item,true);changed=true;}
+  if(!shift&&!ctrl)for(auto* item:previous)
+    if(std::find(hits.begin(),hits.end(),item)==hits.end()){wheelSetItemSelected(item,false);changed=true;}
+  for(auto* item:hits){
+    const bool selected=std::find(previous.begin(),previous.end(),item)!=previous.end();
+    if(ctrl){
+      // Toggle only when entering an item, not on every detent inside it.
+      if(std::find(g_wheelSelectHits.begin(),g_wheelSelectHits.end(),item)==g_wheelSelectHits.end()){
+        wheelSetItemSelected(item,!selected);changed=true;
+      }
+    }else if(!selected){wheelSetItemSelected(item,true);changed=true;}
+  }
+  g_wheelSelectHits=std::move(hits);g_wheelSelectProject=p;g_wheelSelectModifiers=mods;
   if(changed&&apiJogUpdateArrange)apiJogUpdateArrange();
 }
 static void setWheelSelectionTool(bool range){
@@ -793,7 +813,12 @@ static void applyWheelItems(WheelMode mode,int steps){
     if(!wheelNudge)return;
     // Do not partially move an explicitly selected set containing locked items.
     for(auto* item:items)if(wheelLocked(item))return;
-    const int what=mode==WheelMode::Move?0:mode==WheelMode::TrimHead?1:3;
+    // Nuage V1.1: SHIFT+ALT in Object Selection Move mode slips contents.
+    // Do not accidentally move items when the range tool is active.
+    const bool slipChord=mode==WheelMode::Move&&selectionShift()&&isAltMomentary();
+    if(slipChord&&g_wheelRangeTool)return;
+    const bool slip=slipChord;
+    const int what=mode==WheelMode::Move?(slip?4:0):mode==WheelMode::TrimHead?1:3;
     JogRefreshScope refresh;
     beginWheelUndo(p,mode);
     wheelNudge(p,snap?2:0,what,snap?2:19,std::abs(steps)*(snap?1.0:2.0),steps<0,0);
