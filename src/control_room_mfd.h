@@ -6,15 +6,15 @@ static void releaseCRTalk(){if(crTalkHeld){crTalkHeld=false;if(CRRemote::locate(
 static void crInvoke(int a){
  using namespace CRRemote;
  if(!ready())return;int op=a-CRBase;
- if(op>=0&&op<4)toggle(mutes[op]);
- else if(op==4)toggle("CR Dim");else if(op==5)toggle("CR Reference");else if(op==6)toggle("CR Output Enable");
+ if(op>=0&&op<4)CRRemote::toggle(mutes[op]);
+ else if(op==4)CRRemote::toggle("CR Dim");else if(op==5)CRRemote::toggle("CR Reference");else if(op==6)CRRemote::toggle("CR Output Enable");
  else if(op==7)set("CR External Active",0);else if(op==8)set("CR External Active",1);
  else if(op>=10&&op<17){set("CR Mix Source",(op-10)/6.);set("CR External Active",0);}
  else if(op==17||op==18)set("CR External Source",op-17);
  else if(op>=20&&op<24)set("CR Monitor",(op-20)/3.);
  else if(op>=24&&op<28){int f=integer("CR Downmix "+std::to_string(op-23)+" Format",10);if(f)set("CR Downmix Slot",(op-24)/3.);}
  else if(op>=30&&op<36){int d=(op-30)/2,step=(op%2)?1:-1;int v=(integer(sources[d],11)+step+12)%12;set(sources[d],v/11.);}
- else if(op>=36&&op<39)toggle(tb[op-36]);
+ else if(op>=36&&op<39)CRRemote::toggle(tb[op-36]);
  else if(op==40)set("CR Solo Source",0);else if(op==41)set("CR Solo Source",1);
  else if(op==42)setMask(0);
  else if(op==43){if(soloMask())set("CR Solo Listen",integer("CR Solo Listen",2)==1?0.:.5);}
