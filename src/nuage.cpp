@@ -1293,8 +1293,8 @@ static LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM w,LPARAM l){
  HDC dc=CreateCompatibleDC(target);HBITMAP bmp=CreateCompatibleBitmap(target,width,r.bottom);auto oldBmp=SelectObject(dc,bmp);
  fill(dc,r,RGB(12,15,17));SetBkMode(dc,TRANSPARENT);
  HFONT font=CreateFontA(-15,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,"Segoe UI");
- HFONT small=CreateFontA(-12,0,0,0,FW_SEMIBOLD,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,"Segoe UI");
- auto oldFont=SelectObject(dc,small);
+ HFONT panelSmallFont=CreateFontA(-12,0,0,0,FW_SEMIBOLD,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,"Segoe UI");
+ auto oldFont=SelectObject(dc,panelSmallFont);
  rounded(dc,logicalRect(8,7,918,277,width),RGB(45,51,58),RGB(120,129,137),12);
  fill(dc,logicalRect(16,44,906,1,width),RGB(103,111,119));
  const int mode=getMode?getMode():-999;
@@ -1340,10 +1340,10 @@ static LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM w,LPARAM l){
  for(int j=0;j<2;++j)rowButton(dc,logicalRect(j?676:551,226,122,22,width),"Others",false,false);
  rowButton(dc,logicalRect(801,226,122,22,width),"Used Only",false,false);
  // Keep status visible in the narrow footer without altering the reference geometry.
- SelectObject(dc,small);SetTextColor(dc,RGB(171,180,188));RECT status=logicalRect(16,288,902,22,width);
+ SelectObject(dc,panelSmallFont);SetTextColor(dc,RGB(171,180,188));RECT status=logicalRect(16,288,902,22,width);
  DrawTextA(dc,fillStatus.c_str(),-1,&status,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
  BitBlt(target,0,0,width,r.bottom,dc,0,0,SRCCOPY);
- SelectObject(dc,oldFont);DeleteObject(font);DeleteObject(small);SelectObject(dc,oldBmp);DeleteObject(bmp);DeleteDC(dc);EndPaint(h,&ps);return 0;}
+ SelectObject(dc,oldFont);DeleteObject(font);DeleteObject(panelSmallFont);SelectObject(dc,oldBmp);DeleteObject(bmp);DeleteDC(dc);EndPaint(h,&ps);return 0;}
  }
  return DefWindowProcA(h,msg,w,l);
 }
