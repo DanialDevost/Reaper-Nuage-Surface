@@ -1328,7 +1328,16 @@ static void saveJoin(bool force=false){
  apiJogCommand(presetSave[62],0);
  joinSaving=false;joinReady=true;joinPass=true;
 }
+static void resolveFill();
+static ULONGLONG nativeActionRetry=0;
+static void ensureNativeActions(){
+ if(presetSave[62]&&presetLoad[62]&&presetSave[63]&&presetLoad[63]&&clearLatchCmd&&fillCmd[0]&&fillCmd[1]&&fillCmd[2]&&fillCmd[3])return;
+ const auto now=GetTickCount64();if(nativeActionRetry&&now-nativeActionRetry<1000)return;
+ nativeActionRetry=now;resolveFill();
+ if(window)InvalidateRect(window,nullptr,FALSE);
+}
 static void watchJoin(){
+ ensureNativeActions();
  auto* project=currentFillProject();
  if(project!=joinProject){joinProject=project;joinReady=false;joinPass=false;joinWasPlaying=false;joinLastScan=0;joinSawWrite=false;joinSamples.clear();}
  const bool playing=apiPlayState&&(apiPlayState()&1);
@@ -1348,6 +1357,7 @@ static void watchJoin(){
  }
 }
 static void beforeStop(){
+ ensureNativeActions();
  if(!apiPlayState||!(apiPlayState()&1))return;
  if(joinProject!=currentFillProject()){joinProject=currentFillProject();joinReady=false;joinPass=false;}
  joinWasPlaying=true;
@@ -1365,6 +1375,7 @@ static void joinNow(){
  fillStatus="Join: restored latch preset 63";refreshAutoActions();
 }
 static void observeStopCommand(int cmd){
+ ensureNativeActions();
  if(joinSaving||!apiPlayState||!(apiPlayState()&1))return;
  if((stopCmd&&cmd==stopCmd)||(playStopCmd&&cmd==playStopCmd)||(pauseCmd&&cmd==pauseCmd))beforeStop();
 }
@@ -1395,6 +1406,7 @@ static void previewCommand(int i){
  refreshAutoActions();
 }
 static void servicePreview(){
+ ensureNativeActions();
  bool playing=apiPlayState&&(apiPlayState()&1);
  if(previewSuspended&&(previewProject!=currentFillProject()||!getMode||getMode()!=1))previewSuspended=false;
  if(punchOnPlay&&(!previewReady()||previewProject!=currentFillProject()))punchOnPlay=false;
@@ -1428,6 +1440,7 @@ static void resolveFill(){
 static void close(){if(window){if(docked&&dockRemove)dockRemove(window);docked=false;DestroyWindow(window);window=nullptr;}}
 static void execute(int i){
  if(i==0)return;
+ ensureNativeActions();
  if(i==40){joinNow();}
  else if(i>=36){previewCommand(i);}
  else if(i>=12){visibility((i-12)/8,(i-12)%8);}
@@ -1489,7 +1502,7 @@ static void rowButton(HDC dc,RECT r,const char* text,bool active,bool enabled){
 static LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM w,LPARAM l){
  switch(msg){
  case WM_ERASEBKGND:return 1;
- case WM_TIMER:{static int last=-1;static ReaProject* project=nullptr;auto* now=apiWheelProject?apiWheelProject(-1,nullptr,0):nullptr;int change=apiProjectChangeCount?apiProjectChangeCount(now):-1;if(now!=project||change!=last){project=now;last=change;refreshVisibility();refreshPresets();}InvalidateRect(h,nullptr,FALSE);return 0;}
+ case WM_TIMER:{ensureNativeActions();static int last=-1;static ReaProject* project=nullptr;auto* now=apiWheelProject?apiWheelProject(-1,nullptr,0):nullptr;int change=apiProjectChangeCount?apiProjectChangeCount(now):-1;if(now!=project||change!=last){project=now;last=change;refreshVisibility();refreshPresets();}InvalidateRect(h,nullptr,FALSE);return 0;}
  case WM_CLOSE:close();return 0;
  case WM_DESTROY:KillTimer(h,1);return 0;
  case WM_GETMINMAXINFO:{auto* m=(MINMAXINFO*)l;m->ptMinTrackSize.x=820;m->ptMinTrackSize.y=355;return 0;}
@@ -1567,7 +1580,7 @@ static LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM w,LPARAM l){
 }
 static void show(){if(window){close();return;}WNDCLASSA wc{};wc.lpfnWndProc=proc;wc.hInstance=g_dll;wc.lpszClassName="ReaNuageAutomationPanel";wc.hCursor=LoadCursor(nullptr,IDC_ARROW);RegisterClassA(&wc);
  window=CreateWindowExA(WS_EX_TOOLWINDOW,wc.lpszClassName,"ReaNuage Automation Panel",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_THICKFRAME, CW_USEDEFAULT,CW_USEDEFAULT,950,355,g_host->hwnd_main,nullptr,g_dll,nullptr);
- if(window){refreshVisibility();refreshPresets();if(dockAdd&&dockRemove){dockAdd(window,"Automation Panel",-1,true);docked=true;}ShowWindow(window,SW_SHOW);SetTimer(window,1,150,nullptr);}
+ if(window){ensureNativeActions();refreshVisibility();refreshPresets();if(dockAdd&&dockRemove){dockAdd(window,"Automation Panel",-1,true);docked=true;}ShowWindow(window,SW_SHOW);SetTimer(window,1,150,nullptr);}
 }
 static bool command(int cmd){for(int i=0;i<count;++i)if(actions[i].registered&&actions[i].cmd==cmd){if(i==0)show();else execute(i);return true;}return false;}
 static int state(int cmd){for(int i=0;i<count;++i)if(actions[i].registered&&actions[i].cmd==cmd)return i==0?(window!=nullptr):i>=36?(i==36?(int)previewSuspended:i==38?(int)punchOnPlay:-1):i>=12?(int)hidden[(i-12)/8][(i-12)%8]:i>=8?-1:(getMode&&getMode()==actions[i].mode);return -1;}
