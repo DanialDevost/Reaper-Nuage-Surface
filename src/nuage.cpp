@@ -1177,11 +1177,15 @@ static Action actions[]={
  {"REANUAGE_PREVIEW_PUNCH","Punch",501},
  {"REANUAGE_PREVIEW_PLAY","Punch on Play",502},
  {"REANUAGE_PREVIEW_CANCEL","Clear Preview",503},
- {"REANUAGE_JOIN_NOW","Join Now",600}
+ {"REANUAGE_JOIN_NOW","Join Now",600},
+ {"REANUAGE_TOUCH_ASSIST","Touch Assist",601}
 };
 static constexpr int count=sizeof(actions)/sizeof(actions[0]);
 static std::string names[count];
 static int fillCmd[4]{};
+static int (*touchAssistLookup)(const char*)=nullptr;
+static int touchAssistCommand(){return touchAssistLookup?touchAssistLookup("_SWS_TOGAUTOADDENVS"):0;}
+static int touchAssistState(){const int id=touchAssistCommand();return id>0&&apiJogToggle?apiJogToggle(id):-1;}
 static int suspendCmd=0,saveClearCmd=0,restoreCmd=0,clearLatchCmd=0;
 static int presetSave[64]{},presetLoad[64]{},presetClear[64]{};
 static ReaProject* joinProject=nullptr;
@@ -1441,7 +1445,8 @@ static void close(){if(window){if(docked&&dockRemove)dockRemove(window);docked=f
 static void execute(int i){
  if(i==0)return;
  ensureNativeActions();
- if(i==40){joinNow();}
+ if(i==41){const int id=touchAssistCommand();if(id>0&&apiJogCommand){apiJogCommand(id,0);fillStatus=touchAssistState()==1?"Touch Assist enabled":"Touch Assist disabled";}else fillStatus="Touch Assist: SWS action unavailable";refreshAutoActions();}
+ else if(i==40){joinNow();}
  else if(i>=36){previewCommand(i);}
  else if(i>=12){visibility((i-12)/8,(i-12)%8);}
  else if(i>=8){
@@ -1468,7 +1473,8 @@ static RECT buttonRect(int i,int width){
  if(i>=8&&i<12)return logicalRect(142,72+(i-8)*22,122,22,width);
  if(i==40)return logicalRect(16,72,123,22,width);
  if(i>=36&&i<=38)return logicalRect(267,94+(i-36)*22,123,22,width);
- if(i==39)return logicalRect(267,252,123,22,width);
+ if(i==39)return logicalRect(267,204,123,22,width);
+ if(i==41)return logicalRect(267,252,123,22,width);
  if(i>=12&&i<36){
   const int group=(i-12)/8,cat=(i-12)%8;
   const int columns[]={676,551,801};
@@ -1557,6 +1563,7 @@ static LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM w,LPARAM l){
  rounded(dc,logicalRect(267,230,123,45,width),RGB(65,72,79),RGB(45,51,58),8);
  rowButton(dc,logicalRect(267,230,123,22,width),"Auto Punch",false,false);
  rowButton(dc,buttonRect(39,width),"Clear Preview",false,mode==6&&clearLatchCmd&&!previewSuspended);
+ rowButton(dc,buttonRect(41,width),"Touch Assist",touchAssistState()==1,touchAssistCommand()>0);
  fill(dc,logicalRect(393,72,155,179,width),RGB(75,82,89));
  for(int j=0;j<8&&j+presetScroll<(int)occupiedPresets.size();++j){int slot=occupiedPresets[j+presetScroll];char name[32];snprintf(name,sizeof(name),"Latch Preset %02d",slot+1);rowButton(dc,logicalRect(393,72+j*22,155,22,width),name,selectedPreset==slot,true);}
  if(!occupancyKnown)centered(dc,logicalRect(393,72,155,44,width),"Slots not exposed",RGB(170,177,183));
@@ -1583,8 +1590,8 @@ static void show(){if(window){close();return;}WNDCLASSA wc{};wc.lpfnWndProc=proc
  if(window){ensureNativeActions();refreshVisibility();refreshPresets();if(dockAdd&&dockRemove){dockAdd(window,"Automation Panel",-1,true);docked=true;}ShowWindow(window,SW_SHOW);SetTimer(window,1,150,nullptr);}
 }
 static bool command(int cmd){for(int i=0;i<count;++i)if(actions[i].registered&&actions[i].cmd==cmd){if(i==0)show();else execute(i);return true;}return false;}
-static int state(int cmd){for(int i=0;i<count;++i)if(actions[i].registered&&actions[i].cmd==cmd)return i==0?(window!=nullptr):i>=36?(i==36?(int)previewSuspended:i==38?(int)punchOnPlay:-1):i>=12?(int)hidden[(i-12)/8][(i-12)%8]:i>=8?-1:(getMode&&getMode()==actions[i].mode);return -1;}
-static void init(){getMode=(decltype(getMode))g_host->GetFunc("GetGlobalAutomationOverride");setMode=(decltype(setMode))g_host->GetFunc("SetGlobalAutomationOverride");dockAdd=(decltype(dockAdd))g_host->GetFunc("DockWindowAdd");dockRemove=(decltype(dockRemove))g_host->GetFunc("DockWindowRemove");if(!getMode||!setMode)return;
+static int state(int cmd){for(int i=0;i<count;++i)if(actions[i].registered&&actions[i].cmd==cmd)return i==0?(window!=nullptr):i==41?touchAssistState():i>=36?(i==36?(int)previewSuspended:i==38?(int)punchOnPlay:-1):i>=12?(int)hidden[(i-12)/8][(i-12)%8]:i>=8?-1:(getMode&&getMode()==actions[i].mode);return -1;}
+static void init(){touchAssistLookup=(decltype(touchAssistLookup))g_host->GetFunc("NamedCommandLookup");getMode=(decltype(getMode))g_host->GetFunc("GetGlobalAutomationOverride");setMode=(decltype(setMode))g_host->GetFunc("SetGlobalAutomationOverride");dockAdd=(decltype(dockAdd))g_host->GetFunc("DockWindowAdd");dockRemove=(decltype(dockRemove))g_host->GetFunc("DockWindowRemove");if(!getMode||!setMode)return;
  joinPointCount=(decltype(joinPointCount))g_host->GetFunc("CountEnvelopePoints");joinPoint=(decltype(joinPoint))g_host->GetFunc("GetEnvelopePoint");timeRange=(decltype(timeRange))g_host->GetFunc("GetSet_LoopTimeRange2");envUIState=(decltype(envUIState))g_host->GetFunc("GetEnvelopeUIState");envCount=(decltype(envCount))g_host->GetFunc("CountTrackEnvelopes");envAt=(decltype(envAt))g_host->GetFunc("GetTrackEnvelope");fxEnv=(decltype(fxEnv))g_host->GetFunc("GetFXEnvelope");builtinEnv=(decltype(builtinEnv))g_host->GetFunc("GetTrackEnvelopeByChunkName");envInfo=(decltype(envInfo))g_host->GetFunc("GetEnvelopeInfo_Value");envString=(decltype(envString))g_host->GetFunc("GetSetEnvelopeInfo_String");adjustWindows=(decltype(adjustWindows))g_host->GetFunc("TrackList_AdjustWindows");resolveFill();
  for(int i=0;i<count;++i){auto& a=actions[i];names[i]=std::string("ReaNuage: ")+(i>=36?"":i>=28?"Show/Hide ":i>=20?"Suspend Read ":i>=12?"Suspend Write ":i>=8?"Fill ":"")+a.label;a.cmd=g_host->Register("command_id",(void*)a.id);if(a.cmd){a.accel.accel.cmd=(WORD)a.cmd;a.accel.desc=names[i].c_str();a.registered=g_host->Register("gaccel",&a.accel)!=0;}}
 }
