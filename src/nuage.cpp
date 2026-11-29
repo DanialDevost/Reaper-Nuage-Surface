@@ -1187,6 +1187,11 @@ static int presetSave[64]{},presetLoad[64]{},presetClear[64]{};
 static ReaProject* joinProject=nullptr;
 static bool joinReady=false,joinPass=false,joinWasPlaying=false,joinSaving=false;
 static ULONGLONG joinLastScan=0;
+static bool joinSawWrite=false;
+static int (*joinPointCount)(TrackEnvelope*)=nullptr;
+static bool (*joinPoint)(TrackEnvelope*,int,double*,double*,int*,double*,bool*)=nullptr;
+struct JoinEnvelopeSample{int count;double time,value;};
+static std::map<TrackEnvelope*,JoinEnvelopeSample> joinSamples;
 static int stopCmd=0,playStopCmd=0,pauseCmd=0;
 static bool previewSuspended=false,punchOnPlay=false;
 static ReaProject* previewProject=nullptr;
@@ -1298,29 +1303,59 @@ static bool joinWriteMode(){
  const int mode=getMode?getMode():-1;
  return mode!=0&&mode!=1&&mode!=5&&mode!=6;
 }
-static void saveJoin(){
- if(joinSaving||!apiJogCommand||!presetSave[62]||!presetLoad[62]||!joinWriteMode()||activeWriters()<=0)return;
+static bool scanJoinChanges(bool baseline){
+ if(!envCount||!envAt||!joinPointCount||!joinPoint)return false;
+ bool changed=false;
+ std::map<TrackEnvelope*,JoinEnvelopeSample> next;
+ for(int t=-1;t<apiCountTracks(nullptr);++t){
+  auto* tr=t<0?(apiGetMasterTrack?apiGetMasterTrack(nullptr):nullptr):apiGetTrack(nullptr,t);if(!tr)continue;
+  const int global=getMode?getMode():-1,mode=global<0?(apiGetAutoMode?apiGetAutoMode(tr):0):global;
+  for(int k=0;k<envCount(tr);++k){
+   auto* e=envAt(tr,k);if(!e)continue;
+   int n=joinPointCount(e);double time=0.,value=0.;if(n>0)joinPoint(e,n-1,&time,&value,nullptr,nullptr,nullptr);
+   next[e]={n,time,value};
+   if(baseline||mode<2||mode>4)continue;
+   bool arm=false,act=false;if(!envelopeFlag(e,0,arm)||!envelopeFlag(e,1,act)||!arm||!act)continue;
+   auto old=joinSamples.find(e);
+   if(old==joinSamples.end()?n>0:(n!=old->second.count||time!=old->second.time||value!=old->second.value))changed=true;
+  }
+ }
+ joinSamples.swap(next);return changed;
+}
+static void saveJoin(bool force=false){
+ if(joinSaving||!apiJogCommand||!presetSave[62]||!presetLoad[62]||!joinWriteMode()||(!force&&activeWriters()<=0))return;
  joinSaving=true;
  apiJogCommand(presetSave[62],0);
  joinSaving=false;joinReady=true;joinPass=true;
 }
 static void watchJoin(){
  auto* project=currentFillProject();
- if(project!=joinProject){joinProject=project;joinReady=false;joinPass=false;joinWasPlaying=false;joinLastScan=0;}
+ if(project!=joinProject){joinProject=project;joinReady=false;joinPass=false;joinWasPlaying=false;joinLastScan=0;joinSawWrite=false;joinSamples.clear();}
  const bool playing=apiPlayState&&(apiPlayState()&1);
  if(!playing){
   if(joinWasPlaying&&joinPass){fillStatus="Join: last writing pass saved to preset 63";refreshAutoActions();}
-  joinWasPlaying=false;joinPass=false;return;
+  joinWasPlaying=false;joinPass=false;joinSawWrite=false;
+  const auto now=GetTickCount64();if(now-joinLastScan>=100){joinLastScan=now;scanJoinChanges(true);}return;
  }
- if(!joinWasPlaying){joinPass=false;joinLastScan=0;}
+ if(!joinWasPlaying){joinPass=false;joinSawWrite=false;joinLastScan=0;}
  joinWasPlaying=true;
  const auto now=GetTickCount64();
- if(now-joinLastScan>=100){joinLastScan=now;saveJoin();}
+ if(now-joinLastScan>=50){
+  joinLastScan=now;
+  const bool changed=scanJoinChanges(false);
+  const int writers=activeWriters();
+  if(writers>0||changed){joinSawWrite=true;saveJoin(true);}
+ }
 }
 static void beforeStop(){
  if(!apiPlayState||!(apiPlayState()&1))return;
  if(joinProject!=currentFillProject()){joinProject=currentFillProject();joinReady=false;joinPass=false;}
- joinWasPlaying=true;saveJoin();
+ joinWasPlaying=true;
+ const bool changed=scanJoinChanges(false);
+ const int writers=activeWriters();
+ if(writers>0||changed)joinSawWrite=true;
+ if(writers>0||changed||(!joinPass&&joinSawWrite))saveJoin(true);
+ char msg[160];snprintf(msg,sizeof(msg),"[ReaNuage] Join stop: writers=%d changed=%d captured=%d save63=%d\\n",writers,(int)changed,(int)joinPass,presetSave[62]);OutputDebugStringA(msg);
 }
 static void joinNow(){
  if(!joinReady||joinProject!=currentFillProject()||!apiJogCommand||!presetLoad[62]){
@@ -1537,7 +1572,7 @@ static void show(){if(window){close();return;}WNDCLASSA wc{};wc.lpfnWndProc=proc
 static bool command(int cmd){for(int i=0;i<count;++i)if(actions[i].registered&&actions[i].cmd==cmd){if(i==0)show();else execute(i);return true;}return false;}
 static int state(int cmd){for(int i=0;i<count;++i)if(actions[i].registered&&actions[i].cmd==cmd)return i==0?(window!=nullptr):i>=36?(i==36?(int)previewSuspended:i==38?(int)punchOnPlay:-1):i>=12?(int)hidden[(i-12)/8][(i-12)%8]:i>=8?-1:(getMode&&getMode()==actions[i].mode);return -1;}
 static void init(){getMode=(decltype(getMode))g_host->GetFunc("GetGlobalAutomationOverride");setMode=(decltype(setMode))g_host->GetFunc("SetGlobalAutomationOverride");dockAdd=(decltype(dockAdd))g_host->GetFunc("DockWindowAdd");dockRemove=(decltype(dockRemove))g_host->GetFunc("DockWindowRemove");if(!getMode||!setMode)return;
- timeRange=(decltype(timeRange))g_host->GetFunc("GetSet_LoopTimeRange2");envUIState=(decltype(envUIState))g_host->GetFunc("GetEnvelopeUIState");envCount=(decltype(envCount))g_host->GetFunc("CountTrackEnvelopes");envAt=(decltype(envAt))g_host->GetFunc("GetTrackEnvelope");fxEnv=(decltype(fxEnv))g_host->GetFunc("GetFXEnvelope");builtinEnv=(decltype(builtinEnv))g_host->GetFunc("GetTrackEnvelopeByChunkName");envInfo=(decltype(envInfo))g_host->GetFunc("GetEnvelopeInfo_Value");envString=(decltype(envString))g_host->GetFunc("GetSetEnvelopeInfo_String");adjustWindows=(decltype(adjustWindows))g_host->GetFunc("TrackList_AdjustWindows");resolveFill();
+ joinPointCount=(decltype(joinPointCount))g_host->GetFunc("CountEnvelopePoints");joinPoint=(decltype(joinPoint))g_host->GetFunc("GetEnvelopePoint");timeRange=(decltype(timeRange))g_host->GetFunc("GetSet_LoopTimeRange2");envUIState=(decltype(envUIState))g_host->GetFunc("GetEnvelopeUIState");envCount=(decltype(envCount))g_host->GetFunc("CountTrackEnvelopes");envAt=(decltype(envAt))g_host->GetFunc("GetTrackEnvelope");fxEnv=(decltype(fxEnv))g_host->GetFunc("GetFXEnvelope");builtinEnv=(decltype(builtinEnv))g_host->GetFunc("GetTrackEnvelopeByChunkName");envInfo=(decltype(envInfo))g_host->GetFunc("GetEnvelopeInfo_Value");envString=(decltype(envString))g_host->GetFunc("GetSetEnvelopeInfo_String");adjustWindows=(decltype(adjustWindows))g_host->GetFunc("TrackList_AdjustWindows");resolveFill();
  for(int i=0;i<count;++i){auto& a=actions[i];names[i]=std::string("ReaNuage: ")+(i>=36?"":i>=28?"Show/Hide ":i>=20?"Suspend Read ":i>=12?"Suspend Write ":i>=8?"Fill ":"")+a.label;a.cmd=g_host->Register("command_id",(void*)a.id);if(a.cmd){a.accel.accel.cmd=(WORD)a.cmd;a.accel.desc=names[i].c_str();a.registered=g_host->Register("gaccel",&a.accel)!=0;}}
 }
 static void shutdown(){close();for(auto& a:actions)if(a.registered){g_host->Register("-gaccel",&a.accel);a.registered=false;} }
