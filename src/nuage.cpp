@@ -1178,7 +1178,8 @@ static Action actions[]={
  {"REANUAGE_PREVIEW_PLAY","Punch on Play",502},
  {"REANUAGE_PREVIEW_CANCEL","Clear Preview",503},
  {"REANUAGE_JOIN_NOW","Join Now",600},
- {"REANUAGE_TOUCH_ASSIST","Touch Assist",601}
+ {"REANUAGE_TOUCH_ASSIST","Touch Assist",601},
+ {"REANUAGE_AUTO_TRIM","Trim/Read",0}
 };
 static constexpr int count=sizeof(actions)/sizeof(actions[0]);
 static std::string names[count];
@@ -1445,7 +1446,8 @@ static void close(){if(window){if(docked&&dockRemove)dockRemove(window);docked=f
 static void execute(int i){
  if(i==0)return;
  ensureNativeActions();
- if(i==41){const int id=touchAssistCommand();if(id>0&&apiJogCommand){apiJogCommand(id,0);fillStatus=touchAssistState()==1?"Touch Assist enabled":"Touch Assist disabled";}else fillStatus="Touch Assist: SWS action unavailable";refreshAutoActions();}
+ if(i==42){if(setMode){previewSuspended=false;punchOnPlay=false;setMode(0);refreshAutoActions();}}
+ else if(i==41){const int id=touchAssistCommand();if(id>0&&apiJogCommand){apiJogCommand(id,0);fillStatus=touchAssistState()==1?"Touch Assist enabled":"Touch Assist disabled";}else fillStatus="Touch Assist: SWS action unavailable";refreshAutoActions();}
  else if(i==40){joinNow();}
  else if(i>=36){previewCommand(i);}
  else if(i>=12){visibility((i-12)/8,(i-12)%8);}
@@ -1471,6 +1473,7 @@ static RECT buttonRect(int i,int width){
   return logicalRect(xs[i],15,ws[i],23,width);
  }
  if(i>=8&&i<12)return logicalRect(142,72+(i-8)*22,122,22,width);
+ if(i==42)return logicalRect(395,15,76,23,width);
  if(i==40)return logicalRect(16,72,123,22,width);
  if(i>=36&&i<=38)return logicalRect(267,94+(i-36)*22,123,22,width);
  if(i==39)return logicalRect(267,204,123,22,width);
@@ -1540,7 +1543,7 @@ static LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM w,LPARAM l){
  topButton(dc,buttonRect(3,width),mode==2,"Touch");
  topButton(dc,buttonRect(4,width),mode==4,"Auto-Latch");
  topButton(dc,logicalRect(306,15,80,23,width),false,"Cross-Over",false);
- topButton(dc,logicalRect(395,15,76,23,width),false,"Trim",false);
+ topButton(dc,buttonRect(42,width),mode==0,"Trim",setMode!=nullptr);
  topButton(dc,logicalRect(673,15,121,23,width),false,"Functions",false);
  topButton(dc,logicalRect(803,15,120,23,width),false,"Passes",false);
  const int x[]={16,142,267,392,551,676,801};
@@ -1590,10 +1593,44 @@ static void show(){if(window){close();return;}WNDCLASSA wc{};wc.lpfnWndProc=proc
  if(window){ensureNativeActions();refreshVisibility();refreshPresets();if(dockAdd&&dockRemove){dockAdd(window,"Automation Panel",-1,true);docked=true;}ShowWindow(window,SW_SHOW);SetTimer(window,1,150,nullptr);}
 }
 static bool command(int cmd){for(int i=0;i<count;++i)if(actions[i].registered&&actions[i].cmd==cmd){if(i==0)show();else execute(i);return true;}return false;}
-static int state(int cmd){for(int i=0;i<count;++i)if(actions[i].registered&&actions[i].cmd==cmd)return i==0?(window!=nullptr):i==41?touchAssistState():i>=36?(i==36?(int)previewSuspended:i==38?(int)punchOnPlay:-1):i>=12?(int)hidden[(i-12)/8][(i-12)%8]:i>=8?-1:(getMode&&getMode()==actions[i].mode);return -1;}
+static int state(int cmd){for(int i=0;i<count;++i)if(actions[i].registered&&actions[i].cmd==cmd)return i==0?(window!=nullptr):i==42?(getMode&&getMode()==0):i==41?touchAssistState():i>=36?(i==36?(int)previewSuspended:i==38?(int)punchOnPlay:-1):i>=12?(int)hidden[(i-12)/8][(i-12)%8]:i>=8?-1:(getMode&&getMode()==actions[i].mode);return -1;}
 static void init(){touchAssistLookup=(decltype(touchAssistLookup))g_host->GetFunc("NamedCommandLookup");getMode=(decltype(getMode))g_host->GetFunc("GetGlobalAutomationOverride");setMode=(decltype(setMode))g_host->GetFunc("SetGlobalAutomationOverride");dockAdd=(decltype(dockAdd))g_host->GetFunc("DockWindowAdd");dockRemove=(decltype(dockRemove))g_host->GetFunc("DockWindowRemove");if(!getMode||!setMode)return;
  joinPointCount=(decltype(joinPointCount))g_host->GetFunc("CountEnvelopePoints");joinPoint=(decltype(joinPoint))g_host->GetFunc("GetEnvelopePoint");timeRange=(decltype(timeRange))g_host->GetFunc("GetSet_LoopTimeRange2");envUIState=(decltype(envUIState))g_host->GetFunc("GetEnvelopeUIState");envCount=(decltype(envCount))g_host->GetFunc("CountTrackEnvelopes");envAt=(decltype(envAt))g_host->GetFunc("GetTrackEnvelope");fxEnv=(decltype(fxEnv))g_host->GetFunc("GetFXEnvelope");builtinEnv=(decltype(builtinEnv))g_host->GetFunc("GetTrackEnvelopeByChunkName");envInfo=(decltype(envInfo))g_host->GetFunc("GetEnvelopeInfo_Value");envString=(decltype(envString))g_host->GetFunc("GetSetEnvelopeInfo_String");adjustWindows=(decltype(adjustWindows))g_host->GetFunc("TrackList_AdjustWindows");resolveFill();
  for(int i=0;i<count;++i){auto& a=actions[i];names[i]=std::string("ReaNuage: ")+(i>=36?"":i>=28?"Show/Hide ":i>=20?"Suspend Read ":i>=12?"Suspend Write ":i>=8?"Fill ":"")+a.label;a.cmd=g_host->Register("command_id",(void*)a.id);if(a.cmd){a.accel.accel.cmd=(WORD)a.cmd;a.accel.desc=names[i].c_str();a.registered=g_host->Register("gaccel",&a.accel)!=0;}}
+}
+static void refreshShared(){
+ static ReaProject* lastProject=nullptr;static int lastChange=-1;static ULONGLONG lastTick=0;
+ const auto now=GetTickCount64();auto* project=currentFillProject();
+ if(project==lastProject&&now-lastTick<150)return;
+ lastTick=now;int change=apiProjectChangeCount?apiProjectChangeCount(project):-1;
+ if(project!=lastProject||change!=lastChange||change<0){lastProject=project;lastChange=change;refreshVisibility();}
+ ensureNativeActions();
+}
+static bool controlEnabled(int i){
+ const int mode=getMode?getMode():-999;
+ if(i>=1&&i<=7)return setMode!=nullptr;
+ if(i>=8&&i<12)return fillCmd[i-8]!=0;
+ if(i>=12&&i<36)return available[(i-12)/8][(i-12)%8];
+ switch(i){
+ case 36:return (mode==6||(previewSuspended&&mode==1))&&presetSave[63]&&presetLoad[63]&&clearLatchCmd;
+ case 37:case 38:return mode==6&&!previewSuspended;
+ case 39:return mode==6&&clearLatchCmd&&!previewSuspended;
+ case 40:return joinReady&&joinProject==currentFillProject()&&presetLoad[62];
+ case 41:return touchAssistCommand()>0;
+ case 42:return setMode!=nullptr;
+ default:return false;
+ }
+}
+static bool controlOn(int i){
+ const int mode=getMode?getMode():-999;
+ if(i==5)return mode==6||previewSuspended;
+ if(i>=1&&i<=7)return mode==actions[i].mode;
+ if(i>=12&&i<36){int g=(i-12)/8,k=(i-12)%8;return available[g][k]&&(g==2?!hidden[g][k]:hidden[g][k]);}
+ if(i==36)return previewSuspended;
+ if(i==38)return punchOnPlay;
+ if(i==41)return touchAssistState()==1;
+ if(i==42)return mode==0;
+ return false;
 }
 static void shutdown(){close();for(auto& a:actions)if(a.registered){g_host->Register("-gaccel",&a.accel);a.registered=false;} }
 }
@@ -4818,6 +4855,7 @@ static std::string fingerprint;
 static const char* pages[]={"CHANNEL","TRACK LIST","AUTOMATION","CTRL ROOM","TRANSPORT","EDIT","USER","CUES","MON SOURCE","COMM","FADER"};
 // Dedicated action range for the virtual Nuage Fader controls.
 static constexpr int FaderBase=2000;
+static constexpr int AutomationBase=3000;
 static bool upperPages=false,storeBank=false;
 static std::array<SelectionIdentity,4> bankMemory{};
 static bool faderAction(int a){return a>=FaderBase&&a<FaderBase+100;}
@@ -5236,15 +5274,24 @@ static void model(){
   bottom(6,"Next","32 Tracks",offset+TrackGridSize<count?24:0);
   bottom(7,"Tracks",count?std::to_string(offset+1)+"-"+std::to_string(std::min(count,offset+TrackGridSize))+" / "+std::to_string(count):"0");
  }else if(page==2){
-  add(8,40,260,31,"Automation");
-  int mode=tr&&apiGetAutoMode?apiGetAutoMode(tr):-1;
-  const char* modes[]={"TRIM/READ","READ","TOUCH","WRITE","LATCH","PREVIEW"};
-  for(int i=0;i<6;++i)add(277+i*86,40,83,31,modes[i],"",tr?60+i:0,mode==i);
+  AutomationPanel::refreshShared();
+  auto button=[&](int x,int y,int w,int h,const char* name,int id){
+   add(x,y,w,h,name,"",AutomationPanel::controlEnabled(id)?AutomationBase+id:0,AutomationPanel::controlOn(id));
+  };
+  add(6,37,788,23,"Automation");
+  button(8,62,57,33,"Auto",7);
+  button(178,62,55,33,"R",1);button(235,62,55,33,"R Off",6);
+  button(292,62,55,33,"W",2);add(349,62,55,33,"W Off");
+  button(416,62,57,33,"Touch",3);button(475,62,60,33,"Auto Latch",4);
+  add(537,62,60,33,"Cross Over");button(614,62,60,33,"Trim",42);
   const char* groups[]={"Join","Fill","Preview","Suspend Read","Suspend Write","Show"};
-  const char* labels[6][9]={{"Join Now","Auto Join"},{"To Punch","To Start","To End","Loop","Gaps"},{"Preview","Suspend","Punch","Punch on Play"},{"Volume","Pan","EQ","Dynamics","Sends","Inserts","Mute","Others","All"},{"Volume","Pan","EQ","Dynamics","Sends","Inserts","Mute","Others","All"},{"Volume","Pan","EQ","Dynamics","Sends","Inserts","Show Used","Used Only","Hide All"}};
+  const char* labels[6][9]={{"Join Now","Auto Join"},{"To Punch","To Start","To End","Loop","Gaps"},{"Preview","Suspend","Punch","Punch on Play"},{"Volume","Pan","EQ","Dynamics","Sends","Inserts","Mute","Others","All"},{"Volume","Pan","EQ","Dynamics","Sends","Inserts","Mute","Others","All"},{"Volume","Pan","EQ","Dynamics","Sends","Inserts","Mute","Used Only","All"}};
+  const int ids[6][9]={{40,-1},{8,9,10,11,-1},{5,36,37,38},{20,21,23,24,25,26,22,-1,27},{12,13,15,16,17,18,14,-1,19},{28,29,31,32,33,34,30,-1,35}};
   const int counts[]={2,5,4,9,9,9};
-  for(int i=0;i<6;++i){int x=6+i*132;add(x,79,128,29,groups[i]);for(int j=0;j<counts[i];++j)add(x+4,111+j*31,120,29,labels[i][j]);}
-  bottom(0,"Selected Track",tr?trackName(tr,0):"--");bottom(1,"Mode",mode>=0&&mode<6?modes[mode]:"--");bottom(6,"Advanced","Not mapped");
+  for(int i=0;i<6;++i){int x=6+i*132;add(x,98,128,24,groups[i]);for(int j=0;j<counts[i];++j)button(x+8,122+j*38,112,37,labels[i][j],ids[i][j]);}
+  button(278,350,112,37,"Clear Preview",39);
+  add(278,388,112,37,"Auto Punch");
+  button(278,426,112,37,"Touch Assist",41);
  }else if(page==5){
   const char* banks[]={"BANK 1","BANK 2","BANK 3","BANK 4"};
   for(int i=0;i<4;++i)add(399+i*98,40,96,32,banks[i],"",200+i,sub==i);
@@ -5377,7 +5424,8 @@ static void refresh(bool force=false){
  if(force||sig!=fingerprint){fingerprint=std::move(sig);InvalidateRect(window,nullptr,FALSE);}
 }
 static void invoke(int a){
- if(page==4&&a>=2100&&a<2100+ExtraCount)toggleExtraTransport(a-2100);
+ if(page==2&&a>=AutomationBase&&a<AutomationBase+AutomationPanel::count)AutomationPanel::execute(a-AutomationBase);
+ else if(page==4&&a>=2100&&a<2100+ExtraCount)toggleExtraTransport(a-2100);
  else if(page==10&&faderAction(a)){
   const int op=a-FaderBase;
   if(op>=60&&op<=62)qLinkAction(op==60?0:op==61?3:4);
@@ -5493,7 +5541,15 @@ static void paint(HDC dc,int w,int h){
  const int saved=SaveDC(dc);SetMapMode(dc,MM_ANISOTROPIC);SetWindowExtEx(dc,800,480,nullptr);SetViewportExtEx(dc,w,h,nullptr);
  rect(dc,0,0,800,480,rgb(0,0,0));rect(dc,5,36,790,358,rgb(91,91,91));line(dc,5,36,795,36,rgb(149,149,149));rect(dc,3,397,794,83,rgb(46,47,46));line(dc,4,397,796,397,rgb(160,160,160),2);
  paintGraphs(dc);paintMarkerOverview(dc);
+ if(page==2){rect(dc,5,36,790,442,rgb(93,93,93));rect(dc,5,36,790,25,rgb(7,7,7));for(int i=0;i<6;++i){int x=6+i*132;rect(dc,x,97,128,378,rgb(96,96,96));line(dc,x,97,x,475,rgb(10,10,10),2);}}
  for(const auto& c:cells){
+  if(page==2&&c.y>=37){
+   if(c.y==37||c.y==98){label(dc,c.name,c.x,c.y,c.w,c.h,13,rgb(222,222,222),c.y==98,true);continue;}
+   const bool enabled=c.action>=AutomationBase&&c.action<AutomationBase+AutomationPanel::count;
+   COLORREF edge=rgb(12,12,12);rect(dc,c.x,c.y,c.w,c.h,edge);
+   for(int k=1;k<c.h-1;++k){int level=enabled?(c.on?75:195)-k*(c.on?24:49)/std::max(1,c.h):57-k*24/std::max(1,c.h);line(dc,c.x+2,c.y+k,c.x+c.w-2,c.y+k,rgb(level,level,level));}
+   label(dc,c.name,c.x+2,c.y,c.w-4,c.h,12,enabled?(c.on?rgb(240,240,240):rgb(15,15,15)):rgb(126,126,126),true,true);continue;
+  }
   if(page==1&&!overviewTracks&&c.y>=82&&c.y<398&&c.w==96&&c.h==75){
    const bool assigned=gridAction(c.action);
    const int mode=std::clamp(sub,0,4);
