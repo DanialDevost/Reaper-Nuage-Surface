@@ -3762,7 +3762,7 @@ static bool ensureWindows(){
 namespace MasterMFD {
 static HWND window=nullptr;
 static int page=4,sub=0,offset=0,processingPage=0;
-static bool horizontalDrag=false;
+static bool horizontalDrag=false;static bool overviewTracks=false;
 static bool moving=false;static POINT moveOrigin{};static RECT moveBounds{};
 static double (*cursor)(ReaProject*)=nullptr;
 static double (*playpos)(ReaProject*)=nullptr;
@@ -3929,11 +3929,29 @@ static void model(){
   if(sub==2){for(int i=0;i<5;++i)add(74+i*114,75,111,32,stripSpecs[i].title,"",240+i,processingPage==i);}
   if(sub==3||sub==5||sub==6){int count=sub==5?3:2;for(int i=0;i<count;++i)add(74+i*153,75,149,32,sub==3?(i==0?"LEVEL":"PAN"):sub==6?(i==0?"INSERT 1-8":"INSERT 9-16"):"Page "+std::to_string(i+1),"",240+i,processingPage==i);}
   if(tr&&sub==0){
-   parameterCard(0,{"Level",num(ampDB(apiGetVal(tr,"D_VOL")))+" dB",0},apiVolumeChange?base(tr,BVolume):Binding{}, {},rgb(47,119,191));
-   parameterCard(1,{"Pan",num(apiGetVal(tr,"D_PAN")*100,0),0},apiPanChange?base(tr,BPan):Binding{}, {},rgb(170,55,55));
-   card(2,"Mute","",41,apiGetVal(tr,"B_MUTE")>.5,rgb(155,125,35));
-   card(3,"Solo","",42,apiGetVal(tr,"I_SOLO")>.5,rgb(158,45,45));
-   card(4,"Channel Settings","",43,g_channelSettings);card(5,"Record Enable","",44,apiGetVal(tr,"I_RECARM")>.5,rgb(158,45,45));
+   const int fx=channelStripFX(tr);
+   add(12,115,330,30,"IN");add(350,115,340,30,"OUT");
+   add(12,149,330,43,"Input Routing",nuageInputRoute(tr));
+   const int ids[]={0,1,4,5};
+   for(int i=0;i<4;++i){
+    int k=ids[i];const auto& spec=preSpecs[k];Param p=preRead(tr,fx,k);
+    Binding b=fxBind(tr,fx,preParam(tr,fx,spec.name),k==5?2:0,1,k==5);
+    if(b.kind!=BNone)bindings[600+i]=b;
+    add(12,197+i*44,330,40,p.title,p.value,b.kind!=BNone?600+i:0,false,nuageEQColor());
+    if(k!=5&&spec.press){Binding sw=fxBind(tr,fx,preParam(tr,fx,spec.press),2,1,true);if(sw.kind!=BNone){bindings[620+i]=sw;add(3+i*99,449,97,28,"IN","",620+i,active(sw),nuageEQColor());}}
+    add(3+i*99,400,97,48,p.title,p.value,b.kind!=BNone?600+i:0,false,nuageEQColor());
+   }
+   for(int i=0;i<8;++i){int logical=i+8,send=nuageRouteSend(tr,logical);Binding sw=sendBind(tr,logical,false,true);
+    if(sw.kind!=BNone)bindings[700+i]=sw;
+    add(350,149+i*29,45,26,"ON","",sw.kind!=BNone?700+i:0,sw.kind!=BNone&&active(sw));
+    add(398,149+i*29,292,26,std::to_string(i+1)+"  "+(auxSendValid(tr,send)?auxDestinationName(tr,send):"No Bus"));
+   }
+   add(699,115,46,30,"M","",41,apiGetVal(tr,"B_MUTE")>.5,rgb(155,125,35));
+   add(748,115,46,30,"S","",42,apiGetVal(tr,"I_SOLO")>.5,rgb(158,45,45));
+   add(699,365,46,27,"MON","",45,apiGetVal(tr,"I_RECMON")>.5);
+   add(748,365,46,27,"REC","",44,apiGetVal(tr,"I_RECARM")>.5,rgb(158,45,45));
+   bindings[607]=base(tr,BVolume);bottom(7,"Level",num(ampDB(apiGetVal(tr,"D_VOL")))+" dB",apiVolumeChange?607:0,false,rgb(175,65,55));
+   bindings[606]=base(tr,BPan);bottom(6,"Pan",num(apiGetVal(tr,"D_PAN")*100,0),apiPanChange?606:0,false,rgb(170,55,55));
   }else if(tr){
    const int fx=channelStripFX(tr);
    for(int i=0;i<8;++i){
@@ -4000,7 +4018,8 @@ static void model(){
    }
   }
  }else if(page==1){
-  tab(0,"Select");tab(1,"Mute");tab(2,"Solo");tab(3,"Tr Arming");tab(4,"Visibility");
+  add(5,47,68,28,"OVERVIEW","",27,overviewTracks);add(76,47,68,28,"TRACK","",28,!overviewTracks);
+  const char* modeTabs[]={"Select","Mute","Solo","Tr Arming","Visibility"};for(int i=0;i<5;++i)add(150+i*83,47,80,28,modeTabs[i],"",200+i,sub==i);
   const int count=apiCountTracks?apiCountTracks(nullptr):0;
   offset=std::clamp(offset,0,count>0?((count-1)/TrackGridSize)*TrackGridSize:0);
   gridGUIDs.fill("");
@@ -4011,8 +4030,14 @@ static void model(){
   add(575,47,68,28,"<","",offset>0?23:0);
   add(647,47,68,28,">","",offset+TrackGridSize<count?24:0);
   add(719,47,73,28,std::to_string(offset/TrackGridSize+1)+"/"+std::to_string(std::max(1,(count+TrackGridSize-1)/TrackGridSize)));
-  for(int i=0;i<TrackGridSize;++i){
-   const int idx=offset+i,x=6+(i%8)*99,y=82+(i/8)*79;
+  if(overviewTracks){
+   int blockStart=(offset/(TrackGridSize*12))*12;
+   for(int i=0;i<12;++i){int bank=blockStart+i,first=bank*TrackGridSize,x=6+(i%4)*198,y=82+(i/4)*103;
+    if(first>=count){add(x,y,194,98,"");continue;}
+    add(x,y,194,98,std::to_string(first+1)+" - "+std::to_string(std::min(count,first+TrackGridSize)),"",800+i,offset/TrackGridSize==bank,rgb(49,161,190));
+   }
+  }else for(int i=0;i<TrackGridSize;++i){
+   const int idx=offset+i,x=6+(i%8)*99,y=82+(i/8)*78;
    MediaTrack* t=idx<count&&apiGetTrack?apiGetTrack(nullptr,idx):nullptr;
    if(!routeValid(t)){
     add(x,y,96,75,"","",0,false,rgb(38,40,42));continue;
@@ -4029,29 +4054,40 @@ static void model(){
   bottom(6,"Next","32 Tracks",offset+TrackGridSize<count?24:0);
   bottom(7,"Tracks",count?std::to_string(offset+1)+"-"+std::to_string(std::min(count,offset+TrackGridSize))+" / "+std::to_string(count):"0");
  }else if(page==2){
-  add(12,82,776,45,tr?trackName(tr,0):"No selected channel","Selected track automation");
+  add(8,40,260,31,"Automation");
   int mode=tr&&apiGetAutoMode?apiGetAutoMode(tr):-1;
-  const char* n[]={"Trim / Read","Read","Touch","Write","Latch","Latch Preview"};
-  for(int i=0;i<6;++i)card(i,n[i],mode==i?"ON":"",tr?60+i:0,mode==i,i==3?rgb(158,45,45):rgb(35,140,35));
-  bottom(6,"Join / Fill","--");bottom(7,"Preview / Punch","--");
+  const char* modes[]={"TRIM/READ","READ","TOUCH","WRITE","LATCH","PREVIEW"};
+  for(int i=0;i<6;++i)add(277+i*86,40,83,31,modes[i],"",tr?60+i:0,mode==i);
+  const char* groups[]={"Join","Fill","Preview","Suspend Read","Suspend Write","Show"};
+  const char* labels[6][9]={{"Join Now","Auto Join"},{"To Punch","To Start","To End","Loop","Gaps"},{"Preview","Suspend","Punch","Punch on Play"},{"Volume","Pan","EQ","Dynamics","Sends","Inserts","Mute","Others","All"},{"Volume","Pan","EQ","Dynamics","Sends","Inserts","Mute","Others","All"},{"Volume","Pan","EQ","Dynamics","Sends","Inserts","Show Used","Used Only","Hide All"}};
+  const int counts[]={2,5,4,9,9,9};
+  for(int i=0;i<6;++i){int x=6+i*132;add(x,79,128,29,groups[i]);for(int j=0;j<counts[i];++j)add(x+4,111+j*31,120,29,labels[i][j]);}
+  bottom(0,"Selected Track",tr?trackName(tr,0):"--");bottom(1,"Mode",mode>=0&&mode<6?modes[mode]:"--");bottom(6,"Advanced","Not mapped");
  }else if(page==5){
-  tab(0,"Event");tab(1,"Range");
-  if(sub==0){
-   MediaItem* item=itemAt&&itemCount&&itemCount(nullptr)==1?itemAt(nullptr,0):nullptr;
-   const char* n[]={"Start","Length","Offset","Volume","Fade-In","Fade-Out","Snap Point","Muted"};
-   const char* props[]={"D_POSITION","D_LENGTH","D_SNAPOFFSET","D_VOL","D_FADEINLEN","D_FADEOUTLEN","D_SNAPOFFSET","B_MUTE"};
-   add(12,82,776,48,item?"Selected media item":"Select one media item");
-   for(int i=0;i<8;++i){std::string v="--";if(item&&itemValue&&i!=2){double x=itemValue(item,props[i]);v=i==3?num(ampDB(x))+" dB":i==7?(x>.5?"ON":"OFF"):time(x);}card(i,n[i],v);}
-  }else{
-   double a=0,b=0;if(loop)loop(nullptr,false,false,&a,&b,false);
-   add(12,90,776,95,"Range Start",time(a,5));add(12,192,776,95,"Range End",time(b,5));add(12,294,776,95,"Range Length",time(std::max(0.,b-a)));
-   bottom(0,"Range Start",time(a,5));bottom(1,"Range End",time(b,5));bottom(2,"Range Length",time(std::max(0.,b-a)));
-  }
+  const char* banks[]={"BANK 1","BANK 2","BANK 3","BANK 4"};
+  for(int i=0;i<4;++i)add(399+i*98,40,96,32,banks[i],"",200+i,sub==i);
+  for(int i=0;i<24;++i)add(8+(i%8)*99,86+(i/8)*78,96,74,"E"+std::to_string(i+1));
+  MediaItem* item=itemAt&&itemCount&&itemCount(nullptr)==1?itemAt(nullptr,0):nullptr;
+  const char* n[]={"Start","Length","Offset","Volume","Fade-In","Fade-Out","Snap Point","Muted"};
+  const char* props[]={"D_POSITION","D_LENGTH","D_SNAPOFFSET","D_VOL","D_FADEINLEN","D_FADEOUTLEN","D_SNAPOFFSET","B_MUTE"};
+  for(int i=0;i<8;++i){std::string v="--";if(item&&itemValue&&i!=2){double x=itemValue(item,props[i]);v=i==3?num(ampDB(x))+" dB":i==7?(x>.5?"ON":"OFF"):time(x);}bottom(i,n[i],v);}
+
  }else if(page==3){
-  tab(0,"Main");tab(1,"Speakers");tab(2,"Inserts");
-  add(12,82,776,48,"Control Room","Monitoring FX integration pending");
-  const char* n[]={"Control Room","Phones","Talkback","External","Cue 1","Cue 2","Monitors","Source"};
-  for(int i=0;i<8;++i)card(i,n[i],"--");
+  add(8,40,400,31,"Control Room");add(440,40,115,31,"MAIN","",200,sub==0);add(559,40,115,31,"SPEAKERS","",201,sub==1);add(678,40,115,31,"INSERT","",202,sub==2);
+  if(sub==0){
+   add(8,79,200,31,"PHONES");add(214,79,460,31,"CONTROL ROOM");add(680,79,112,31,"SOLO");
+   add(8,115,73,50,"CLICK");add(8,170,73,50,"LE");add(85,115,123,231,"","--");add(8,350,73,39,"ON");
+   add(214,115,73,50,"CLICK");add(214,170,73,50,"LE");add(291,115,268,231,"","--");
+   add(565,115,109,40,"REF");add(565,350,109,39,"DIM");
+   add(680,115,112,40,"SOLO");add(680,159,112,40,"AFL");add(680,203,112,40,"PFL");add(680,350,112,39,"LE LEVEL");
+   bottom(0,"Phones Level","--");bottom(2,"Level","--");bottom(3,"SPL","--");
+  }else if(sub==1){
+   add(8,79,210,31,"DOWN MIX");add(224,79,210,31,"MONITOR SELECT");
+   for(int i=0;i<4;++i){add(8,115+i*57,210,53,"Downmix "+std::to_string(i+1));add(224,115+i*57,210,53,"Monitor "+std::string(1,'A'+i));}
+   add(440,79,254,272,"SPEAKER CONTROL","--");add(700,79,92,272,"LEVEL","--");add(440,355,254,34,"BASS MANAGEMENT");
+  }else for(int i=0;i<8;++i)add(8,83+i*37,784,34,"Insert "+std::to_string(i+1),"--");
+  bottom(7,"Control Room","Not linked");
+
  }else if(page==6){
   const char* n[]={"BANK 1","BANK 2","BANK 3","BANK 4"};for(int i=0;i<4;++i)add(399+i*98,40,96,32,n[i],"",200+i,sub==i);
   for(int i=0;i<24;++i)add(8+(i%8)*99,86+(i/8)*78,96,74,"U"+std::to_string(i+1),"",0);
@@ -4119,8 +4155,11 @@ static void invoke(int a){
  else if((a==5||a==6)&&apiRewFwd)apiRewFwd(0,a==5?-1:1);
  else if(a==21)offset=std::max(0,offset-7);
  else if(a==22&&marker){bool rg;double p,e;const char* n;int i,c;if(marker(nullptr,offset+7,&rg,&p,&e,&n,&i,&c))offset+=7;}
- else if(a==23)offset=std::max(0,offset-TrackGridSize);
- else if(a==24&&apiCountTracks&&offset+TrackGridSize<apiCountTracks(nullptr))offset+=TrackGridSize;
+ else if(a==27)overviewTracks=true;
+ else if(a==28)overviewTracks=false;
+ else if(page==1&&overviewTracks&&a>=800&&a<812){int bank=(offset/(TrackGridSize*12))*12+a-800;offset=bank*TrackGridSize;overviewTracks=false;}
+ else if(a==23)offset=std::max(0,offset-TrackGridSize*(overviewTracks?12:1));
+ else if(a==24&&apiCountTracks&&offset+TrackGridSize*(overviewTracks?12:1)<apiCountTracks(nullptr))offset+=TrackGridSize*(overviewTracks?12:1);
  else if((a==31||a==32)&&loop&&locate){double l=0,r=0;loop(nullptr,false,true,&l,&r,false);stationaryLocate(a==31?l:r);}
  else if(a==33&&command)command(40364,0);
  else if(a>=400&&a<407&&marker&&locate){bool rg=false;double p=0,e=0;const char* n=nullptr;int i=0,c=0;if(marker(nullptr,offset+a-400,&rg,&p,&e,&n,&i,&c))stationaryLocate(p);}
@@ -4141,6 +4180,7 @@ static void invoke(int a){
   else if(a==42&&apiSoloChange)apiSoloChange(tr,apiGetVal(tr,"I_SOLO")>.5?0:1);
   else if(a==43)toggleChannelFocus();
   else if(a==44&&apiSetVal)apiSetVal(tr,"I_RECARM",apiGetVal(tr,"I_RECARM")>.5?0.:1.);
+  else if(a==45&&apiSetVal)apiSetVal(tr,"I_RECMON",apiGetVal(tr,"I_RECMON")>.5?0.:1.);
   else if(a>=60&&a<66&&apiSetAutoMode)apiSetAutoMode(tr,a-60);
   else if(a>=500&&a<508)openInsertEditor(tr,a-500);
  }
@@ -4157,6 +4197,7 @@ static void masterMeter(HDC dc,MediaTrack* tr,int x,int y,int w,int h){
  label(dc,"LEVEL",x,y+h-21,w,20,11,rgb(189,194,198),true,true);
 }
 static void paintGraphs(HDC dc){
+ if(page==0&&sub==0){masterMeter(dc,selected(),699,149,95,212);return;}
  if(!graphPage())return;
  RenderCacheScope cache;
  MediaTrack* tr=selected();
@@ -4200,7 +4241,7 @@ static void paint(HDC dc,int w,int h){
  rect(dc,0,0,800,480,rgb(0,0,0));rect(dc,5,36,790,358,rgb(91,91,91));line(dc,5,36,795,36,rgb(149,149,149));rect(dc,3,397,794,83,rgb(46,47,46));line(dc,4,397,796,397,rgb(160,160,160),2);
  paintGraphs(dc);
  for(const auto& c:cells){
-  if(page==1&&c.y>=82&&c.y<398&&c.w==96&&c.h==75){
+  if(page==1&&!overviewTracks&&c.y>=82&&c.y<398&&c.w==96&&c.h==75){
    const bool assigned=gridAction(c.action);
    const int mode=std::clamp(sub,0,4);
    const COLORREF lamps[]={rgb(49,161,190),rgb(218,180,49),rgb(209,99,43),rgb(198,43,45),rgb(47,157,90)};
@@ -4277,7 +4318,7 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
   RECT r{};GetClientRect(hwnd,&r);if(r.right<=0||r.bottom<=0)return 0;int x=(int)(short)LOWORD(lp)*800/r.right,y=(int)(short)HIWORD(lp)*480/r.bottom;
   bool hit=false;for(const auto& c:cells)if(c.action==a&&x>=c.x&&x<c.x+c.w&&y>=c.y&&y<c.y+c.h){hit=true;break;}
   if(a&&hit){auto it=bindings.find(a);if(it!=bindings.end()){if(pressedTrack==focusGuid(selected()))clickBinding(it->second);refresh(true);}
-   else if(!(page==0&&a>=41&&a<=44)||pressedTrack==focusGuid(selected()))invoke(a);}
+   else if(!(page==0&&a>=41&&a<=45)||pressedTrack==focusGuid(selected()))invoke(a);}
   return 0;}
  case WM_MOUSEWHEEL:{
   POINT p{(short)LOWORD(lp),(short)HIWORD(lp)};ScreenToClient(hwnd,&p);RECT r{};GetClientRect(hwnd,&r);if(r.right<=0||r.bottom<=0)return 0;int x=p.x*800/r.right,y=p.y*480/r.bottom;
