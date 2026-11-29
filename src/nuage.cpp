@@ -461,10 +461,11 @@ static int (*fxEnvelopeScale)(TrackEnvelope*)=nullptr;
 static double (*fxScaleFromEnvelope)(int,double)=nullptr;
 static bool (*fxEnvelopeString)(TrackEnvelope*,const char*,char*,bool)=nullptr;
 static int (*fxGlobalMode)()=nullptr;
+namespace AutomationPanel { static int currentMode(); }
 static double (*fxNativeRaw)(MediaTrack*,int,int,double*,double*)=nullptr;
 static bool fxAutomationValue(MediaTrack* tr,int fx,int param,double& value){
  if(!tr||fx<0||param<0||!fxReadEnvelope||!fxEnvelopeUIState||!fxEnvelopeEvaluate||!fxPlayState)return false;
- if(fxGlobalMode&&fxGlobalMode()==5)return false;
+ if(AutomationPanel::currentMode()==5)return false;
  TrackEnvelope* env=fxReadEnvelope(tr,fx,param,false);if(!env)return false;
  const int state=fxEnvelopeUIState(env);
  // Live write/preview and modulation are better represented by the actual
@@ -1187,7 +1188,7 @@ static int fillCmd[4]{};
 static int (*touchAssistLookup)(const char*)=nullptr;
 static int touchAssistCommand(){return touchAssistLookup?touchAssistLookup("_SWS_TOGAUTOADDENVS"):0;}
 static int touchAssistState(){const int id=touchAssistCommand();return id>0&&apiJogToggle?apiJogToggle(id):-1;}
-static int suspendCmd=0,saveClearCmd=0,restoreCmd=0,clearLatchCmd=0;
+static int suspendCmd=0,saveClearCmd=0,restoreCmd=0,clearLatchCmd=0,globalPreviewCmd=0;
 static int presetSave[64]{},presetLoad[64]{},presetClear[64]{};
 static ReaProject* joinProject=nullptr;
 static bool joinReady=false,joinPass=false,joinWasPlaying=false,joinSaving=false;
@@ -1299,13 +1300,24 @@ static void refreshPresets(){
  if(std::find(occupiedPresets.begin(),occupiedPresets.end(),selectedPreset)==occupiedPresets.end())selectedPreset=-1;
  presetScroll=std::clamp(presetScroll,0,std::max(0,(int)occupiedPresets.size()-8));
 }
-static bool previewReady(){return getMode&&getMode()==6;}
+static int currentMode(){
+ // The native Preview action owns the mode. Prefer its explicit feedback
+ // where available; the API documents only -1..5 for global overrides.
+ if(globalPreviewCmd&&apiJogToggle&&apiJogToggle(globalPreviewCmd)==1)return 6;
+ return getMode?getMode():-999;
+}
+static bool previewReady(){return currentMode()==6;}
+static bool activatePreview(){
+ if(!globalPreviewCmd||!apiJogCommand)return false;
+ if(!previewReady())apiJogCommand(globalPreviewCmd,0);
+ return true;
+}
 static void refreshAutoActions(){for(auto& a:actions)if(a.cmd&&apiJogRefreshToolbar)apiJogRefreshToolbar(a.cmd);if(window)InvalidateRect(window,nullptr,FALSE);}
 // A transport-stop hook captures exact final latches before REAPER
 // clears them. The watcher also keeps a live checkpoint for stop paths
 // that do not go through the command hook (end of project, external sync).
 static bool joinWriteMode(){
- const int mode=getMode?getMode():-1;
+ const int mode=currentMode();
  return mode!=0&&mode!=1&&mode!=5&&mode!=6;
 }
 static bool scanJoinChanges(bool baseline){
@@ -1314,7 +1326,7 @@ static bool scanJoinChanges(bool baseline){
  std::map<TrackEnvelope*,JoinEnvelopeSample> next;
  for(int t=-1;t<apiCountTracks(nullptr);++t){
   auto* tr=t<0?(apiGetMasterTrack?apiGetMasterTrack(nullptr):nullptr):apiGetTrack(nullptr,t);if(!tr)continue;
-  const int global=getMode?getMode():-1,mode=global<0?(apiGetAutoMode?apiGetAutoMode(tr):0):global;
+  const int global=currentMode(),mode=global<0?(apiGetAutoMode?apiGetAutoMode(tr):0):global;
   for(int k=0;k<envCount(tr);++k){
    auto* e=envAt(tr,k);if(!e)continue;
    int n=joinPointCount(e);double time=0.,value=0.;if(n>0)joinPoint(e,n-1,&time,&value,nullptr,nullptr,nullptr);
@@ -1336,7 +1348,7 @@ static void saveJoin(bool force=false){
 static void resolveFill();
 static ULONGLONG nativeActionRetry=0;
 static void ensureNativeActions(){
- if(presetSave[62]&&presetLoad[62]&&presetSave[63]&&presetLoad[63]&&clearLatchCmd&&fillCmd[0]&&fillCmd[1]&&fillCmd[2]&&fillCmd[3])return;
+ if(globalPreviewCmd&&presetSave[62]&&presetLoad[62]&&presetSave[63]&&presetLoad[63]&&clearLatchCmd&&fillCmd[0]&&fillCmd[1]&&fillCmd[2]&&fillCmd[3])return;
  const auto now=GetTickCount64();if(nativeActionRetry&&now-nativeActionRetry<1000)return;
  nativeActionRetry=now;resolveFill();
  if(window)InvalidateRect(window,nullptr,FALSE);
@@ -1394,7 +1406,8 @@ static void previewCommand(int i){
   if(!setMode||!apiJogCommand||!presetSave[63]||!presetLoad[63]||!clearLatchCmd){fillStatus="Suspend: native preset 64 or clear-latches action unavailable";return;}
   if(previewSuspended){
    if(previewProject!=currentFillProject()||!getMode||getMode()!=1){previewSuspended=false;fillStatus="Suspended preview no longer belongs to this project/mode";return;}
-   setMode(6);apiJogCommand(presetLoad[63],0);previewSuspended=false;
+   if(!activatePreview()){fillStatus="Native global Latch Preview action unavailable";return;}
+    apiJogCommand(presetLoad[63],0);previewSuspended=false;
    fillStatus="Preview restored from preset 64";
   }else{
    if(!previewReady()){fillStatus="Enable Preview first";return;}
@@ -1423,7 +1436,8 @@ static void resolveFill(){
  if(!apiTransportSection||!apiTransportEnumAction)return;
  auto* section=apiTransportSection(0);if(!section)return;
  for(int i=0,miss=0;i<50000&&miss<128;++i){const char* name=nullptr;int id=apiTransportEnumAction(section,i,&name);if(id<=0||!name){++miss;continue;}miss=0;for(int j=0;j<4;++j)if(!strcmp(name,labels[j]))fillCmd[j]=id;
- if(!strcmp(name,"Automation: Save and clear all track envelope latches if any, otherwise restore saved latches"))suspendCmd=id;
+ if(!strcmp(name,"Global automation override: All automation in latch preview mode"))globalPreviewCmd=id;
+  if(!strcmp(name,"Automation: Save and clear all track envelope latches if any, otherwise restore saved latches"))suspendCmd=id;
  if(!strcmp(name,"Automation: Save and clear all track envelope latches"))saveClearCmd=id;
  if(!strcmp(name,"Automation: Restore all saved track envelope latches"))restoreCmd=id;
  if(!strcmp(name,"Automation: Clear all track envelope latches"))clearLatchCmd=id;
@@ -1445,10 +1459,14 @@ static void resolveFill(){
 static void close(){if(window){if(docked&&dockRemove)dockRemove(window);docked=false;DestroyWindow(window);window=nullptr;}}
 static void execute(int i){
  if(i==0)return;
- // Preview is strictly a native global mode selection. No envelope,
- // latch, suspension, or action-discovery operation belongs here.
- if(i==5){if(setMode)setMode(6);return;}
  ensureNativeActions();
+ // Use the native global Preview command rather than the undocumented
+ // SetGlobalAutomationOverride(6). Do not touch envelopes or latch presets.
+ if(i==5){
+  if(activatePreview()){previewSuspended=false;punchOnPlay=false;}
+  else fillStatus="Native global Latch Preview action unavailable";
+  refreshAutoActions();return;
+ }
  if(i==42){if(setMode){previewSuspended=false;punchOnPlay=false;setMode(0);refreshAutoActions();}}
  else if(i==41){const int id=touchAssistCommand();if(id>0&&apiJogCommand){apiJogCommand(id,0);fillStatus=touchAssistState()==1?"Touch Assist enabled":"Touch Assist disabled";}else fillStatus="Touch Assist: SWS action unavailable";refreshAutoActions();}
  else if(i==40){joinNow();}
@@ -1459,7 +1477,7 @@ static void execute(int i){
   if(!fillCmd[j])fillStatus="Native Fill action unavailable";
   else runFill(j);
  }
- else if(getMode&&setMode){int mode=actions[i].mode;previewSuspended=false;punchOnPlay=false;setMode(getMode()==mode?-1:mode);
+ else if(getMode&&setMode){int mode=actions[i].mode;previewSuspended=false;punchOnPlay=false;setMode(currentMode()==mode?-1:mode);
  for(auto& a:actions)if(a.cmd&&apiJogRefreshToolbar)apiJogRefreshToolbar(a.cmd);}
  if(window)InvalidateRect(window,nullptr,FALSE);
 }
@@ -1538,7 +1556,7 @@ static LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM w,LPARAM l){
  auto oldFont=SelectObject(dc,panelSmallFont);
  rounded(dc,logicalRect(8,7,918,277,width),RGB(45,51,58),RGB(120,129,137),12);
  fill(dc,logicalRect(16,44,906,1,width),RGB(103,111,119));
- const int mode=getMode?getMode():-999;
+ const int mode=currentMode();
  topButton(dc,buttonRect(1,width),mode==1,"R");
  topButton(dc,buttonRect(6,width),mode==5,"Off");
  topButton(dc,buttonRect(2,width),mode==3,"W");
@@ -1562,7 +1580,7 @@ static LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM w,LPARAM l){
  rowButton(dc,logicalRect(16,94,123,22,width),"Auto Join",false,false);
  for(int i=8;i<12;++i)rowButton(dc,buttonRect(i,width),actions[i].label,false,fillCmd[i-8]!=0);
  rowButton(dc,logicalRect(142,160,122,22,width),"Gaps",false,false);
- rowButton(dc,buttonRect(5,width),"Preview",mode==6||previewSuspended,true);
+ rowButton(dc,buttonRect(5,width),"Preview",mode==6||previewSuspended,globalPreviewCmd&&apiJogCommand);
  rowButton(dc,buttonRect(36,width),"Suspend",previewSuspended,(mode==6||(previewSuspended&&mode==1))&&presetSave[63]&&presetLoad[63]&&clearLatchCmd);
  rowButton(dc,buttonRect(37,width),"Punch",false,mode==6&&!previewSuspended);
  rowButton(dc,buttonRect(38,width),"Punch on Play",punchOnPlay,mode==6);
@@ -1596,7 +1614,7 @@ static void show(){if(window){close();return;}WNDCLASSA wc{};wc.lpfnWndProc=proc
  if(window){ensureNativeActions();refreshVisibility();refreshPresets();if(dockAdd&&dockRemove){dockAdd(window,"Automation Panel",-1,true);docked=true;}ShowWindow(window,SW_SHOW);SetTimer(window,1,150,nullptr);}
 }
 static bool command(int cmd){for(int i=0;i<count;++i)if(actions[i].registered&&actions[i].cmd==cmd){if(i==0)show();else execute(i);return true;}return false;}
-static int state(int cmd){for(int i=0;i<count;++i)if(actions[i].registered&&actions[i].cmd==cmd)return i==0?(window!=nullptr):i==42?(getMode&&getMode()==0):i==41?touchAssistState():i>=36?(i==36?(int)previewSuspended:i==38?(int)punchOnPlay:-1):i>=12?(int)hidden[(i-12)/8][(i-12)%8]:i>=8?-1:(getMode&&getMode()==actions[i].mode);return -1;}
+static int state(int cmd){for(int i=0;i<count;++i)if(actions[i].registered&&actions[i].cmd==cmd)return i==0?(window!=nullptr):i==42?(getMode&&getMode()==0):i==41?touchAssistState():i>=36?(i==36?(int)previewSuspended:i==38?(int)punchOnPlay:-1):i>=12?(int)hidden[(i-12)/8][(i-12)%8]:i>=8?-1:(currentMode()==actions[i].mode);return -1;}
 static void init(){touchAssistLookup=(decltype(touchAssistLookup))g_host->GetFunc("NamedCommandLookup");getMode=(decltype(getMode))g_host->GetFunc("GetGlobalAutomationOverride");setMode=(decltype(setMode))g_host->GetFunc("SetGlobalAutomationOverride");dockAdd=(decltype(dockAdd))g_host->GetFunc("DockWindowAdd");dockRemove=(decltype(dockRemove))g_host->GetFunc("DockWindowRemove");if(!getMode||!setMode)return;
  joinPointCount=(decltype(joinPointCount))g_host->GetFunc("CountEnvelopePoints");joinPoint=(decltype(joinPoint))g_host->GetFunc("GetEnvelopePoint");timeRange=(decltype(timeRange))g_host->GetFunc("GetSet_LoopTimeRange2");envUIState=(decltype(envUIState))g_host->GetFunc("GetEnvelopeUIState");envCount=(decltype(envCount))g_host->GetFunc("CountTrackEnvelopes");envAt=(decltype(envAt))g_host->GetFunc("GetTrackEnvelope");fxEnv=(decltype(fxEnv))g_host->GetFunc("GetFXEnvelope");builtinEnv=(decltype(builtinEnv))g_host->GetFunc("GetTrackEnvelopeByChunkName");envInfo=(decltype(envInfo))g_host->GetFunc("GetEnvelopeInfo_Value");envString=(decltype(envString))g_host->GetFunc("GetSetEnvelopeInfo_String");adjustWindows=(decltype(adjustWindows))g_host->GetFunc("TrackList_AdjustWindows");resolveFill();
  for(int i=0;i<count;++i){auto& a=actions[i];names[i]=std::string("ReaNuage: ")+(i>=36?"":i>=28?"Show/Hide ":i>=20?"Suspend Read ":i>=12?"Suspend Write ":i>=8?"Fill ":"")+a.label;a.cmd=g_host->Register("command_id",(void*)a.id);if(a.cmd){a.accel.accel.cmd=(WORD)a.cmd;a.accel.desc=names[i].c_str();a.registered=g_host->Register("gaccel",&a.accel)!=0;}}
@@ -1610,7 +1628,8 @@ static void refreshShared(){
  ensureNativeActions();
 }
 static bool controlEnabled(int i){
- const int mode=getMode?getMode():-999;
+ const int mode=currentMode();
+ if(i==5)return globalPreviewCmd&&apiJogCommand;
  if(i>=1&&i<=7)return setMode!=nullptr;
  if(i>=8&&i<12)return fillCmd[i-8]!=0;
  if(i>=12&&i<36)return available[(i-12)/8][(i-12)%8];
@@ -1625,7 +1644,7 @@ static bool controlEnabled(int i){
  }
 }
 static bool controlOn(int i){
- const int mode=getMode?getMode():-999;
+ const int mode=currentMode();
  if(i==5)return mode==6||previewSuspended;
  if(i>=1&&i<=7)return mode==actions[i].mode;
  if(i>=12&&i<36){int g=(i-12)/8,k=(i-12)%8;return available[g][k]&&(g==2?!hidden[g][k]:hidden[g][k]);}
@@ -6043,7 +6062,7 @@ class ILP2Surface final:public IReaperControlSurface{
     std::unique_ptr<RenderCacheScope> flipCache;if(g_flip)flipCache=std::make_unique<RenderCacheScope>();
     // Read the global override once for both QCon banks. Global mode 5 is bypass,
     // unlike per-track mode 5 (Latch Preview).
-    const int globalAuto=AutomationPanel::getMode?AutomationPanel::getMode():-1;
+    const int globalAuto=AutomationPanel::currentMode();
     // Shared ALT indicator, cached to avoid MIDI floods.
     for(int unit=0;unit<2;++unit){
       Unit &u=units[unit];
