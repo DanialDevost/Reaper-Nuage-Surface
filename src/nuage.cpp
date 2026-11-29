@@ -1191,10 +1191,6 @@ static int selectedPreset=-1,presetScroll=0;
 static std::vector<int> occupiedPresets;
 static bool occupancyKnown=false;
 static int (*envUIState)(TrackEnvelope*)=nullptr;
-static int pendingFill=-1;
-static bool continuousFill=false;
-static ReaProject* fillProject=nullptr;
-static int fillMode=-999;
 static std::string fillStatus="Select a Fill function during an active write pass.";
 static int (*envCount)(MediaTrack*)=nullptr;
 static TrackEnvelope* (*envAt)(MediaTrack*,int)=nullptr;
@@ -1271,19 +1267,13 @@ static int activeWriters(){
  return n;
 }
 static ReaProject* currentFillProject(){return apiWheelProject?apiWheelProject(-1,nullptr,0):nullptr;}
-static void cancelFill(){pendingFill=-1;continuousFill=false;fillProject=nullptr;}
 static void runFill(int j){
  if(j<0||j>=4||!fillCmd[j]||!apiJogCommand)return;
- if(!continuousFill)cancelFill();apiJogCommand(fillCmd[j],0);
+ apiJogCommand(fillCmd[j],0);
  fillStatus=std::string(actions[8+j].label)+": native action sent";
  if(window)InvalidateRect(window,nullptr,FALSE);
 }
-static void serviceFill(bool release){
- if(pendingFill<0)return;
- if(fillProject!=currentFillProject()){cancelFill();fillStatus="Pending Fill cancelled (project changed)";return;}
- // Preview Fill is committed by Punch, not by releasing a control.
- if(release&&(!getMode||getMode()!=6)&&activeWriters()>0)runFill(pendingFill);
-}
+
 static void refreshPresets(){
  occupiedPresets.clear();occupancyKnown=false;
  if(!apiJogToggle)return;
@@ -1358,9 +1348,7 @@ static void execute(int i){
  else if(i>=8){
   int j=i-8;if(!fillCmd[j])resolveFill();
   if(!fillCmd[j])fillStatus="Native Fill action unavailable";
-  else if(pendingFill==j&&continuousFill){cancelFill();fillStatus="Fill disabled";}
-  else if(pendingFill==j){continuousFill=true;fillStatus=std::string(actions[i].label)+": continuous Fill";}
-  else {pendingFill=j;continuousFill=false;fillProject=currentFillProject();fillMode=getMode?getMode():-999;fillStatus=std::string(actions[i].label)+": one-shot Fill armed";}
+  else runFill(j);
  }
  else if(getMode&&setMode){int mode=actions[i].mode;previewSuspended=false;punchOnPlay=false;setMode(i==5?6:getMode()==mode?-1:mode);
  for(auto& a:actions)if(a.cmd&&apiJogRefreshToolbar)apiJogRefreshToolbar(a.cmd);}
@@ -1460,7 +1448,7 @@ static LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM w,LPARAM l){
  }
  rowButton(dc,logicalRect(16,72,123,22,width),"Join Now",false,false);
  rowButton(dc,logicalRect(16,94,123,22,width),"Auto Join",false,false);
- for(int i=8;i<12;++i){std::string label=actions[i].label;if(pendingFill==i-8&&continuousFill)label+=" [L]";rowButton(dc,buttonRect(i,width),label.c_str(),pendingFill==i-8,fillCmd[i-8]!=0);}
+ for(int i=8;i<12;++i)rowButton(dc,buttonRect(i,width),actions[i].label,false,fillCmd[i-8]!=0);
  rowButton(dc,logicalRect(142,160,122,22,width),"Gaps",false,false);
  rowButton(dc,buttonRect(5,width),"Preview",mode==6||previewSuspended,true);
  rowButton(dc,buttonRect(36,width),"Suspend",previewSuspended,(mode==6||(previewSuspended&&mode==1))&&presetSave[63]&&presetLoad[63]&&clearLatchCmd);
@@ -1495,7 +1483,7 @@ static void show(){if(window){close();return;}WNDCLASSA wc{};wc.lpfnWndProc=proc
  if(window){refreshVisibility();refreshPresets();if(dockAdd&&dockRemove){dockAdd(window,"Automation Panel",-1,true);docked=true;}ShowWindow(window,SW_SHOW);SetTimer(window,1,150,nullptr);}
 }
 static bool command(int cmd){for(int i=0;i<count;++i)if(actions[i].registered&&actions[i].cmd==cmd){if(i==0)show();else execute(i);return true;}return false;}
-static int state(int cmd){for(int i=0;i<count;++i)if(actions[i].registered&&actions[i].cmd==cmd)return i==0?(window!=nullptr):i>=36?(i==36?(int)previewSuspended:i==38?(int)punchOnPlay:-1):i>=12?(int)hidden[(i-12)/8][(i-12)%8]:i>=8?(pendingFill==i-8?1:0):(getMode&&getMode()==actions[i].mode);return -1;}
+static int state(int cmd){for(int i=0;i<count;++i)if(actions[i].registered&&actions[i].cmd==cmd)return i==0?(window!=nullptr):i>=36?(i==36?(int)previewSuspended:i==38?(int)punchOnPlay:-1):i>=12?(int)hidden[(i-12)/8][(i-12)%8]:i>=8?-1:(getMode&&getMode()==actions[i].mode);return -1;}
 static void init(){getMode=(decltype(getMode))g_host->GetFunc("GetGlobalAutomationOverride");setMode=(decltype(setMode))g_host->GetFunc("SetGlobalAutomationOverride");dockAdd=(decltype(dockAdd))g_host->GetFunc("DockWindowAdd");dockRemove=(decltype(dockRemove))g_host->GetFunc("DockWindowRemove");if(!getMode||!setMode)return;
  timeRange=(decltype(timeRange))g_host->GetFunc("GetSet_LoopTimeRange2");envUIState=(decltype(envUIState))g_host->GetFunc("GetEnvelopeUIState");envCount=(decltype(envCount))g_host->GetFunc("CountTrackEnvelopes");envAt=(decltype(envAt))g_host->GetFunc("GetTrackEnvelope");fxEnv=(decltype(fxEnv))g_host->GetFunc("GetFXEnvelope");builtinEnv=(decltype(builtinEnv))g_host->GetFunc("GetTrackEnvelopeByChunkName");envInfo=(decltype(envInfo))g_host->GetFunc("GetEnvelopeInfo_Value");envString=(decltype(envString))g_host->GetFunc("GetSetEnvelopeInfo_String");adjustWindows=(decltype(adjustWindows))g_host->GetFunc("TrackList_AdjustWindows");resolveFill();
  for(int i=0;i<count;++i){auto& a=actions[i];names[i]=std::string("ReaNuage: ")+(i>=36?"":i>=28?"Show/Hide ":i>=20?"Suspend Read ":i>=12?"Suspend Write ":i>=8?"Fill ":"")+a.label;a.cmd=g_host->Register("command_id",(void*)a.id);if(a.cmd){a.accel.accel.cmd=(WORD)a.cmd;a.accel.desc=names[i].c_str();a.registered=g_host->Register("gaccel",&a.accel)!=0;}}
@@ -6355,7 +6343,6 @@ class ILP2Surface final:public IReaperControlSurface{
       const int strip=note-0x68;
       const bool touching=velocity!=0;
       const bool wasTouched=units[unit].touched[strip];
-      if(!touching&&wasTouched&&!g_flip&&!units[unit].blockedTouch[strip]&&!units[unit].altTouchUnity[strip])AutomationPanel::serviceFill(true);
       units[unit].touched[strip]=touching;
       if(touching&&!wasTouched){
         units[unit].blockedTouch[strip]=false;
@@ -6490,7 +6477,6 @@ public:
   }
   void Run() override{
     reportPerf();PerfScope total(PerfRun);
-    AutomationPanel::serviceFill(false);
     AutomationPanel::servicePreview();
     if(g_wheelUndoProject&&(wheelProject()!=g_wheelUndoProject||!stoppedForJog()||
         GetTickCount64()-g_wheelUndoAt>250||(GetAsyncKeyState(VK_LBUTTON)&0x8000)||
