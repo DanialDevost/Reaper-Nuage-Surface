@@ -555,6 +555,8 @@ static MediaItem* (*wheelSplitItem)(MediaItem*,double)=nullptr;
 static bool (*wheelNudge)(ReaProject*,int,int,int,double,bool,int)=nullptr;
 static double (*wheelSnap)(ReaProject*,double)=nullptr;
 static void* (*wheelTrackInfo)(MediaTrack*,const char*,void*)=nullptr;
+static MediaTrack* (*wheelItemTrack)(MediaItem*)=nullptr;
+static bool (*wheelMoveToTrack)(MediaItem*,MediaTrack*)=nullptr;
 static bool g_wheelRangeTool=false,g_wheelAutoSelect=false,g_wheelRangeActive=false;
 static ReaProject* g_rangeProject=nullptr;
 static double g_rangeAnchor=0.0;
@@ -803,10 +805,91 @@ static double adjacentWheelGrid(ReaProject* p,double at,int direction,double pix
 static bool wheelItemMode(WheelMode m){
   return m==WheelMode::Move||m==WheelMode::Volume||m==WheelMode::FadeIn||m==WheelMode::FadeOut||m==WheelMode::TrimHead||m==WheelMode::TrimTail;
 }
+// Vertical navigation follows the arrangement, not the mixer bank.
+static std::vector<MediaTrack*> wheelVisibleTracks(ReaProject* p){
+  std::vector<MediaTrack*> out;
+  if(!p||!apiCountTracks||!apiGetTrack||!apiGetVal)return out;
+  for(int i=0,n=apiCountTracks(p);i<n;++i){
+    auto* tr=apiGetTrack(p,i);
+    if(tr&&apiGetVal(tr,"B_SHOWINTCP")>0.5&&apiGetVal(tr,"I_TCPH")>0.0)out.push_back(tr);
+  }
+  return out;
+}
+static void wheelSelectVertical(int steps){
+  auto* p=wheelProject();
+  if(!p||!steps||!stoppedForJog()||!apiJogCommand)return;
+  // Native next/previous track actions scroll the TCP to the selection.
+  // They do not move the edit cursor.
+  resetWheelSelectHits();
+  {
+    JogRefreshScope refresh;
+    for(int i=0;i<std::abs(steps);++i)apiJogCommand(steps>0?40285:40286,0);
+    if(g_wheelRangeTool&&g_wheelRangeActive&&g_rangeProject==p&&apiTrackString&&apiValidatePtr2&&wheelTrackInfo){
+      // Reassign the live razor rectangle to the newly selected ordinary
+      // tracks, restoring any preexisting areas on tracks we leave.
+      for(auto it=g_rangeTracks.begin();it!=g_rangeTracks.end();){
+        char guid[128]{};
+        if(!apiValidatePtr2(p,it->track,"MediaTrack*")||
+           !apiTrackString(it->track,"GUID",guid,false)||it->guid!=guid){it=g_rangeTracks.erase(it);continue;}
+        if(apiGetVal(it->track,"I_SELECTED")<0.5){
+          apiTrackString(it->track,"P_RAZOREDITS_EXT",it->original.data(),true);
+          it=g_rangeTracks.erase(it);
+        }else ++it;
+      }
+      for(auto* tr:wheelVisibleTracks(p)){
+        if(apiGetVal(tr,"I_SELECTED")<0.5||apiGetVal(tr,"I_FREEMODE")!=0)continue;
+        if(std::any_of(g_rangeTracks.begin(),g_rangeTracks.end(),[&](const auto& e){return e.track==tr;}))continue;
+        char guid[128]{};
+        if(!apiTrackString(tr,"GUID",guid,false)||!guid[0])continue;
+        const auto* old=static_cast<const char*>(wheelTrackInfo(tr,"P_RAZOREDITS_EXT",nullptr));
+        g_rangeTracks.push_back({tr,guid,old?old:""});
+      }
+      if(apiJogCursor)updateWheelRange(apiJogCursor(p));
+    }else if(!g_wheelRangeTool)selectWheelObjects();
+  }
+  if(apiJogUpdateArrange)apiJogUpdateArrange();
+}
+static void wheelMoveVertical(ReaProject* p,const std::vector<MediaItem*>& items,int steps){
+  if(!wheelItemTrack||!wheelMoveToTrack||!wheelItemValue||!wheelSetItemValue||g_wheelRangeTool)return;
+  auto tracks=wheelVisibleTracks(p);if(tracks.empty())return;
+  struct Move {MediaItem* item;MediaTrack* from;int index;double pos;};
+  std::vector<Move> plan;
+  int minIndex=(int)tracks.size()-1,maxIndex=0;
+  for(auto* item:items){
+    if(wheelLocked(item))return;
+    auto* source=wheelItemTrack(item);
+    auto it=std::find(tracks.begin(),tracks.end(),source);
+    if(it==tracks.end()||apiGetVal(source,"I_FREEMODE")!=0)return;
+    int idx=(int)(it-tracks.begin());
+    minIndex=std::min(minIndex,idx);maxIndex=std::max(maxIndex,idx);
+    plan.push_back({item,source,idx,wheelItemValue(item,"D_POSITION")});
+  }
+  if(plan.empty())return;
+  // Clamp the entire selection as a group at the top/bottom, preserving spacing.
+  const int delta=std::clamp(steps,-minIndex,(int)tracks.size()-1-maxIndex);
+  if(!delta)return;
+  for(const auto& m:plan)if(apiGetVal(tracks[m.index+delta],"I_FREEMODE")!=0)return;
+  JogRefreshScope refresh;
+  beginWheelUndo(p,WheelMode::Move);
+  size_t moved=0;
+  for(;moved<plan.size();++moved){
+    auto& m=plan[moved];
+    if(!wheelMoveToTrack(m.item,tracks[m.index+delta]))break;
+    // Preserve absolute timeline position across differing track timebases.
+    wheelSetItemValue(m.item,"D_POSITION",m.pos);
+  }
+  if(moved!=plan.size()){
+    // Best-effort rollback if the host rejects a destination mid-batch.
+    while(moved){auto& m=plan[--moved];wheelMoveToTrack(m.item,m.from);wheelSetItemValue(m.item,"D_POSITION",m.pos);}
+  }
+  if(apiJogUpdateArrange)apiJogUpdateArrange();
+}
 static void applyWheelItems(WheelMode mode,int steps){
   auto* p=wheelProject();
   if(!p||!steps||!stoppedForJog()||!wheelItemValue)return;
   auto items=wheelItems(p);if(items.empty())return;
+  // ALT switches to the vertical axis; SHIFT+ALT remains the documented slip chord.
+  if(mode==WheelMode::Move&&isAltMomentary()&&!selectionShift()){wheelMoveVertical(p,items,steps);return;}
   const bool snap=apiJogToggle&&apiJogToggle(JogSnapAction)==1;
   // Native nudge handles source offsets, stretch, and host edit semantics.
   if(mode==WheelMode::Move||mode==WheelMode::TrimHead||mode==WheelMode::TrimTail){
@@ -5136,6 +5219,11 @@ class ILP2Surface final:public IReaperControlSurface{
       applyWheelItems(g_wheelMode,std::clamp(steps,-32,32));return;
     }
     if(g_wheelMode==WheelMode::Select&&!stoppedForJog())return;
+    if(g_wheelMode==WheelMode::Select&&isAltMomentary()){
+      resetJogAcceleration();
+      int steps=0;for(const auto& t:ticks)steps+=std::clamp(t.delta,-8,8);
+      wheelSelectVertical(std::clamp(steps,-32,32));return;
+    }
     // Do not replace native transport/scrub behavior while playing, paused or recording.
     if(!stoppedForJog()||!apiJogCursor||!apiJogLocate||!apiJogZoom||!apiJogToggle||!apiJogCommand){
       resetJogAcceleration();
@@ -6142,6 +6230,8 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
   wheelNudge=(decltype(wheelNudge))load("ApplyNudge");
   wheelSnap=(decltype(wheelSnap))load("SnapToGrid");
   wheelTrackInfo=(decltype(wheelTrackInfo))load("GetSetMediaTrackInfo");
+  wheelItemTrack=(decltype(wheelItemTrack))load("GetMediaItemTrack");
+  wheelMoveToTrack=(decltype(wheelMoveToTrack))load("MoveMediaItemToTrack");
   readMidiSettings();
   apiGetTrackUIPeak=(GetTrackUIPeak_t)load("Track_GetPeakInfo");
 
