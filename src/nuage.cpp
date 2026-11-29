@@ -250,8 +250,8 @@ static bool selectionCtrl(){return isCtrlHeld();}
 static DWORD g_altStart[3]{};
 static bool g_altLatched=false;
 static constexpr DWORD AltTapMs=250;
-// Keep MCU-only physical ALT for the latch gesture and fader unity reset.
-// Momentary keyboard ALT participates in assignments but never latches.
+// Keep MCU-only physical ALT for latch detection. Both momentary sources
+// participate in assignments, banking and fader unity reset.
 static bool isAltPhysical(){return g_altHeld[0]||g_altHeld[1]||g_altHeld[2];}
 static bool isAltMomentary(){return isAltPhysical()||g_keyboardMods.alt;}
 static bool isAltHeld(){return g_altLatched||isAltMomentary();}
@@ -4887,9 +4887,9 @@ class ILP2Surface final:public IReaperControlSurface{
     }
   }
   void applyAltTouchUnity(int unit,int strip){
-    if(g_flip||unit<0||unit>=2||strip<0||strip>=8||!isAltPhysical())return;
+    if(g_flip||unit<0||unit>=2||strip<0||strip>=8||!isAltMomentary())return;
     Unit &u=units[unit];
-    if(!u.touched[strip]||u.altTouchUnity[strip])return;
+    if(!u.touched[strip]||u.altTouchUnity[strip]||u.blockedTouch[strip])return;
     MediaTrack* track=trackAt(g_bank+unit*8+strip);
     if(!track)return; // Never operate on an unassigned strip
     // Use the direct track-value API: CSurf_OnVolumeChange returns a
@@ -5053,7 +5053,7 @@ class ILP2Surface final:public IReaperControlSurface{
         if(alreadyPhysical)markAltUsed();
         g_altHeld[source]=true;g_altStart[source]=GetTickCount();
         g_altUsed[source]=alreadyPhysical||g_keyboardMods.alt;
-        // Unity reset remains a physical hold chord, never a latched action.
+        // Unity reset remains a momentary hold chord, never a latched action.
         if(!alreadyPhysical)
           for(int u=0;u<2;++u)
             for(int strip=0;strip<8;++strip)applyAltTouchUnity(u,strip);
@@ -5121,8 +5121,11 @@ class ILP2Surface final:public IReaperControlSurface{
         const int delta=note==0x30?-1:1;
         if(!stepKnobsetPage(delta)&&!g_rackPreviewMode)bankBy(delta);
       }
-    }else if(note==0x2E||note==0x2F){ // Bank 16 tracks
-      if(down)bankBy(note==0x2E?-16:16);
+    }else if(note==0x2E||note==0x2F){ // Bank 8 tracks; momentary ALT nudges one.
+      if(down){
+        const int step=isAltMomentary()?1:8;
+        bankBy(note==0x2E?-step:step);
+      }
     }else return false;
     // Assignment buttons are global, including their ALT choices.
     if(down&&note>=0x28&&note<=0x2D){
@@ -5428,7 +5431,9 @@ public:
   }
   void Run() override{
     reportPerf();PerfScope total(PerfRun);
+    const bool keyboardAltBefore=g_keyboardMods.alt;
     const bool keyboardChanged=updateKeyboardModifiers();
+    const bool keyboardAltPressed=!keyboardAltBefore&&g_keyboardMods.alt;
     bool midiActivity=keyboardChanged;
     if(keyboardChanged){
       // Refresh parameter labels and FLIP motor targets on both edges,
@@ -5466,6 +5471,11 @@ public:
       }
     }
     }
+    // Handle keyboard ALT pressed after an existing fader touch as well
+    // as ALT held before touching. Process pending touch releases first.
+    if(keyboardAltPressed)
+      for(int u=0;u<2;++u)for(int strip=0;strip<8;++strip)
+        applyAltTouchUnity(u,strip);
     if(g_routeMenu.open&&!routeMenuValid())closeRouteMenu();
     if(refreshMixerTracks()){
       resetSelectDoublePress();
