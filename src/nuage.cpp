@@ -412,6 +412,13 @@ static GetParentTrack_t apiGetParentTrack{};
 static GetTrackStateChunk_t apiGetTrackStateChunk{};
 static GetTrackUIPeak_t apiGetTrackUIPeak{};
 static GetMediaTrackInfo_Value_t apiGetVal{};
+static bool (*apiTrackUIVolPan)(MediaTrack*,double*,double*)=nullptr;
+static double surfaceVolume(MediaTrack* tr){
+ if(!tr)return 1.;
+ double vol=1.,pan=0.;
+ if(apiTrackUIVolPan&&apiTrackUIVolPan(tr,&vol,&pan))return vol;
+ return apiGetVal?apiGetVal(tr,"D_VOL"):1.;
+}
 static GetSelectedTrack_t apiGetSelectedTrack{};
 static TrackFX_GetCount_t apiFXCount{};
 static TrackFX_GetNumParams_t apiFXNumParams{};
@@ -1101,6 +1108,11 @@ static Action actions[]={
 static constexpr int count=sizeof(actions)/sizeof(actions[0]);
 static std::string names[count];
 static int fillCmd[4]{};
+static int (*envUIState)(TrackEnvelope*)=nullptr;
+static int pendingFill=-1;
+static ReaProject* fillProject=nullptr;
+static int fillMode=-999;
+static std::string fillStatus="Select a Fill function during an active write pass.";
 static int (*envCount)(MediaTrack*)=nullptr;
 static TrackEnvelope* (*envAt)(MediaTrack*,int)=nullptr;
 static TrackEnvelope* (*fxEnv)(MediaTrack*,int,int,bool)=nullptr;
@@ -1145,18 +1157,49 @@ static void visibility(int cat){
  if(apiUndoEnd)apiUndoEnd(nullptr,"ReaNuage: Change automation envelope visibility",-1);
  refreshVisibility();
 }
+static int activeWriters(){
+ if(!envUIState||!envCount||!envAt)return -1;
+ int n=0;
+ for(int t=-1;t<apiCountTracks(nullptr);++t){
+  MediaTrack* tr=t<0?(apiGetMasterTrack?apiGetMasterTrack(nullptr):nullptr):apiGetTrack(nullptr,t);
+  if(!tr)continue;
+  for(int k=0;k<envCount(tr);++k){auto* e=envAt(tr,k);if(e&&(envUIState(e)&2))++n;}
+ }
+ return n;
+}
+static ReaProject* currentFillProject(){return apiWheelProject?apiWheelProject(-1,nullptr,0):nullptr;}
+static void cancelFill(){pendingFill=-1;fillProject=nullptr;}
+static void runFill(int j){
+ if(j<0||j>=4||!fillCmd[j]||!apiJogCommand)return;
+ cancelFill();apiJogCommand(fillCmd[j],0);
+ fillStatus=std::string(actions[8+j].label)+": native action sent";
+ if(window)InvalidateRect(window,nullptr,FALSE);
+}
+static void serviceFill(bool release){
+ if(pendingFill<0)return;
+ if(fillProject!=currentFillProject()||(getMode&&fillMode!=getMode())||(apiPlayState&&!(apiPlayState()&1)&&release==false)){cancelFill();fillStatus="Pending Fill cancelled";return;}
+ if(release&&activeWriters()>0)runFill(pendingFill);
+}
 static void resolveFill(){
  const char* labels[]={"Automation: Write current values for actively-writing envelopes from cursor to first touch position","Automation: Write current values for actively-writing envelopes from cursor to start of project","Automation: Write current values for actively-writing envelopes from cursor to end of project","Automation: Write current values for actively-writing envelopes to time selection"};
  if(!apiTransportSection||!apiTransportEnumAction)return;
  auto* section=apiTransportSection(0);if(!section)return;
  for(int i=0;i<50000;++i){const char* name=nullptr;int id=apiTransportEnumAction(section,i,&name);if(id<=0)break;if(name)for(int j=0;j<4;++j)if(!strcmp(name,labels[j]))fillCmd[j]=id;}
+ for(int j=0;j<4;++j){char msg[128];std::snprintf(msg,sizeof(msg),"[ReaNuage] Fill %s native command=%d\n",actions[8+j].label,fillCmd[j]);OutputDebugStringA(msg);}
 }
 static void close(){if(window){if(docked&&dockRemove)dockRemove(window);docked=false;DestroyWindow(window);window=nullptr;}}
 static void execute(int i){
  if(i==0)return;
  if(i>=12){visibility(i-12);}
- else if(i>=8){if(fillCmd[i-8]&&apiJogCommand)apiJogCommand(fillCmd[i-8],0);}
- else if(getMode&&setMode){int mode=actions[i].mode;setMode(getMode()==mode?-1:mode);
+ else if(i>=8){
+  int j=i-8;if(!fillCmd[j])resolveFill();
+  if(!fillCmd[j])fillStatus="Native Fill action unavailable";
+  else if(pendingFill==j){cancelFill();fillStatus="Pending Fill cancelled";}
+  else if(activeWriters()!=0)runFill(j);
+  else if(apiPlayState&&(apiPlayState()&1)){pendingFill=j;fillProject=currentFillProject();fillMode=getMode?getMode():-999;fillStatus="Armed: release a writing QCon fader to Fill";}
+  else fillStatus="No actively-writing envelopes. Start a write pass first.";
+ }
+ else if(getMode&&setMode){cancelFill();int mode=actions[i].mode;setMode(getMode()==mode?-1:mode);
  for(auto& a:actions)if(a.cmd&&apiJogRefreshToolbar)apiJogRefreshToolbar(a.cmd);}
  if(window)InvalidateRect(window,nullptr,FALSE);
 }
@@ -1171,8 +1214,8 @@ static LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM w,LPARAM l){
  case WM_LBUTTONUP:{RECT r;GetClientRect(h,&r);POINT pt{(short)LOWORD(l),(short)HIWORD(l)};for(int i=1;i<count;++i){RECT b=buttonRect(i,r.right);if(PtInRect(&b,pt)){execute(i);break;}}return 0;}
  case WM_PAINT:{PAINTSTRUCT ps;HDC dc=BeginPaint(h,&ps);RECT r;GetClientRect(h,&r);fill(dc,r,RGB(52,57,63));SetBkMode(dc,TRANSPARENT);SetTextColor(dc,RGB(230,233,236));SelectObject(dc,GetStockObject(DEFAULT_GUI_FONT));RECT title{8,4,r.right-8,29};DrawTextA(dc,"GLOBAL AUTOMATION",-1,&title,DT_LEFT|DT_VCENTER|DT_SINGLELINE);
  int mode=getMode?getMode():-999;
- for(int i=1;i<count;++i){RECT b=buttonRect(i,r.right);bool on=i>=12?hidden[i-12]:i>=8?false:mode==actions[i].mode;COLORREF c=on?(i==1?RGB(55,121,75):i==2?RGB(161,62,66):RGB(66,123,155)):RGB(69,75,82);fill(dc,b,c);SetTextColor(dc,(i>=12&&!available[i-12])||(i>=8&&i<12&&!fillCmd[i-8])?RGB(130,135,140):RGB(230,233,236));DrawTextA(dc,actions[i].label,-1,&b,DT_CENTER|DT_VCENTER|DT_SINGLELINE);}
- SetTextColor(dc,RGB(230,233,236));RECT f{8,188,r.right-8,214},v{8,266,r.right-8,292};DrawTextA(dc,"FILL - IMMEDIATE",-1,&f,DT_LEFT|DT_VCENTER|DT_SINGLELINE);DrawTextA(dc,"SUSPEND WRITE / ENVELOPE VISIBILITY",-1,&v,DT_LEFT|DT_VCENTER|DT_SINGLELINE);RECT status{8,154,r.right-8,180};DrawTextA(dc,mode==-1?"Individual track automation modes":"Global override active",-1,&status,DT_LEFT|DT_SINGLELINE|DT_VCENTER);EndPaint(h,&ps);return 0;}
+ for(int i=1;i<count;++i){RECT b=buttonRect(i,r.right);bool on=i>=12?hidden[i-12]:i>=8?pendingFill==i-8:mode==actions[i].mode;COLORREF c=on?(i==1?RGB(55,121,75):i==2?RGB(161,62,66):RGB(66,123,155)):RGB(69,75,82);fill(dc,b,c);SetTextColor(dc,(i>=12&&!available[i-12])||(i>=8&&i<12&&!fillCmd[i-8])?RGB(130,135,140):RGB(230,233,236));DrawTextA(dc,actions[i].label,-1,&b,DT_CENTER|DT_VCENTER|DT_SINGLELINE);}
+ SetTextColor(dc,RGB(230,233,236));RECT f{8,188,r.right-8,214},v{8,266,r.right-8,292};DrawTextA(dc,fillStatus.c_str(),-1,&f,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);DrawTextA(dc,"SUSPEND WRITE / ENVELOPE VISIBILITY",-1,&v,DT_LEFT|DT_VCENTER|DT_SINGLELINE);RECT status{8,154,r.right-8,180};DrawTextA(dc,mode==-1?"Individual track automation modes":"Global override active",-1,&status,DT_LEFT|DT_SINGLELINE|DT_VCENTER);EndPaint(h,&ps);return 0;}
  }
  return DefWindowProcA(h,msg,w,l);
 }
@@ -1181,9 +1224,9 @@ static void show(){if(window){close();return;}WNDCLASSA wc{};wc.lpfnWndProc=proc
  if(window){refreshVisibility();if(dockAdd&&dockRemove){dockAdd(window,"Automation Panel",-1,true);docked=true;}ShowWindow(window,SW_SHOW);SetTimer(window,1,150,nullptr);}
 }
 static bool command(int cmd){for(int i=0;i<count;++i)if(actions[i].registered&&actions[i].cmd==cmd){if(i==0)show();else execute(i);return true;}return false;}
-static int state(int cmd){for(int i=0;i<count;++i)if(actions[i].registered&&actions[i].cmd==cmd)return i==0?(window!=nullptr):i>=12?(int)hidden[i-12]:i>=8?-1:(getMode&&getMode()==actions[i].mode);return -1;}
+static int state(int cmd){for(int i=0;i<count;++i)if(actions[i].registered&&actions[i].cmd==cmd)return i==0?(window!=nullptr):i>=12?(int)hidden[i-12]:i>=8?(pendingFill==i-8?1:0):(getMode&&getMode()==actions[i].mode);return -1;}
 static void init(){getMode=(decltype(getMode))g_host->GetFunc("GetGlobalAutomationOverride");setMode=(decltype(setMode))g_host->GetFunc("SetGlobalAutomationOverride");dockAdd=(decltype(dockAdd))g_host->GetFunc("DockWindowAdd");dockRemove=(decltype(dockRemove))g_host->GetFunc("DockWindowRemove");if(!getMode||!setMode)return;
- envCount=(decltype(envCount))g_host->GetFunc("CountTrackEnvelopes");envAt=(decltype(envAt))g_host->GetFunc("GetTrackEnvelope");fxEnv=(decltype(fxEnv))g_host->GetFunc("GetFXEnvelope");builtinEnv=(decltype(builtinEnv))g_host->GetFunc("GetTrackEnvelopeByChunkName");envInfo=(decltype(envInfo))g_host->GetFunc("GetEnvelopeInfo_Value");envString=(decltype(envString))g_host->GetFunc("GetSetEnvelopeInfo_String");adjustWindows=(decltype(adjustWindows))g_host->GetFunc("TrackList_AdjustWindows");resolveFill();
+ envUIState=(decltype(envUIState))g_host->GetFunc("GetEnvelopeUIState");envCount=(decltype(envCount))g_host->GetFunc("CountTrackEnvelopes");envAt=(decltype(envAt))g_host->GetFunc("GetTrackEnvelope");fxEnv=(decltype(fxEnv))g_host->GetFunc("GetFXEnvelope");builtinEnv=(decltype(builtinEnv))g_host->GetFunc("GetTrackEnvelopeByChunkName");envInfo=(decltype(envInfo))g_host->GetFunc("GetEnvelopeInfo_Value");envString=(decltype(envString))g_host->GetFunc("GetSetEnvelopeInfo_String");adjustWindows=(decltype(adjustWindows))g_host->GetFunc("TrackList_AdjustWindows");resolveFill();
  for(int i=0;i<count;++i){auto& a=actions[i];names[i]=std::string("ReaNuage: ")+a.label;a.cmd=g_host->Register("command_id",(void*)a.id);if(a.cmd){a.accel.accel.cmd=(WORD)a.cmd;a.accel.desc=names[i].c_str();a.registered=g_host->Register("gaccel",&a.accel)!=0;}}
 }
 static void shutdown(){close();for(auto& a:actions)if(a.registered){g_host->Register("-gaccel",&a.accel);a.registered=false;} }
@@ -3626,7 +3669,7 @@ static void paintLiveMeter(HDC dc,const LiveMeterLayout& l,int panel,int strip){
     const int h=(int)std::lround(mH*(1.-nuageMeterDepth(ampDB(peak))));
     if(h>0)paintNuendoMeter(dc,bx,l.top+mH,barW,h,mH);
   }
-  const double vol=apiGetVal?apiGetVal(l.tr,"D_VOL"):1.,db=ampDB(vol);
+  const double vol=surfaceVolume(l.tr),db=ampDB(vol);
   const auto b=g_flip?flipBinding(panel,strip):FlipBinding{};
   const double pos=g_flip?flipNorm(b):vol<=0?0.:apiDB2Slider?clamp01(apiDB2Slider(db)/1000.):clamp01((db+72.)/84.);
   const int fx=meterRight+l.faderW/2,fy=l.bottom-(int)std::lround(pos*mH);
@@ -4009,7 +4052,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
       }
       label(dc,p.value,bx,by,bw,g_flip?bh/2:bh,font(13),contrastInk(recess),true,true);
       if(g_flip&&tr&&apiGetVal){
-        const double vol=apiGetVal(tr,"D_VOL");char v[40]{};
+        const double vol=surfaceVolume(tr);char v[40]{};
         if(vol>0)std::snprintf(v,sizeof(v),"ENC VOL %+.1f dB",ampDB(vol));
         else std::snprintf(v,sizeof(v),"ENC VOL -inf");
         label(dc,v,bx,by+bh/2,bw,bh-bh/2,font(10),contrastInk(recess),true);
@@ -4040,7 +4083,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
       const int yy=mt+(int)std::lround((mb-mt)*nuageMeterDepth(db));
       label(dc,(db>0?"+":"")+std::to_string(db),mx,yy-Y(6),scaleW-2,Y(12),font(10),ink,true);
     }
-    if(focus&&apiGetVal){const double vol=apiGetVal(focus,"D_VOL");char v[32]{};if(vol>0)std::snprintf(v,sizeof(v),"%+.1f dB",ampDB(vol));else std::snprintf(v,sizeof(v),"-inf dB");label(dc,v,mx,mb+Y(5),mr-mx,Y(20),font(11),ink,true);}
+    if(focus&&apiGetVal){const double vol=surfaceVolume(focus);char v[32]{};if(vol>0)std::snprintf(v,sizeof(v),"%+.1f dB",ampDB(vol));else std::snprintf(v,sizeof(v),"-inf dB");label(dc,v,mx,mb+Y(5),mr-mx,Y(20),font(11),ink,true);}
     const int top=Y(362),bottom=encoder-Y(8),body=top+Y(23),h=std::max(1,bottom-body);
     rect(dc,contentX,top,contentW,bottom-top,shade(base,-12));
     rect(dc,contentX,top,contentW,Y(21),header);
@@ -4452,7 +4495,7 @@ static bool valid(const Binding& b){
 static double norm(const Binding& b){
  if(b.kind==BFX)return clamp01(apiFXNormalized(b.track,b.fx,b.param));
  if(b.kind==BSend)return sendRead(b.track,b.logical,b.pan).norm;
- if(b.kind==BVolume)return clamp01((ampDB(apiGetVal(b.track,"D_VOL"))+90.)/102.);
+ if(b.kind==BVolume)return clamp01((ampDB(surfaceVolume(b.track))+90.)/102.);
  if(b.kind==BPan)return clamp01((apiGetVal(b.track,"D_PAN")+1.)*.5);
  return 0.;
 }
@@ -4704,7 +4747,7 @@ static void model(){
    add(748,115,46,30,"S","",42,apiGetVal(tr,"I_SOLO")>.5,rgb(158,45,45));
    add(699,365,46,27,"MON","",45,apiGetVal(tr,"I_RECMON")>.5);
    add(748,365,46,27,"REC","",44,apiGetVal(tr,"I_RECARM")>.5,rgb(158,45,45));
-   bindings[607]=base(tr,BVolume);bottom(7,"Level",num(ampDB(apiGetVal(tr,"D_VOL")))+" dB",apiVolumeChange?607:0,false,rgb(175,65,55));
+   bindings[607]=base(tr,BVolume);bottom(7,"Level",num(ampDB(surfaceVolume(tr)))+" dB",apiVolumeChange?607:0,false,rgb(175,65,55));
    bindings[606]=base(tr,BPan);bottom(6,"Pan",num(apiGetVal(tr,"D_PAN")*100,0),apiPanChange?606:0,false,rgb(170,55,55));
   }else if(tr){
    const int fx=channelStripFX(tr);
@@ -5589,7 +5632,7 @@ class ILP2Surface final:public IReaperControlSurface{
         const int trackMode=apiGetAutoMode?apiGetAutoMode(t):0;
         const bool bypass=globalAuto==5;
         const int mode=globalAuto<0?trackMode:globalAuto==6?5:globalAuto;
-        const double vol=apiGetVal?apiGetVal(t,"D_VOL"):1.;
+        const double vol=surfaceVolume(t);
         sendLCD(unit,0,strip,g_flip?"FLIP":bypass?"Bypass":modeText(mode));
         sendLCD(unit,1,strip,g_flip?(u.touched[strip]?flipValue(binding):binding.valid()?binding.title:"--"):u.touched[strip]?levelText(vol):trackName(t,g_bank+unit*8+strip));
         light(unit,strip,0,strip,!bypass&&(mode==2||mode==3||mode==4||mode==5));
@@ -5720,7 +5763,7 @@ class ILP2Surface final:public IReaperControlSurface{
     if(g_flip){
       MediaTrack* tr=trackAt(g_bank+unit*8+strip);
       if(tr&&apiGetVal&&apiVolumeChange){
-        const double vol=apiGetVal(tr,"D_VOL"),db=vol<=0?-90.:ampDB(vol);
+        const double vol=surfaceVolume(tr),db=vol<=0?-90.:ampDB(vol);
         const double next=std::clamp(db+ticks*(isShiftHeld()?.1:.5),-90.,12.);
         qVolume(tr,next<=-90.?0.:std::pow(10.,next/20.),false);
         redrawNuageRacks();
@@ -6023,6 +6066,7 @@ class ILP2Surface final:public IReaperControlSurface{
       const int strip=note-0x68;
       const bool touching=velocity!=0;
       const bool wasTouched=units[unit].touched[strip];
+      if(!touching&&wasTouched&&!g_flip&&!units[unit].blockedTouch[strip]&&!units[unit].altTouchUnity[strip])AutomationPanel::serviceFill(true);
       units[unit].touched[strip]=touching;
       if(touching&&!wasTouched){
         units[unit].blockedTouch[strip]=false;
@@ -6034,7 +6078,7 @@ class ILP2Surface final:public IReaperControlSurface{
         units[unit].altTouchUnity[strip]=false;
         units[unit].blockedTouch[strip]=false;units[unit].flipTouch[strip]=FlipBinding{};
         units[unit].lastFader[strip]=-1;
-        sync();
+        // Let REAPER process touch release before the next periodic motor update.
       }
       return;
     }
@@ -6157,6 +6201,7 @@ public:
   }
   void Run() override{
     reportPerf();PerfScope total(PerfRun);
+    AutomationPanel::serviceFill(false);
     if(g_wheelUndoProject&&(wheelProject()!=g_wheelUndoProject||!stoppedForJog()||
         GetTickCount64()-g_wheelUndoAt>250||(GetAsyncKeyState(VK_LBUTTON)&0x8000)||
         (GetAsyncKeyState(VK_RBUTTON)&0x8000)))finishWheelUndo();
@@ -6379,6 +6424,7 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
   apiGetTrackUIPeak=(GetTrackUIPeak_t)load("Track_GetPeakInfo");
 
   apiGetVal=(GetMediaTrackInfo_Value_t)load("GetMediaTrackInfo_Value");
+  apiTrackUIVolPan=(decltype(apiTrackUIVolPan))load("GetTrackUIVolPan");
   apiGetSelectedTrack=(GetSelectedTrack_t)load("GetSelectedTrack");
   apiFXCount=(TrackFX_GetCount_t)load("TrackFX_GetCount");
   apiFXNumParams=(TrackFX_GetNumParams_t)load("TrackFX_GetNumParams");
