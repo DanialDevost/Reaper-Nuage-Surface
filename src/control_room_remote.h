@@ -54,13 +54,18 @@ namespace CRRemote {
   if(!e||e->size<3||e->midi_message[0]!=0xB1)return;
   const int cc=e->midi_message[1],v=e->midi_message[2];
   if(cc<20||cc>27||!ready())return;
-  if(cc<=21)set(levels[cc-20],v/127.);
-  else if(cc<=23)set(mutes[cc-22],v>=64?1.:0.);
+  if(cc<=21){
+   // MCU V-Pot-style relative encoder: bit 6 indicates decrement,
+   // low six bits are the number of increments. 0 and 64 are neutral.
+   const int ticks=v&63;
+   const int delta=(v&64)?-ticks:ticks;
+   if(delta)set(levels[cc-20],value(levels[cc-20])+std::clamp(delta,-8,8)/80.);
+  }else if(cc<=23)set(mutes[cc-22],v>=64?1.:0.);
   else if(cc<=25){
-   // Relative two's complement: 1..63 positive, 65..127 negative.
-   // One increment = 1 dB; 0 and 64 are neutral.
+   // Retain the alternate relative two's-complement CCs for existing
+   // mappings. No volume CC uses absolute values.
    const int delta=v==64?0:v<64?v:v-128;
-   if(delta)set(levels[cc-24],value(levels[cc-24])+delta/80.);
+   if(delta)set(levels[cc-24],value(levels[cc-24])+std::clamp(delta,-8,8)/80.);
   }else if(v>=64)toggle(mutes[cc-26]);
  }
 }
