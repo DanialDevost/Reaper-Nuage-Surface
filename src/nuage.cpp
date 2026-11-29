@@ -540,10 +540,58 @@ static int g_stationaryAction=0;
 static bool g_stationaryHook=false,g_stationaryToggleHook=false,g_stationaryAccel=false;
 static gaccel_register_t g_stationaryRegistration{};
 // Shared wheel state, independent of the surface instance or display.
-enum class WheelMode { Jog, Zoom, Scroll };
+enum class WheelMode { Jog, Zoom, Scroll, Shuttle, Move, Volume, Select, FadeIn, FadeOut, TrimHead, TrimTail, ObjectSelect, RangeSelect, AutoSelect, Split };
 static WheelMode g_wheelMode=WheelMode::Jog;
 static unsigned g_wheelRevision=0;
 static ReaProject* (*apiWheelProject)(int,char*,int)=nullptr;
+static int (*wheelSelectedCount)(ReaProject*)=nullptr;
+static MediaItem* (*wheelSelectedItem)(ReaProject*,int)=nullptr;
+static int (*wheelTrackItemCount)(MediaTrack*)=nullptr;
+static MediaItem* (*wheelTrackItem)(MediaTrack*,int)=nullptr;
+static double (*wheelItemValue)(MediaItem*,const char*)=nullptr;
+static bool (*wheelSetItemValue)(MediaItem*,const char*,double)=nullptr;
+static void (*wheelSetItemSelected)(MediaItem*,bool)=nullptr;
+static MediaItem* (*wheelSplitItem)(MediaItem*,double)=nullptr;
+static bool (*wheelNudge)(ReaProject*,int,int,int,double,bool,int)=nullptr;
+static double (*wheelSnap)(ReaProject*,double)=nullptr;
+static void* (*wheelTrackInfo)(MediaTrack*,const char*,void*)=nullptr;
+static bool g_wheelRangeTool=false,g_wheelAutoSelect=false,g_wheelRangeActive=false;
+static ReaProject* g_rangeProject=nullptr;
+static double g_rangeAnchor=0.0;
+struct WheelRangeTrack {MediaTrack* track;std::string guid;std::string original;};
+static std::vector<WheelRangeTrack> g_rangeTracks;
+static bool g_wheelInternal=false;
+static ReaProject* g_wheelUndoProject=nullptr;
+static WheelMode g_wheelUndoMode=WheelMode::Jog;
+static ULONGLONG g_wheelUndoAt=0;
+static const char* wheelEditName(WheelMode m){
+  switch(m){case WheelMode::Move:return "ReaNuage: Move items";case WheelMode::Volume:return "ReaNuage: Item gain";
+    case WheelMode::FadeIn:return "ReaNuage: Fade in";case WheelMode::FadeOut:return "ReaNuage: Fade out";
+    case WheelMode::TrimHead:return "ReaNuage: Trim head";case WheelMode::TrimTail:return "ReaNuage: Trim tail";
+    case WheelMode::Split:return "ReaNuage: Split items";default:return "ReaNuage: Wheel edit";}
+}
+static ReaProject* wheelProject(){return apiWheelProject?apiWheelProject(-1,nullptr,0):nullptr;}
+static bool wheelProjectOpen(ReaProject* p){
+  if(!p||!apiWheelProject)return false;
+  for(int i=0;;++i){auto* q=apiWheelProject(i,nullptr,0);if(!q)return false;if(q==p)return true;}
+}
+static void finishWheelUndo(){
+  auto* p=g_wheelUndoProject;const auto mode=g_wheelUndoMode;g_wheelUndoProject=nullptr;
+  if(p&&apiUndoEnd&&wheelProjectOpen(p))apiUndoEnd(p,wheelEditName(mode),4);
+}
+static void beginWheelUndo(ReaProject* p,WheelMode m){
+  if(!p||!apiUndoBegin||!apiUndoEnd)return;
+  if(g_wheelUndoProject&&(g_wheelUndoProject!=p||g_wheelUndoMode!=m||GetTickCount64()-g_wheelUndoAt>250))finishWheelUndo();
+  if(!g_wheelUndoProject){apiUndoBegin(p);g_wheelUndoProject=p;g_wheelUndoMode=m;}
+  g_wheelUndoAt=GetTickCount64();
+}
+static void finishWheelRange(){g_wheelRangeActive=false;g_rangeProject=nullptr;g_rangeTracks.clear();}
+static void refreshWheelActions();
+static void selectWheelObjects();
+static void splitWheelObjects();
+static void activateWheelSelect();
+static void setWheelSelectionTool(bool range);
+static void toggleWheelAutoSelect();
 static bool g_quickZoom=false;
 static ReaProject* g_quickZoomProject=nullptr;
 static double g_quickZoomStart=0,g_quickZoomEnd=0;
@@ -555,6 +603,18 @@ static WheelAction g_wheelActions[]={
   {"REANUAGE_WHEEL_JOG","ReaNuage: Wheel - Jog",WheelMode::Jog,false},
   {"REANUAGE_WHEEL_ZOOM","ReaNuage: Wheel - Zoom",WheelMode::Zoom,false},
   {"REANUAGE_WHEEL_SCROLL","ReaNuage: Wheel - Scroll",WheelMode::Scroll,false},
+  {"REANUAGE_WHEEL_SHUTTLE","ReaNuage: Wheel - Shuttle",WheelMode::Shuttle,false},
+  {"REANUAGE_WHEEL_MOVE","ReaNuage: Wheel - Move",WheelMode::Move,false},
+  {"REANUAGE_WHEEL_VOLUME","ReaNuage: Wheel - Volume",WheelMode::Volume,false},
+  {"REANUAGE_WHEEL_SELECT","ReaNuage: Wheel - Select",WheelMode::Select,false},
+  {"REANUAGE_WHEEL_FADE_IN","ReaNuage: Wheel - Fade In",WheelMode::FadeIn,false},
+  {"REANUAGE_WHEEL_FADE_OUT","ReaNuage: Wheel - Fade Out",WheelMode::FadeOut,false},
+  {"REANUAGE_WHEEL_TRIM_HEAD","ReaNuage: Wheel - Trim Head",WheelMode::TrimHead,false},
+  {"REANUAGE_WHEEL_TRIM_TAIL","ReaNuage: Wheel - Trim Tail",WheelMode::TrimTail,false},
+  {"REANUAGE_EDIT_OBJECT_SELECT","ReaNuage: Edit - Object Select",WheelMode::ObjectSelect,false},
+  {"REANUAGE_EDIT_RANGE_SELECT","ReaNuage: Edit - Range Select",WheelMode::RangeSelect,false},
+  {"REANUAGE_EDIT_AUTO_SELECT","ReaNuage: Edit - Auto Select (toggle)",WheelMode::AutoSelect,false},
+  {"REANUAGE_EDIT_SPLIT","ReaNuage: Edit - Split",WheelMode::Split,false},
   {"REANUAGE_WHEEL_QUICK_ZOOM","ReaNuage: Wheel - Quick Zoom (toggle)",WheelMode::Jog,true}
 };
 static void refreshWheelActions(){
@@ -563,6 +623,8 @@ static void refreshWheelActions(){
 static void setWheelMode(WheelMode mode){
   ++g_wheelRevision;
   if(g_wheelMode==mode)return;
+  finishWheelUndo();
+  if(mode!=WheelMode::Select)finishWheelRange();
   g_wheelMode=mode;refreshWheelActions();
 }
 static bool quickZoomActive(){
@@ -604,6 +666,170 @@ static void stationaryLocate(double pos){
   double start=0,end=0;apiJogArrange(nullptr,false,0,0,&start,&end);
   {JogRefreshScope refresh;apiJogLocate(nullptr,pos,false,false);centerJogView(pos,end-start);}
   if(apiJogUpdateArrange)apiJogUpdateArrange();
+}
+// Editing utilities are shared by keyboard actions and hardware wheel input.
+static bool wheelLocked(MediaItem* item){return wheelItemValue&&((int)wheelItemValue(item,"C_LOCK")&1)!=0;}
+static std::vector<MediaItem*> wheelItems(ReaProject* p){
+  std::vector<MediaItem*> out;
+  if(p&&wheelSelectedCount&&wheelSelectedItem)for(int i=0,n=wheelSelectedCount(p);i<n;++i)
+    if(auto* item=wheelSelectedItem(p,i))out.push_back(item);
+  return out;
+}
+static void selectWheelObjects(){
+  auto* p=wheelProject();
+  if(!p||!stoppedForJog()||!apiJogCursor||!apiCountTracks||!apiGetTrack||!apiGetVal||
+     !wheelTrackItemCount||!wheelTrackItem||!wheelItemValue||!wheelSetItemSelected)return;
+  const double at=apiJogCursor(p);
+  std::vector<MediaItem*> hits;
+  bool hasTrack=false;
+  for(int i=0,n=apiCountTracks(p);i<n;++i){
+    auto* tr=apiGetTrack(p,i);
+    if(!tr||apiGetVal(tr,"I_SELECTED")<0.5)continue;
+    hasTrack=true;
+    for(int j=0,m=wheelTrackItemCount(tr);j<m;++j){
+      auto* item=wheelTrackItem(tr,j);if(!item)continue;
+      double a=wheelItemValue(item,"D_POSITION"),b=a+wheelItemValue(item,"D_LENGTH");
+      if(at>=a&&at<b)hits.push_back(item);
+    }
+  }
+  if(!hasTrack)return;
+  auto previous=wheelItems(p);
+  bool changed=false;
+  for(auto* item:previous)if(std::find(hits.begin(),hits.end(),item)==hits.end()){wheelSetItemSelected(item,false);changed=true;}
+  for(auto* item:hits)if(std::find(previous.begin(),previous.end(),item)==previous.end()){wheelSetItemSelected(item,true);changed=true;}
+  if(changed&&apiJogUpdateArrange)apiJogUpdateArrange();
+}
+static void setWheelSelectionTool(bool range){
+  finishWheelRange();g_wheelRangeTool=range;
+  if(g_wheelMode==WheelMode::Select)setWheelMode(WheelMode::Jog);
+  refreshWheelActions();
+}
+static void toggleWheelAutoSelect(){g_wheelAutoSelect=!g_wheelAutoSelect;refreshWheelActions();}
+static void activateWheelSelect(){
+  auto* p=wheelProject();
+  if(!p||!stoppedForJog())return;
+  if(g_wheelMode==WheelMode::Select){finishWheelRange();setWheelMode(WheelMode::Jog);return;}
+  if(g_wheelRangeTool){
+    if(!apiJogCursor||!apiCountTracks||!apiGetTrack||!apiGetVal||!apiTrackString||!wheelTrackInfo||!apiValidatePtr2)return;
+    finishWheelRange();
+    for(int i=0,n=apiCountTracks(p);i<n;++i){
+      auto* tr=apiGetTrack(p,i);
+      // Avoid ambiguous lane-specific edits until lane selection is implemented.
+      if(!tr||apiGetVal(tr,"I_SELECTED")<0.5||apiGetVal(tr,"I_FREEMODE")!=0)continue;
+      char guid[128]{};
+      if(!apiTrackString(tr,"GUID",guid,false)||!guid[0])continue;
+      auto* old=static_cast<const char*>(wheelTrackInfo(tr,"P_RAZOREDITS_EXT",nullptr));
+      g_rangeTracks.push_back({tr,guid,old?old:""});
+    }
+    if(g_rangeTracks.empty())return;
+    g_rangeAnchor=apiJogCursor(p);g_rangeProject=p;g_wheelRangeActive=true;
+  }
+  setWheelMode(WheelMode::Select);
+  if(!g_wheelRangeTool)selectWheelObjects();
+}
+static void updateWheelRange(double at){
+  auto* p=wheelProject();
+  if(!g_wheelRangeActive||!p||p!=g_rangeProject){finishWheelRange();return;}
+  if(!apiTrackString||!apiValidatePtr2)return;
+  const double a=std::min(at,g_rangeAnchor),b=std::max(at,g_rangeAnchor);
+  char area[160]{};
+  if(b-a>1e-9)std::snprintf(area,sizeof(area),"%.15f %.15f \"\" 0 1",a,b);
+  for(const auto& entry:g_rangeTracks){
+    if(!apiValidatePtr2(p,entry.track,"MediaTrack*"))continue;
+    char guid[128]{};if(!apiTrackString(entry.track,"GUID",guid,false)||entry.guid!=guid)continue;
+    std::string value=entry.original;
+    if(area[0]){if(!value.empty())value+=",";value+=area;}
+    apiTrackString(entry.track,"P_RAZOREDITS_EXT",value.data(),true);
+  }
+  if(apiJogUpdateArrange)apiJogUpdateArrange();
+}
+static void splitWheelObjects(){
+  finishWheelUndo();
+  auto* p=wheelProject();
+  if(!p||!stoppedForJog()||!apiJogCursor||!wheelItemValue||!wheelSplitItem)return;
+  const double at=apiJogCursor(p);
+  std::vector<MediaItem*> items;
+  for(auto* item:wheelItems(p)){
+    const double a=wheelItemValue(item,"D_POSITION"),b=a+wheelItemValue(item,"D_LENGTH");
+    if(!wheelLocked(item)&&at>a+1e-9&&at<b-1e-9)items.push_back(item);
+  }
+  if(items.empty())return;
+  {JogRefreshScope refresh;
+   beginWheelUndo(p,WheelMode::Split);
+   for(auto* item:items)wheelSplitItem(item,at);
+   finishWheelUndo();}
+  if(apiJogUpdateArrange)apiJogUpdateArrange();
+}
+// Find the immediately adjacent native snap position rather than estimating
+// a musical grid from tempo; supports timecode, swing and tempo changes.
+static double adjacentWheelGrid(ReaProject* p,double at,int direction,double pixel){
+  if(!wheelSnap)return at+direction*pixel;
+  double low=0,high=std::max(1e-6,pixel),candidate=at;
+  auto advances=[&](double x){return direction*(x-at)>1e-8;};
+  for(int i=0;i<36;++i){
+    candidate=wheelSnap(p,std::max(0.0,at+direction*high));
+    if(advances(candidate))break;
+    if(direction<0&&high>=at)return 0.0;
+    high*=2.0;
+  }
+  if(!advances(candidate))return at;
+  for(int i=0;i<28;++i){
+    double mid=(low+high)*0.5;
+    double snapped=wheelSnap(p,std::max(0.0,at+direction*mid));
+    if(advances(snapped)){high=mid;candidate=snapped;}else low=mid;
+  }
+  return candidate;
+}
+static bool wheelItemMode(WheelMode m){
+  return m==WheelMode::Move||m==WheelMode::Volume||m==WheelMode::FadeIn||m==WheelMode::FadeOut||m==WheelMode::TrimHead||m==WheelMode::TrimTail;
+}
+static void applyWheelItems(WheelMode mode,int steps){
+  auto* p=wheelProject();
+  if(!p||!steps||!stoppedForJog()||!wheelItemValue)return;
+  auto items=wheelItems(p);if(items.empty())return;
+  const bool snap=apiJogToggle&&apiJogToggle(JogSnapAction)==1;
+  // Native nudge handles source offsets, stretch, and host edit semantics.
+  if(mode==WheelMode::Move||mode==WheelMode::TrimHead||mode==WheelMode::TrimTail){
+    if(!wheelNudge)return;
+    // Do not partially move an explicitly selected set containing locked items.
+    for(auto* item:items)if(wheelLocked(item))return;
+    const int what=mode==WheelMode::Move?0:mode==WheelMode::TrimHead?1:3;
+    JogRefreshScope refresh;
+    beginWheelUndo(p,mode);
+    wheelNudge(p,snap?2:0,what,snap?2:19,std::abs(steps)*(snap?1.0:2.0),steps<0,0);
+    if(apiJogUpdateArrange)apiJogUpdateArrange();
+    return;
+  }
+  if(!wheelSetItemValue)return;
+  const bool gain=mode==WheelMode::Volume,head=mode==WheelMode::FadeIn;
+  const double zoom=apiJogZoom?apiJogZoom():0.0;
+  if(!gain&&(!std::isfinite(zoom)||zoom<=0.0))return;
+  const char* key=gain?"D_VOL":head?"D_FADEINLEN":"D_FADEOUTLEN";
+  bool changed=false;
+  {JogRefreshScope refresh;
+   for(auto* item:items){
+     if(wheelLocked(item))continue;
+     double old=wheelItemValue(item,key),next=old;
+     if(gain){
+       // Preserve relative gain, including items starting at digital silence.
+       double db=20.0*std::log10(std::max(old,0.001));
+       db=std::clamp(db+steps*(selectionShift()?0.1:0.5),-60.0,24.0);
+       next=std::pow(10.0,db/20.0);
+     }else{
+       const double a=wheelItemValue(item,"D_POSITION"),len=wheelItemValue(item,"D_LENGTH");
+       if(len<=0.0)continue;
+       // A clockwise turn moves the fade endpoint to the right (fade-out shortens).
+       double edge=head?a+old:a+len-old;
+       const int direction=steps>0?1:-1;
+       if(snap&&wheelSnap){for(int i=0;i<std::abs(steps);++i)edge=std::clamp(adjacentWheelGrid(p,edge,direction,2.0/zoom),a,a+len);}
+       else edge=std::clamp(edge+steps*2.0/zoom,a,a+len);
+       next=std::clamp(head?edge-a:a+len-edge,0.0,len);
+     }
+     if(std::abs(next-old)<=1e-10)continue;
+     if(!changed)beginWheelUndo(p,mode);
+     if(wheelSetItemValue(item,key,next))changed=true;
+   }}
+  if(changed&&apiJogUpdateArrange)apiJogUpdateArrange();
 }
 static CreateMIDIInput_t apiCreateMIDIInput{};
 static CreateMIDIOutput_t apiCreateMIDIOutput{};
@@ -673,8 +899,17 @@ static void readMidiSettings(){
   }
 }
 static bool stationaryCommandHook(int command,int){
+  if(!g_wheelInternal)finishWheelUndo();
   for(const auto& a:g_wheelActions)if(a.registered&&a.command==command){
-    if(a.quick)toggleQuickZoom();else setWheelMode(a.mode);
+    if(a.quick)toggleQuickZoom();
+    else switch(a.mode){
+      case WheelMode::ObjectSelect:setWheelSelectionTool(false);break;
+      case WheelMode::RangeSelect:setWheelSelectionTool(true);break;
+      case WheelMode::AutoSelect:toggleWheelAutoSelect();break;
+      case WheelMode::Split:splitWheelObjects();break;
+      case WheelMode::Select:activateWheelSelect();break;
+      default:setWheelMode(a.mode);break;
+    }
     return true;
   }
   if(!g_stationaryAction||command!=g_stationaryAction)return false;
@@ -686,11 +921,16 @@ static bool stationaryCommandHook(int command,int){
 }
 static int stationaryToggleHook(int command){
   for(const auto& a:g_wheelActions)if(a.registered&&a.command==command)
-    return (a.quick?quickZoomActive():g_wheelMode==a.mode)?1:0;
+    return a.quick?(quickZoomActive()?1:0):
+      a.mode==WheelMode::ObjectSelect?(!g_wheelRangeTool?1:0):
+      a.mode==WheelMode::RangeSelect?(g_wheelRangeTool?1:0):
+      a.mode==WheelMode::AutoSelect?(g_wheelAutoSelect?1:0):
+      a.mode==WheelMode::Split?-1:(g_wheelMode==a.mode?1:0);
   return g_stationaryAction&&command==g_stationaryAction?(g_stationaryCursor?1:0):-1;
 }
 static void unregisterStationaryAction(){
   if(!g_host)return;
+  finishWheelUndo();finishWheelRange();
   if(g_stationaryToggleHook)g_host->Register("-toggleaction",(void*)stationaryToggleHook);
   if(g_stationaryHook)g_host->Register("-hookcommand",(void*)stationaryCommandHook);
   if(g_stationaryAccel)g_host->Register("-gaccel",&g_stationaryRegistration);
@@ -4772,6 +5012,18 @@ class ILP2Surface final:public IReaperControlSurface{
     if(jogZoomHeld)jogZoomUsed=true;
     if(g_wheelMode==WheelMode::Zoom){applyZoomBatch(ticks);return;}
     if(g_wheelMode==WheelMode::Scroll){applyScrollBatch(ticks);return;}
+    if(g_wheelMode==WheelMode::Shuttle){
+      if(apiScrubAmt&&apiPlayState&&(apiPlayState()&4)==0)
+        for(const auto& t:ticks)apiScrubAmt((double)std::clamp(t.delta,-8,8));
+      return;
+    }
+    if(wheelItemMode(g_wheelMode)){
+      int steps=0;for(const auto& t:ticks)steps+=std::clamp(t.delta,-8,8);
+      // Deliberately use precise non-accelerated steps for destructive edits.
+      struct Internal {Internal(){g_wheelInternal=true;}~Internal(){g_wheelInternal=false;}} internal;
+      applyWheelItems(g_wheelMode,std::clamp(steps,-32,32));return;
+    }
+    if(g_wheelMode==WheelMode::Select&&!stoppedForJog())return;
     // Do not replace native transport/scrub behavior while playing, paused or recording.
     if(!stoppedForJog()||!apiJogCursor||!apiJogLocate||!apiJogZoom||!apiJogToggle||!apiJogCommand){
       resetJogAcceleration();
@@ -4830,6 +5082,8 @@ class ILP2Surface final:public IReaperControlSurface{
       if(moved)centerJogView(after,end-start);
     }
     if(moved&&apiJogUpdateArrange)apiJogUpdateArrange();
+    if(moved&&g_wheelMode==WheelMode::Select&&g_wheelRangeTool)updateWheelRange(apiJogCursor(nullptr));
+    else if(moved&&(g_wheelMode==WheelMode::Select||(g_wheelMode==WheelMode::Jog&&g_wheelAutoSelect)))selectWheelObjects();
   }
   char configString[80]{};
   static std::string field(const std::string& text){
@@ -5506,6 +5760,7 @@ public:
     MasterMFD::open();
   }
   ~ILP2Surface() override{
+    finishWheelUndo();finishWheelRange();
     g_surfaceControl=nullptr;g_surfaceControlContext=nullptr;g_selectedChannelView=false;
     reportPerf(true);g_folderCollapse.clear();
     g_flip=false;g_altLatched=false;closeChannelSettings();g_primarySelection.set(nullptr);g_selectionAnchor.set(nullptr);g_surfaceSelectionBusy=false;
@@ -5559,6 +5814,10 @@ public:
   }
   void Run() override{
     reportPerf();PerfScope total(PerfRun);
+    if(g_wheelUndoProject&&(wheelProject()!=g_wheelUndoProject||!stoppedForJog()||
+        GetTickCount64()-g_wheelUndoAt>250||(GetAsyncKeyState(VK_LBUTTON)&0x8000)||
+        (GetAsyncKeyState(VK_RBUTTON)&0x8000)))finishWheelUndo();
+    if(g_wheelRangeActive&&wheelProject()!=g_rangeProject){finishWheelRange();setWheelMode(WheelMode::Jog);}
     const bool keyboardAltBefore=g_keyboardMods.alt;
     const bool keyboardChanged=updateKeyboardModifiers();
     const bool keyboardAltPressed=!keyboardAltBefore&&g_keyboardMods.alt;
@@ -5578,7 +5837,7 @@ public:
       if(!items)continue;
       int pos=0;
       for(MIDI_event_t *event=items->EnumItems(&pos);event;event=items->EnumItems(&pos))
-        {midiActivity=true;process(i,event);}
+        {midiActivity=true;finishWheelUndo();process(i,event);}
     }
     if(transportInput){
       transportInput->SwapBufs(GetTickCount());
@@ -5593,7 +5852,7 @@ public:
           if(delta){
             if(!jog.empty()&&((delta>0)!=(jog.back().delta>0)))flushJog();
             jog.push_back({delta,event->frame_offset});
-          }else{flushJog();processTransport(event);}
+          }else{flushJog();finishWheelUndo();processTransport(event);}
         }
         flushJog();
       }
@@ -5760,6 +6019,17 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
   apiJogUpdateArrange=(decltype(apiJogUpdateArrange))load("UpdateArrange");
   apiJogRefreshToolbar=(decltype(apiJogRefreshToolbar))load("RefreshToolbar");
   apiWheelProject=(decltype(apiWheelProject))load("EnumProjects");
+  wheelSelectedCount=(decltype(wheelSelectedCount))load("CountSelectedMediaItems");
+  wheelSelectedItem=(decltype(wheelSelectedItem))load("GetSelectedMediaItem");
+  wheelTrackItemCount=(decltype(wheelTrackItemCount))load("CountTrackMediaItems");
+  wheelTrackItem=(decltype(wheelTrackItem))load("GetTrackMediaItem");
+  wheelItemValue=(decltype(wheelItemValue))load("GetMediaItemInfo_Value");
+  wheelSetItemValue=(decltype(wheelSetItemValue))load("SetMediaItemInfo_Value");
+  wheelSetItemSelected=(decltype(wheelSetItemSelected))load("SetMediaItemSelected");
+  wheelSplitItem=(decltype(wheelSplitItem))load("SplitMediaItem");
+  wheelNudge=(decltype(wheelNudge))load("ApplyNudge");
+  wheelSnap=(decltype(wheelSnap))load("SnapToGrid");
+  wheelTrackInfo=(decltype(wheelTrackInfo))load("GetSetMediaTrackInfo");
   readMidiSettings();
   apiGetTrackUIPeak=(GetTrackUIPeak_t)load("Track_GetPeakInfo");
 
