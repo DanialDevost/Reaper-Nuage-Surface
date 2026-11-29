@@ -1445,6 +1445,9 @@ static void resolveFill(){
 static void close(){if(window){if(docked&&dockRemove)dockRemove(window);docked=false;DestroyWindow(window);window=nullptr;}}
 static void execute(int i){
  if(i==0)return;
+ // Preview is strictly a native global mode selection. No envelope,
+ // latch, suspension, or action-discovery operation belongs here.
+ if(i==5){if(setMode)setMode(6);return;}
  ensureNativeActions();
  if(i==42){if(setMode){previewSuspended=false;punchOnPlay=false;setMode(0);refreshAutoActions();}}
  else if(i==41){const int id=touchAssistCommand();if(id>0&&apiJogCommand){apiJogCommand(id,0);fillStatus=touchAssistState()==1?"Touch Assist enabled":"Touch Assist disabled";}else fillStatus="Touch Assist: SWS action unavailable";refreshAutoActions();}
@@ -1456,7 +1459,7 @@ static void execute(int i){
   if(!fillCmd[j])fillStatus="Native Fill action unavailable";
   else runFill(j);
  }
- else if(getMode&&setMode){int mode=actions[i].mode;previewSuspended=false;punchOnPlay=false;setMode(i==5?6:getMode()==mode?-1:mode);
+ else if(getMode&&setMode){int mode=actions[i].mode;previewSuspended=false;punchOnPlay=false;setMode(getMode()==mode?-1:mode);
  for(auto& a:actions)if(a.cmd&&apiJogRefreshToolbar)apiJogRefreshToolbar(a.cmd);}
  if(window)InvalidateRect(window,nullptr,FALSE);
 }
