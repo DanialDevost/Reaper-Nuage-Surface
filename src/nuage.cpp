@@ -190,6 +190,9 @@ static void releaseFrameBuffer(int panel){
   g_lastFullPaint[panel]=0;g_livePaintPending[panel]=false;
 }
 static int g_bank = 0;  // zero-based first strip in common 16-channel bank
+static bool g_selectedChannelView=false;
+static void* g_surfaceControlContext=nullptr;
+static void (*g_surfaceControl)(void*,int)=nullptr;
 enum NuageRack {RackRouting,RackPre,RackInserts,RackEQ,RackStrip,RackSends,RackCues,RackVCA,RackCount};
 struct UnitFocus {bool active=false;int rack=-1,page=0;MediaTrack* track=nullptr;std::string guid;};
 static UnitFocus g_unitFocus[2];
@@ -262,6 +265,25 @@ struct KnobsetInfo {int* page;int count,selector;};
 // PRE and DYN have two possible entry chords; do not force their LEDs
 // onto a different button when ALT is released.
 static int g_assignmentSelector=0x2A;
+// Shared physical and touchscreen assignment path.
+static void assignSurfaceRack(int rack,int selector){
+  g_routingMode=rack==RackRouting;g_vcaMode=rack==RackVCA;
+  g_insertMode=rack==RackInserts;g_stripMode=rack==RackStrip;
+  g_auxMode=rack==RackSends||rack==RackCues;g_cueMode=rack==RackCues;
+  g_filterMode=rack==RackPre;g_eqMode=rack==RackEQ;g_panMode=rack<0;
+  g_rackPreviewMode=false;
+  g_assignmentSelector=selector;
+  if(rack==RackRouting)g_routingPage=0;
+  else if(rack==RackVCA)g_vcaPage=0;
+  else if(rack==RackInserts)g_insertPage=0;
+  else if(rack==RackStrip)g_stripPage=0;
+  else if(g_auxMode)g_auxPage=0;
+  else if(rack==RackPre)g_prePage=0;
+  else if(rack==RackEQ)g_eqPage=0;
+  else g_panPage=0;
+  if(unitFocused(g_focusOwner)){auto& f=g_unitFocus[g_focusOwner];f.rack=rack;f.page=0;}
+  openNuageRack(rack);
+}
 static int currentInlineRack(){
   return g_routingMode?RackRouting:g_vcaMode?RackVCA:g_insertMode?RackInserts:g_stripMode?RackStrip:g_auxMode?(g_cueMode?RackCues:RackSends):g_filterMode?RackPre:g_eqMode?RackEQ:-1;
 }
@@ -284,8 +306,7 @@ static KnobsetInfo activeKnobset(int unit=-1){
 }
 // Page commands, like knobset selectors, are surface-global. Inline and
 // focused layouts have different page counts, so validate them separately.
-static bool selectKnobsetPage(int key){
-  const int page=key+(isShiftHeld()?8:0);
+static bool selectKnobsetAbsolutePage(int page){
   bool handled=false;
   auto select=[&](KnobsetInfo k){
     if(k.page&&page>=0&&page<k.count){*k.page=page;handled=true;}
@@ -295,6 +316,7 @@ static bool selectKnobsetPage(int key){
   if(handled)redrawNuageRacks();
   return handled;
 }
+static bool selectKnobsetPage(int key){return selectKnobsetAbsolutePage(key+(isShiftHeld()?8:0));}
 static bool stepKnobsetPage(int delta){
   bool handled=false;
   auto step=[&](KnobsetInfo k){
@@ -805,6 +827,7 @@ static bool refreshMixerTracks(bool force=false){
          (!folder&&!inside&&showTop)||
          (inside&&showInside)||
          (receives&&showReceives)))continue;
+    if(g_selectedChannelView&&apiGetVal(tr,"I_SELECTED")<.5)continue;
     int category=2;
     if(folder&&(flags&4))category=0;
     else if(receives&&(flags&16))category=1;
@@ -815,7 +838,7 @@ static bool refreshMixerTracks(bool force=false){
     [](const Candidate& a,const Candidate& b){return a.category<b.category;});
   std::vector<MediaTrack*> ordered;
   ordered.reserve(candidates.size()+1);
-  const bool master=masterShownInMixer();
+  const bool master=masterShownInMixer()&&(!g_selectedChannelView||(apiGetVal&&apiGetMasterTrack&&apiGetVal(apiGetMasterTrack(nullptr),"I_SELECTED")>.5));
   const bool right=master&&masterOnRight();
   if(master&&!right)ordered.push_back(apiGetMasterTrack(nullptr));
   for(const auto& item:candidates)ordered.push_back(item.track);
@@ -3802,7 +3825,13 @@ static int bw=0,bh=0;
 struct Cell {int x,y,w,h;std::string name,value;int action;bool on;COLORREF color;};
 static std::vector<Cell> cells;
 static std::string fingerprint;
-static const char* pages[]={"CHANNEL","TRACK LIST","AUTOMATION","CTRL ROOM","TRANSPORT","EDIT","USER","CUES","MON SOURCE","COMM","SETUP"};
+static const char* pages[]={"CHANNEL","TRACK LIST","AUTOMATION","CTRL ROOM","TRANSPORT","EDIT","USER","CUES","MON SOURCE","COMM","FADER"};
+// Dedicated action range for the virtual Nuage Fader controls.
+static constexpr int FaderBase=2000;
+static bool upperPages=false,storeBank=false;
+static std::array<SelectionIdentity,4> bankMemory{};
+static bool faderAction(int a){return a>=FaderBase&&a<FaderBase+100;}
+
 static std::string time(double pos,int mode=0){char b[96]{};if(fmt)fmt(pos,b,sizeof(b),mode);else std::snprintf(b,sizeof(b),"%.3f",pos);return b;}
 static std::string num(double v,int decimals=1){char b[48]{};std::snprintf(b,sizeof(b),"%.*f",decimals,v);return b;}
 static void add(int x,int y,int w,int h,std::string n,std::string v="",int a=0,bool on=false,COLORREF col=RGB(47,119,191)){
@@ -4262,10 +4291,55 @@ static void model(){
   for(int i=0;i<12;++i)add(8+(i%4)*198,76+(i/4)*76,194,72,"C"+std::to_string(i+1));
   add(8,310,784,32,"Talk Back Enable");for(int i=0;i<4;++i)add(8+i*105,348,100,38,"CUE "+std::to_string(i+1));add(678,348,114,38,"Talk Back");
  }else if(page==10){
-  add(8,76,784,32,"Surface Setup");
-  const char* n[]={"Knob","Slider","Fader","LCD","LED Low","LED High","OLED","LCD Brightness"};
-  for(int i=0;i<8;++i){add(5+i*99,117,96,230,n[i],"--");bottom(i,n[i],"--");}
-  add(8,352,784,36,"Hardware-specific settings not available");
+  add(8,42,390,33,"SECTION CONTROL","",200,sub==0);
+  add(402,42,390,33,"CHANNEL CONTROL","",201,sub==1);
+  const int unit=unitFocused(g_focusOwner)?g_focusOwner:-1;
+  const auto k=activeKnobset(unit);
+  const int rack=unitFocused(unit)?g_unitFocus[unit].rack:currentInlineRack();
+  const int count=surfaceTrackCount();
+  const bool ready=g_surfaceControl!=nullptr;
+  if(sub==0){
+   const int pg=k.page?*k.page:0;
+   for(int i=0;i<8;++i){
+    const int p=i+(upperPages?8:0);
+    add(10+i*98,84,94,47,std::to_string(p+1),"",ready&&p<k.count?FaderBase+p:0,p==pg&&p<k.count);
+   }
+   add(10,137,190,40,"PAGES 1 - 8","",FaderBase+16,!upperPages);
+   add(204,137,190,40,"PAGES 9 - 16","",k.count>8?FaderBase+17:0,upperPages&&k.count>8);
+   add(398,137,190,40,"PREVIOUS","",ready&&pg>0?FaderBase+18:0,pg>0);
+   add(592,137,198,40,"NEXT","",ready&&pg+1<k.count?FaderBase+19:0,pg+1<k.count);
+   const char* labels[]={"METER","VCA","PRE","ROUTING","PAN","SENDS","CUES","INSERT","DYN","EQ","QUICK CTRL","EDIT"};
+   const int racks[]={-99,RackVCA,RackPre,RackRouting,-1,RackSends,RackCues,RackInserts,RackStrip,RackEQ,-98,-97};
+   const COLORREF colors[]={rgb(100,112,120),rgb(133,171,191),rgb(47,191,47),rgb(133,171,191),rgb(191,47,47),rgb(47,119,191),rgb(47,191,167),rgb(47,191,191),rgb(191,95,47),rgb(35,140,35),rgb(100,112,120),rgb(133,171,191)};
+   for(int i=0;i<12;++i){
+    const bool available=ready&&i!=10;
+    const bool active=i==0?g_openRack<0&&!g_channelSettings:i==11?g_channelSettings:racks[i]==rack;
+    add(10+(i%4)*196,184+(i/4)*68,192,64,labels[i],i==10?"Not mapped":"",available?FaderBase+20+i:0,active,colors[i]);
+   }
+   bottom(0,"Knobset",rack<0?"PAN":rack==RackStrip?"DYN":rack==RackInserts?"INSERT":rack==RackSends?"SENDS":rack==RackCues?"CUES":rack==RackPre?"PRE":rack==RackRouting?"ROUTING":rack==RackVCA?"VCA":"EQ");
+   bottom(1,"Page",std::to_string(pg+1)+" / "+std::to_string(k.count));
+   bottom(6,"FLIP","",ready?FaderBase+32:0,g_flip);
+   bottom(7,"ALT LAYER","",ready?FaderBase+33:0,isAltHeld());
+  }else{
+   for(int i=0;i<4;++i){MediaTrack* mem=bankMemory[i].get();add(10+i*196,84,192,53,"MEMORY "+std::to_string(i+1),mem?trackName(mem,0):"Empty",ready?FaderBase+40+i:0,mem&&mem==trackAt(g_bank));}
+   add(10,142,190,40,"STORE","",FaderBase+44,storeBank);
+   add(204,142,190,40,"SELECTED CH","",ready?FaderBase+45:0,g_selectedChannelView);
+   add(398,142,190,40,"ALL CH","",ready?FaderBase+46:0,!g_selectedChannelView);
+   add(592,142,198,40,"EDIT","",ready?FaderBase+31:0,g_channelSettings);
+   add(10,190,780,36,"CHANNEL BANK",count?std::to_string(g_bank+1)+" - "+std::to_string(std::min(count,g_bank+16))+" / "+std::to_string(count):"No channels");
+   for(int i=0;i<16;++i){
+    MediaTrack* t=trackAt(g_bank+i);
+    add(10+(i%8)*98,231+(i/8)*46,94,43,t?trackName(t,g_bank+i):"--","",0,t&&trackIsSelected(t),t?channelTextColor(t):rgb(52,57,63));
+   }
+   add(10,328,190,60,"<< BANK","8 channels",ready&&g_bank>0?FaderBase+47:0,g_bank>0);
+   add(204,328,190,60,"< NUDGE","1 channel",ready&&g_bank>0?FaderBase+48:0,g_bank>0);
+   add(398,328,190,60,"NUDGE >","1 channel",ready&&g_bank+1<count?FaderBase+49:0,g_bank+1<count);
+   add(592,328,198,60,"BANK >>","8 channels",ready&&g_bank+1<count?FaderBase+50:0,g_bank+1<count);
+   bottom(0,"View",g_selectedChannelView?"SELECTED":"ALL");
+   bottom(1,"Bank start",count?std::to_string(g_bank+1):"--");
+   bottom(6,"First bank","",ready&&g_bank>0?FaderBase+51:0);
+   bottom(7,"Last bank","",ready&&g_bank+1<count?FaderBase+52:0);
+  }
  }
 }
 
@@ -4309,7 +4383,17 @@ static void refresh(bool force=false){
  if(force||sig!=fingerprint){fingerprint=std::move(sig);InvalidateRect(window,nullptr,FALSE);}
 }
 static void invoke(int a){
- if(a==91){ShowWindow(window,IsZoomed(window)?SW_RESTORE:SW_MAXIMIZE);}
+ if(page==10&&faderAction(a)){
+  const int op=a-FaderBase;
+  if(op==16||op==17)upperPages=op==17;
+  else if(op==44)storeBank=!storeBank;
+  else if(op>=40&&op<44){
+   auto& mem=bankMemory[op-40];
+   if(storeBank||isShiftHeld()){mem.set(trackAt(g_bank));storeBank=false;}
+   else if(MediaTrack* t=mem.get()){int i=mixerSelectionIndex(t);if(i>=0&&g_surfaceControl)g_surfaceControl(g_surfaceControlContext,10000+i);}
+  }else if(g_surfaceControl)g_surfaceControl(g_surfaceControlContext,op);
+ }
+ else if(a==91){ShowWindow(window,IsZoomed(window)?SW_RESTORE:SW_MAXIMIZE);}
  else if(a>=100&&a<111){page=a-100;sub=offset=processingPage=0;}
  else if(a>=200&&a<208){sub=a-200;if(page!=1)offset=0;processingPage=0;}
  else if(a>=240&&a<245){processingPage=a-240;}
@@ -5091,53 +5175,41 @@ class ILP2Surface final:public IReaperControlSurface{
     }
     if(down&&note>=0x28&&note<=0x31&&g_eqDrag.hwnd)finishEQDrag();
     if(down&&g_routeMenu.open&&((note>=0x28&&note<=0x31)))closeRouteMenu();
-    if(down&&note>=0x28&&note<=0x2D){g_stripMode=g_insertMode=g_vcaMode=false;}
-    if(note==0x28){ // MCU TRACK = Routing, ALT+TRACK = Pre preview
+    if(note>=0x28&&note<=0x2D){
       if(down){
-        g_routingMode=!isAltMomentary();g_rackPreviewMode=false;
-        g_panMode=g_eqMode=g_auxMode=false;g_filterMode=isAltMomentary();
-        g_routingPage=0;g_prePage=0;openNuageRack(g_routingMode?RackRouting:RackPre);
+        const bool alt=isAltMomentary();
+        const int rack=note==0x28?(alt?RackPre:RackRouting):note==0x29?(alt?RackCues:RackSends):note==0x2A?-1:note==0x2B?(alt?RackStrip:RackInserts):note==0x2C?(alt?RackPre:RackEQ):(alt?RackVCA:RackStrip);
+        assignSurfaceRack(rack,note);
       }
-    }else if(note==0x29){ // Standard MCU SEND / AUX assignment
-      if(down){g_routingMode=g_rackPreviewMode=false;g_panMode=false;g_eqMode=false;g_filterMode=false;
-        g_auxMode=true;g_cueMode=isAltMomentary();g_auxPage=0;openNuageRack(g_cueMode?RackCues:RackSends);}
-    }else if(note==0x2A){ // Standard MCU Pan/Surround assignment
-      if(down){g_routingMode=g_rackPreviewMode=false;g_panMode=true;g_eqMode=false;g_filterMode=false;g_auxMode=false;g_panPage=0;openNuageRack(-1);}
-    }else if(note==0x2B||note==0x2D){ // PLUG-IN = Inserts; INSTRUMENT/DYN = Strip; physical ALT+INSTRUMENT = VCA
-      if(down){
-        g_routingMode=false;g_rackPreviewMode=true;
-        g_panMode=g_eqMode=g_filterMode=g_auxMode=false;
-        g_previewRack=note==0x2B?(isAltMomentary()?RackStrip:RackInserts):(isAltMomentary()?RackVCA:RackStrip);
-        if(g_previewRack==RackStrip){g_stripMode=true;g_stripPage=0;g_rackPreviewMode=false;}
-        if(g_previewRack==RackVCA){g_vcaMode=true;g_vcaPage=0;g_rackPreviewMode=false;}
-        if(g_previewRack==RackInserts){g_insertMode=true;g_insertPage=0;g_rackPreviewMode=false;}
-        openNuageRack(g_previewRack);
-      }
-    }else if(note==0x2C){ // Standard MCU EQ assignment
-      if(down){g_routingMode=g_rackPreviewMode=false;g_panMode=false;g_eqMode=true;g_filterMode=isAltMomentary();g_auxMode=false;g_eqPage=0;g_prePage=0;
-        openNuageRack(g_filterMode?RackPre:RackEQ);}
-    }else if(note==0x30||note==0x31){ // Shared knobset page navigation
-      if(down){
-        const int delta=note==0x30?-1:1;
-        if(!stepKnobsetPage(delta)&&!g_rackPreviewMode)bankBy(delta);
-      }
-    }else if(note==0x2E||note==0x2F){ // Bank 8 tracks; momentary ALT nudges one.
-      if(down){
-        const int step=isAltMomentary()?1:8;
-        bankBy(note==0x2E?-step:step);
-      }
+    }else if(note==0x30||note==0x31){
+      if(down){const int delta=note==0x30?-1:1;if(!stepKnobsetPage(delta)&&!g_rackPreviewMode)bankBy(delta);}
+    }else if(note==0x2E||note==0x2F){
+      if(down){const int step=isAltMomentary()?1:8;bankBy(note==0x2E?-step:step);}
     }else return false;
-    // Assignment buttons are global, including their ALT choices.
-    if(down&&note>=0x28&&note<=0x2D){
-      g_assignmentSelector=note;
-      if(unitFocused(g_focusOwner)){
-        auto& focus=g_unitFocus[g_focusOwner];
-        focus.rack=currentInlineRack();
-        focus.page=0;
-      }
-    }
     if(down)for(HWND w:g_windows)if(w)InvalidateRect(w,nullptr,FALSE);
     return true;
+  }
+  void virtualFaderControl(int op){
+    finishEQDrag();closeRouteMenu();markAltUsed();
+    if(op>=10000){bankBy(op-10000-g_bank);return;}
+    if(op>=0&&op<16)selectKnobsetAbsolutePage(op);
+    else if(op==18||op==19)stepKnobsetPage(op==18?-1:1);
+    else if(op==20){openNuageRack(-1);}
+    else if(op>=21&&op<=29){
+      const int racks[]={RackVCA,RackPre,RackRouting,-1,RackSends,RackCues,RackInserts,RackStrip,RackEQ};
+      const int notes[]={0x2D,0x28,0x28,0x2A,0x29,0x29,0x2B,0x2D,0x2C};
+      assignSurfaceRack(racks[op-21],notes[op-21]);
+    }else if(op==31){resetSelectDoublePress();toggleChannelFocus();}
+    else if(op==32){
+      g_flip=!g_flip;
+      for(auto& u:units)for(int i=0;i<8;++i){u.lastFader[i]=-1;u.altTouchUnity[i]=false;u.blockedTouch[i]=u.touched[i];u.flipTouch[i]=FlipBinding{};}
+    }else if(op==33)g_altLatched=!g_altLatched;
+    else if(op==45||op==46){g_selectedChannelView=op==45;bankBy(-g_bank);}
+    else if(op>=47&&op<=52){
+      const int step=op==47?-8:op==48?-1:op==49?1:op==50?8:op==51?-g_bank:std::max(0,surfaceTrackCount()-16)-g_bank;
+      bankBy(step);
+    }
+    sync();syncTransport();redrawNuageRacks();
   }
   void selectStrip(int unit,int strip){
     const int target=g_bank+unit*8+strip;
@@ -5376,9 +5448,11 @@ public:
     refreshMixerTracks(true);
     ensureWindows();for(HWND w:g_windows)if(w)
       ShowWindow(w,IsZoomed(w)?SW_SHOWMAXIMIZED:SW_SHOWNORMAL);
+    g_surfaceControlContext=this;g_surfaceControl=[](void* ctx,int op){static_cast<ILP2Surface*>(ctx)->virtualFaderControl(op);};
     MasterMFD::open();
   }
   ~ILP2Surface() override{
+    g_surfaceControl=nullptr;g_surfaceControlContext=nullptr;g_selectedChannelView=false;
     reportPerf(true);g_folderCollapse.clear();
     g_flip=false;g_altLatched=false;closeChannelSettings();g_primarySelection.set(nullptr);g_selectionAnchor.set(nullptr);g_surfaceSelectionBusy=false;
     g_keyboardMods=KeyboardModifiers{};
@@ -5478,6 +5552,7 @@ public:
         applyAltTouchUnity(u,strip);
     if(g_routeMenu.open&&!routeMenuValid())closeRouteMenu();
     if(refreshMixerTracks()){
+      g_bank=std::clamp(g_bank,0,std::max(0,surfaceTrackCount()-1));
       resetSelectDoublePress();
       midiActivity=true;
       if(g_routeMenu.open&&!routeMenuValid())closeRouteMenu();
