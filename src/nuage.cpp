@@ -1073,6 +1073,12 @@ static std::vector<QTarget> qTargets(MediaTrack* t,const char* prop){
  }
  return v;
 }
+// Structural edits snapshot the same project-wide selection as mixer edits.
+static std::vector<MediaTrack*> qStructuralTargets(MediaTrack* t){
+  std::vector<MediaTrack*> tracks;
+  for(const auto& x:qTargets(t,"I_SELECTED"))tracks.push_back(x.track);
+  return tracks;
+}
 static void qMixer(MediaTrack* t,const char* prop,double value,int kind){
  if(!t||!apiGetVal)return;
  const double old=apiGetVal(t,prop);
@@ -3407,32 +3413,65 @@ static void openInsertMenu(int panel,int strip,int slot,bool replace=false){
   }
   g_routeMenu=std::move(m);redrawNuageRacks();
 }
-static void addInsert(MediaTrack* tr,int slot,const std::string& name){
-  if(!routeValid(tr)||!apiFXCount||!apiFXAdd||!apiFXDelete||name.empty()||insertFX(tr,slot)>=0)return;
+static bool insertProtected(MediaTrack* tr,int fx){
+  return fx>=0&&(fx==channelStripFX(tr)||fx==surroundPanFX(tr));
+}
+static bool addInsertOne(MediaTrack* tr,int slot,const std::string& name){
+  if(!routeValid(tr)||!apiFXCount||!apiFXAdd||!apiFXDelete||name.empty()||insertFX(tr,slot)>=0)return false;
+  const int pan=surroundPanFX(tr);
+  if(pan>=0&&insertSlot(tr,pan)<slot){routeNotice("Insert must precede the surround panner");return false;}
   const int n=apiFXCount(tr);int pos=n;
   for(int i=0;i<n;++i)if(insertSlot(tr,i)>slot){pos=i;break;}
   // Do not permit a sparse add on hosts lacking native slot hint support.
-  if(pos!=slot&&!apiFXSetConfig){routeNotice("Indexed FX slots unavailable");return;}
-  if(apiUndoBegin&&apiUndoEnd)apiUndoBegin(nullptr);
+  if(pos!=slot&&!apiFXSetConfig){routeNotice("Indexed FX slots unavailable");return false;}
   const int fx=apiFXAdd(tr,name.c_str(),false,-1000-pos);
-  if(fx>=0){
-    const std::string hint=std::to_string(slot);
-    if(apiFXSetConfig)apiFXSetConfig(tr,fx,"slot_hint",hint.c_str());
-    if(insertSlot(tr,fx)!=slot){apiFXDelete(tr,fx);routeNotice("Could not place FX in requested slot");}
-  }else routeNotice("Could not instantiate FX");
-  if(apiUndoBegin&&apiUndoEnd)apiUndoEnd(nullptr,"ReaNuage add insert",-1);
+  if(fx<0){routeNotice("Could not instantiate FX");return false;}
+  if(apiFXSetConfig)apiFXSetConfig(tr,fx,"slot_hint",std::to_string(slot).c_str());
+  if(insertSlot(tr,fx)!=slot){apiFXDelete(tr,fx);routeNotice("Could not place FX in requested slot");return false;}
+  return true;
+}
+static std::string insertIdentity(MediaTrack* tr,int fx){
+  if(fx<0)return {};
+  char b[2048]{};
+  if(apiFXNamedConfig&&apiFXNamedConfig(tr,fx,"fx_ident",b,sizeof(b))&&b[0])return std::string("id:")+b;
+  b[0]=0;
+  return apiFXGetName&&apiFXGetName(tr,fx,b,sizeof(b))&&b[0]?std::string("name:")+b:std::string{};
+}
+static void qStructuralNotice(const char* operation,int done,int skipped){
+  if(!skipped)return;
+  const auto message=std::string("Q-Link ")+operation+": "+std::to_string(done)+" applied, "+std::to_string(skipped)+" skipped";
+  routeNotice(message.c_str());
+}
+static void addInsert(MediaTrack* tr,int slot,const std::string& name){
+  if(!routeValid(tr))return;
+  const auto peers=qStructuralTargets(tr);
+  if(apiUndoBegin&&apiUndoEnd)apiUndoBegin(nullptr);
+  if(addInsertOne(tr,slot,name)){
+    int done=1,skipped=0;
+    const auto wanted=insertIdentity(tr,insertFX(tr,slot));
+    for(auto* t:peers){
+      if(!routeValid(t)){++skipped;continue;}
+      const int occupied=insertFX(t,slot);
+      if(occupied>=0){
+        // An identical existing instance already satisfies the assignment.
+        // Never replace another FX as a side effect of adding an insert.
+        if(!wanted.empty()&&insertIdentity(t,occupied)==wanted)++done;else ++skipped;
+      }else if(addInsertOne(t,slot,name))++done;else ++skipped;
+    }
+    qStructuralNotice("inserts",done,skipped);
+  }
+  if(apiUndoBegin&&apiUndoEnd)apiUndoEnd(nullptr,peers.empty()?"ReaNuage add insert":"ReaNuage Q-Link add inserts",-1);
   redrawNuageRacks();
 }
 // Instantiate first, then remove the old instance only when the new
 // instance is confirmed in the requested chain position. One undo block.
-static void replaceInsert(MediaTrack* tr,int slot,const std::string& name){
-  if(!routeValid(tr)||!apiFXCount||!apiFXAdd||!apiFXDelete||!apiFXGUID||name.empty())return;
+static bool replaceInsertOne(MediaTrack* tr,int slot,const std::string& name){
+  if(!routeValid(tr)||!apiFXCount||!apiFXAdd||!apiFXDelete||!apiFXGUID||name.empty())return false;
   const int old=insertFX(tr,slot),count=apiFXCount(tr);
-  if(old<0)return;
-  const GUID* oldId=apiFXGUID(tr,old);if(!oldId)return;
+  if(old<0||insertProtected(tr,old))return false;
+  const GUID* oldId=apiFXGUID(tr,old);if(!oldId)return false;
   const GUID oldGuid=*oldId;
   const bool enabled=!apiFXGetEnabled||apiFXGetEnabled(tr,old);
-  if(apiUndoBegin&&apiUndoEnd)apiUndoBegin(nullptr);
   const int added=apiFXAdd(tr,name.c_str(),false,-1000-old);
   bool success=false;
   if(added>=0&&apiFXCount(tr)==count+1){
@@ -3465,7 +3504,31 @@ static void replaceInsert(MediaTrack* tr,int slot,const std::string& name){
       }
     }
   }else routeNotice("Could not instantiate replacement FX");
-  if(apiUndoBegin&&apiUndoEnd)apiUndoEnd(nullptr,success?"ReaNuage replace insert":"ReaNuage replace insert attempt",-1);
+  return success;
+}
+static void replaceInsert(MediaTrack* tr,int slot,const std::string& name){
+  if(!routeValid(tr))return;
+  const int old=insertFX(tr,slot);
+  if(insertProtected(tr,old)){routeNotice("Channel Strip / Surround Panner is protected");return;}
+  const auto original=insertIdentity(tr,old);
+  const auto peers=qStructuralTargets(tr);
+  if(apiUndoBegin&&apiUndoEnd)apiUndoBegin(nullptr);
+  const bool success=replaceInsertOne(tr,slot,name);
+  if(success){
+    int done=1,skipped=0;
+    const auto wanted=insertIdentity(tr,insertFX(tr,slot));
+    for(auto* t:peers){
+      if(!routeValid(t)){++skipped;continue;}
+      const int fx=insertFX(t,slot);
+      if(fx<0){if(addInsertOne(t,slot,name))++done;else ++skipped;}
+      else if(insertProtected(t,fx)){++skipped;}
+      else if(!wanted.empty()&&insertIdentity(t,fx)==wanted){++done;}
+      else if(!original.empty()&&insertIdentity(t,fx)==original&&replaceInsertOne(t,slot,name)){++done;}
+      else ++skipped;
+    }
+    qStructuralNotice("inserts",done,skipped);
+  }
+  if(apiUndoBegin&&apiUndoEnd)apiUndoEnd(nullptr,peers.empty()?"ReaNuage replace insert":"ReaNuage Q-Link replace inserts",-1);
   redrawNuageRacks();
 }
 static int logicalRouteSlot(int rack,int slot){return rack==RackRouting?slot+7:rack==RackCues?slot+16:slot;}
@@ -3515,7 +3578,8 @@ static void moveRouteMenu(int ticks){
   g_routeMenu.selected=std::clamp(g_routeMenu.selected+ticks,0,(int)g_routeMenu.options.size()-1);
   redrawNuageRacks();
 }
-static bool setRouteDestination(MediaTrack* tr,int slot,MediaTrack* dest){
+static bool setRouteDestinationOne(MediaTrack* tr,int slot,MediaTrack* dest){
+  if(!routeValid(tr)||isSurfaceMaster(tr))return false;
   if(!apiCreateSend||!apiRemoveSend||!apiSetSendValue||!apiSendCount||
      apiSendCount(tr,0x10000001)!=0x10000000){
     routeNotice("Sparse send slots unavailable");return false;
@@ -3561,6 +3625,22 @@ static bool setRouteDestination(MediaTrack* tr,int slot,MediaTrack* dest){
   const int index=created-(oldNow>=0&&oldNow<created?1:0);
   if(!apiSetSendValue(tr,0,index,"B_MUTE",mute)){routeNotice("New send remains muted");return false;}
   return true;
+}
+// Caller owns the undo block. Preserve per-channel gain, pan and mode when
+// changing a destination; validate each route against the live graph.
+static bool setRouteDestination(MediaTrack* tr,int slot,MediaTrack* dest){
+  if(!routeValid(tr))return false;
+  const auto peers=qStructuralTargets(tr);
+  if(!setRouteDestinationOne(tr,slot,dest))return false;
+  int done=1,skipped=0;
+  for(auto* t:peers){
+    if(!routeValid(t)||t==dest||(dest&&routeWouldLoop(t,dest)&&nuageSendDest(t,nuageRouteSend(t,slot))!=dest)){
+      ++skipped;continue;
+    }
+    if(setRouteDestinationOne(t,slot,dest))++done;else ++skipped;
+  }
+  qStructuralNotice("routing",done,skipped);
+  return skipped==0;
 }
 static void confirmRouteMenu(){
   if(!routeMenuValid()){closeRouteMenu();return;}
@@ -5362,7 +5442,7 @@ static constexpr int PickerRows=10,PickerRowHeight=28,PickerHeight=348;
 static bool pickerOpen(){return picker.kind!=PickerKind::None;}
 static bool pickerAction(int a){return (a>=OutputPicker&&a<OutputPicker+8)||(a>=SendPicker&&a<SendPicker+8)||(a>=CuePicker&&a<CuePicker+4)||(a>=InsertPicker&&a<InsertPicker+16);}
 static void closePicker(){picker=PickerState{};if(window)InvalidateRect(window,nullptr,FALSE);}
-static bool protectedFX(MediaTrack* tr,int fx){return fx>=0&&(fx==channelStripFX(tr)||fx==surroundPanFX(tr));}
+static bool protectedFX(MediaTrack* tr,int fx){return insertProtected(tr,fx);}
 static std::string pickerRouteGUID(MediaTrack* tr,int slot){
  MediaTrack* dest=nuageSendDest(tr,nuageRouteSend(tr,slot));return routeValid(dest)?focusGuid(dest):std::string{};
 }
