@@ -1181,7 +1181,7 @@ static Action actions[]={
 static constexpr int count=sizeof(actions)/sizeof(actions[0]);
 static std::string names[count];
 static int fillCmd[4]{};
-static int suspendCmd=0,restoreCmd=0,clearLatchCmd=0;
+static int suspendCmd=0,saveClearCmd=0,restoreCmd=0,clearLatchCmd=0;
 static int presetSave[64]{},presetLoad[64]{},presetClear[64]{};
 static bool previewSuspended=false,punchOnPlay=false;
 static ReaProject* previewProject=nullptr;
@@ -1192,6 +1192,7 @@ static std::vector<int> occupiedPresets;
 static bool occupancyKnown=false;
 static int (*envUIState)(TrackEnvelope*)=nullptr;
 static int pendingFill=-1;
+static bool continuousFill=false;
 static ReaProject* fillProject=nullptr;
 static int fillMode=-999;
 static std::string fillStatus="Select a Fill function during an active write pass.";
@@ -1270,17 +1271,18 @@ static int activeWriters(){
  return n;
 }
 static ReaProject* currentFillProject(){return apiWheelProject?apiWheelProject(-1,nullptr,0):nullptr;}
-static void cancelFill(){pendingFill=-1;fillProject=nullptr;}
+static void cancelFill(){pendingFill=-1;continuousFill=false;fillProject=nullptr;}
 static void runFill(int j){
  if(j<0||j>=4||!fillCmd[j]||!apiJogCommand)return;
- cancelFill();apiJogCommand(fillCmd[j],0);
+ if(!continuousFill)cancelFill();apiJogCommand(fillCmd[j],0);
  fillStatus=std::string(actions[8+j].label)+": native action sent";
  if(window)InvalidateRect(window,nullptr,FALSE);
 }
 static void serviceFill(bool release){
  if(pendingFill<0)return;
- if(fillProject!=currentFillProject()||(getMode&&fillMode!=getMode())||(apiPlayState&&!(apiPlayState()&1)&&release==false)){cancelFill();fillStatus="Pending Fill cancelled";return;}
- if(release&&activeWriters()>0)runFill(pendingFill);
+ if(fillProject!=currentFillProject()){cancelFill();fillStatus="Pending Fill cancelled (project changed)";return;}
+ // Preview Fill is committed by Punch, not by releasing a control.
+ if(release&&(!getMode||getMode()!=6)&&activeWriters()>0)runFill(pendingFill);
 }
 static void refreshPresets(){
  occupiedPresets.clear();occupancyKnown=false;
@@ -1295,11 +1297,24 @@ static void refreshPresets(){
 static bool previewReady(){return getMode&&getMode()==6;}
 static bool punchPreview(){
  if(!previewReady()||previewSuspended){fillStatus="Enable Preview and resume before punching";return false;}
- if(!fillCmd[3]||!apiJogCommand){fillStatus="Native write-to-selection action not resolved";return false;}
- double a=0.,b=0.;if(timeRange)timeRange(nullptr,false,false,&a,&b,false);
- if(b<=a){fillStatus="Punch requires a time selection";return false;}
  if(activeWriters()==0){fillStatus="No previewed parameters to punch";return false;}
- apiJogCommand(fillCmd[3],0);fillStatus="Punch: native write to time selection sent";return true;
+ // An explicitly armed Fill is a range commit of the previewed values.
+ // No Fill: transfer the collected native latches into a live Latch pass.
+ if(pendingFill>=0&&fillProject!=currentFillProject())cancelFill();
+ if(pendingFill>=0){
+  int j=pendingFill;
+  if(!fillCmd[j]||!apiJogCommand){fillStatus="Native Fill action not resolved";return false;}
+  if(j==3){double a=0.,b=0.;if(timeRange)timeRange(nullptr,false,false,&a,&b,false);if(b<=a){fillStatus="Fill Loop requires a time selection";return false;}}
+  runFill(j);return true;
+ }
+ if(!apiPlayState||!(apiPlayState()&1)){fillStatus="Start playback, or arm a Fill before Punch";return false;}
+ if(!saveClearCmd||!restoreCmd||!apiJogCommand||!setMode){fillStatus="Native latch transfer actions unavailable";return false;}
+ apiJogCommand(saveClearCmd,0);
+ setMode(4);
+ apiJogCommand(restoreCmd,0);
+ fillStatus="Punch: transferred preview to live Auto-Latch";
+ for(auto& a:actions)if(a.cmd&&apiJogRefreshToolbar)apiJogRefreshToolbar(a.cmd);
+ return true;
 }
 static void previewCommand(int i){
  if(!previewReady()){fillStatus="Enable Preview first";return;}
@@ -1323,6 +1338,7 @@ static void resolveFill(){
  auto* section=apiTransportSection(0);if(!section)return;
  for(int i=0,miss=0;i<50000&&miss<128;++i){const char* name=nullptr;int id=apiTransportEnumAction(section,i,&name);if(id<=0||!name){++miss;continue;}miss=0;for(int j=0;j<4;++j)if(!strcmp(name,labels[j]))fillCmd[j]=id;
  if(!strcmp(name,"Automation: Save and clear all track envelope latches if any, otherwise restore saved latches"))suspendCmd=id;
+ if(!strcmp(name,"Automation: Save and clear all track envelope latches"))saveClearCmd=id;
  if(!strcmp(name,"Automation: Restore all saved track envelope latches"))restoreCmd=id;
  if(!strcmp(name,"Automation: Clear all track envelope latches"))clearLatchCmd=id;
  int slot=0,n=0;
@@ -1339,12 +1355,11 @@ static void execute(int i){
  else if(i>=8){
   int j=i-8;if(!fillCmd[j])resolveFill();
   if(!fillCmd[j])fillStatus="Native Fill action unavailable";
-  else if(pendingFill==j){cancelFill();fillStatus="Pending Fill cancelled";}
-  else if(activeWriters()!=0)runFill(j);
-  else if(apiPlayState&&(apiPlayState()&1)){pendingFill=j;fillProject=currentFillProject();fillMode=getMode?getMode():-999;fillStatus="Armed: release a writing QCon fader to Fill";}
-  else fillStatus="No actively-writing envelopes. Start a write pass first.";
+  else if(pendingFill==j&&continuousFill){cancelFill();fillStatus="Fill disabled";}
+  else if(pendingFill==j){continuousFill=true;fillStatus=std::string(actions[i].label)+": continuous Fill";}
+  else {pendingFill=j;continuousFill=false;fillProject=currentFillProject();fillMode=getMode?getMode():-999;fillStatus=std::string(actions[i].label)+": one-shot Fill armed";}
  }
- else if(getMode&&setMode){cancelFill();int mode=actions[i].mode;setMode(getMode()==mode?-1:mode);
+ else if(getMode&&setMode){int mode=actions[i].mode;setMode(getMode()==mode?-1:mode);
  for(auto& a:actions)if(a.cmd&&apiJogRefreshToolbar)apiJogRefreshToolbar(a.cmd);}
  if(window)InvalidateRect(window,nullptr,FALSE);
 }
@@ -1442,7 +1457,7 @@ static LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM w,LPARAM l){
  }
  rowButton(dc,logicalRect(16,72,123,22,width),"Join Now",false,false);
  rowButton(dc,logicalRect(16,94,123,22,width),"Auto Join",false,false);
- for(int i=8;i<12;++i)rowButton(dc,buttonRect(i,width),actions[i].label,pendingFill==i-8,fillCmd[i-8]!=0);
+ for(int i=8;i<12;++i){std::string label=actions[i].label;if(pendingFill==i-8&&continuousFill)label+=" [L]";rowButton(dc,buttonRect(i,width),label.c_str(),pendingFill==i-8,fillCmd[i-8]!=0);}
  rowButton(dc,logicalRect(142,160,122,22,width),"Gaps",false,false);
  rowButton(dc,buttonRect(5,width),"Preview",mode==6,true);
  rowButton(dc,buttonRect(36,width),"Suspend",previewSuspended,mode==6&&suspendCmd);
