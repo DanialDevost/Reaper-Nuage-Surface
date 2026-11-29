@@ -1103,7 +1103,23 @@ static Action actions[]={
  {"REANUAGE_SUSP_STRIP","Strip",204},
  {"REANUAGE_SUSP_SEND","Sends",205},
  {"REANUAGE_SUSP_INSERT","Inserts",206},
- {"REANUAGE_SUSP_ALL","All",207}
+ {"REANUAGE_SUSP_ALL","All",207},
+ {"REANUAGE_READ_VOL","Volume",300},
+ {"REANUAGE_READ_PAN","Pan",301},
+ {"REANUAGE_READ_MUTE","Mute",302},
+ {"REANUAGE_READ_EQ","EQ",303},
+ {"REANUAGE_READ_STRIP","Strip",304},
+ {"REANUAGE_READ_SEND","Sends",305},
+ {"REANUAGE_READ_INSERT","Inserts",306},
+ {"REANUAGE_READ_ALL","All",307},
+ {"REANUAGE_SHOW_VOL","Volume",400},
+ {"REANUAGE_SHOW_PAN","Pan",401},
+ {"REANUAGE_SHOW_MUTE","Mute",402},
+ {"REANUAGE_SHOW_EQ","EQ",403},
+ {"REANUAGE_SHOW_STRIP","Strip",404},
+ {"REANUAGE_SHOW_SEND","Sends",405},
+ {"REANUAGE_SHOW_INSERT","Inserts",406},
+ {"REANUAGE_SHOW_ALL","All",407}
 };
 static constexpr int count=sizeof(actions)/sizeof(actions[0]);
 static std::string names[count];
@@ -1120,7 +1136,11 @@ static TrackEnvelope* (*builtinEnv)(MediaTrack*,const char*)=nullptr;
 static double (*envInfo)(TrackEnvelope*,const char*)=nullptr;
 static bool (*envString)(TrackEnvelope*,const char*,char*,bool)=nullptr;
 static void (*adjustWindows)(bool)=nullptr;
-static bool hidden[8]{}, available[8]{};
+static bool hidden[3][8]{}, available[3][8]{};
+static const char* envelopeFields[]={"ARM","ACTIVE","VISIBLE"};
+// For ARM and ACTIVE use the native boolean envelope attributes via state chunks.
+static bool (*getEnvChunk)(TrackEnvelope*,char*,int,bool)=nullptr;
+static bool (*setEnvChunk)(TrackEnvelope*,const char*,bool)=nullptr;
 static std::vector<std::pair<TrackEnvelope*,int>> collect(){
  std::vector<std::pair<TrackEnvelope*,int>> result;
  if(!envCount||!envAt||!envString||!builtinEnv||!envInfo||!fxEnv)return result;
@@ -1144,18 +1164,31 @@ static std::vector<std::pair<TrackEnvelope*,int>> collect(){
  }
  return result;
 }
-static void refreshVisibility(){for(int i=0;i<8;++i){hidden[i]=true;available[i]=false;}
- for(auto& p:collect()){char v[16]{};if(!envString(p.first,"VISIBLE",v,false))continue;
-  available[p.second]=available[7]=true;if(v[0]=='1')hidden[p.second]=hidden[7]=false;}
- for(int i=0;i<8;++i)if(!available[i])hidden[i]=false;
+static bool envelopeFlag(TrackEnvelope* e,int group,bool& on,int desired=-1){
+ if(group==2){char v[16]{};if(!envString(e,"VISIBLE",v,false))return false;on=v[0]=='1';if(desired>=0){char set[2]={desired?'1':'0',0};return envString(e,"VISIBLE",set,true);}return true;}
+ if(!getEnvChunk||!setEnvChunk)return false;
+ // Envelope chunks can contain many points; never truncate a chunk to write it.
+ std::vector<char> buf(4096);while(!getEnvChunk(e,buf.data(),(int)buf.size(),false)){if(buf.size()>=64*1024*1024)return false;buf.resize(buf.size()*2);}
+ std::string chunk(buf.data());const char* key=group==0?"\nARM ":"\nACT ";size_t pos=chunk.find(key);if(pos==std::string::npos)return false;pos+=strlen(key);
+ if(pos>=chunk.size()||(chunk[pos]!='0'&&chunk[pos]!='1'))return false;
+ on=chunk[pos]=='1';if(desired<0||on==(desired!=0))return true;
+ chunk[pos]=desired?'1':'0';return setEnvChunk(e,chunk.c_str(),false);
 }
-static void visibility(int cat){
- refreshVisibility();if(!available[cat])return;
- bool show=hidden[cat];if(apiUndoBegin)apiUndoBegin(nullptr);
- for(auto& p:collect())if(cat==7||p.second==cat){char v[2]={show?'1':'0',0};envString(p.first,"VISIBLE",v,true);}
+static void refreshVisibility(){
+ for(int g=0;g<3;++g)for(int i=0;i<8;++i){hidden[g][i]=true;available[g][i]=false;}
+ for(auto& p:collect())for(int g=0;g<3;++g){bool on=false;if(!envelopeFlag(p.first,g,on))continue;
+  available[g][p.second]=available[g][7]=true;if(on)hidden[g][p.second]=hidden[g][7]=false;}
+ for(int g=0;g<3;++g)for(int i=0;i<8;++i)if(!available[g][i])hidden[g][i]=false;
+}
+static void visibility(int group,int cat){
+ refreshVisibility();if(!available[group][cat])return;
+ bool enable=hidden[group][cat];if(apiUndoBegin)apiUndoBegin(nullptr);
+ // Only the requested flag is changed; ACT, ARM and VIS remain separate.
+ for(auto& p:collect())if(cat==7||p.second==cat){bool on=false;envelopeFlag(p.first,group,on,enable?1:0);}
  if(adjustWindows)adjustWindows(false);if(apiJogUpdateArrange)apiJogUpdateArrange();
- if(apiUndoEnd)apiUndoEnd(nullptr,"ReaNuage: Change automation envelope visibility",-1);
+ if(apiUndoEnd)apiUndoEnd(nullptr,group==0?"ReaNuage: Suspend/resume automation write":group==1?"ReaNuage: Suspend/resume automation read":"ReaNuage: Change automation envelope visibility",-1);
  refreshVisibility();
+ for(auto& a:actions)if(a.cmd&&apiJogRefreshToolbar)apiJogRefreshToolbar(a.cmd);
 }
 static int activeWriters(){
  if(!envUIState||!envCount||!envAt)return -1;
@@ -1190,7 +1223,7 @@ static void resolveFill(){
 static void close(){if(window){if(docked&&dockRemove)dockRemove(window);docked=false;DestroyWindow(window);window=nullptr;}}
 static void execute(int i){
  if(i==0)return;
- if(i>=12){visibility(i-12);}
+ if(i>=12){visibility((i-12)/8,(i-12)%8);}
  else if(i>=8){
   int j=i-8;if(!fillCmd[j])resolveFill();
   if(!fillCmd[j])fillStatus="Native Fill action unavailable";
@@ -1203,7 +1236,7 @@ static void execute(int i){
  for(auto& a:actions)if(a.cmd&&apiJogRefreshToolbar)apiJogRefreshToolbar(a.cmd);}
  if(window)InvalidateRect(window,nullptr,FALSE);
 }
-static RECT buttonRect(int i,int width){int cols=i<8?3:4;int n=i<8?i-1:i<12?i-8:i-12;int col=n%cols,row=n/cols;int w=(std::max(width,160)-8*(cols+1))/cols;int y=(i<8?34:i<12?216:294)+row*38;return RECT{8+col*(w+8),y,8+col*(w+8)+w,y+32};}
+static RECT buttonRect(int i,int width){int cols=i<8?3:4;int n=i<8?i-1:i<12?i-8:(i-12)%8;int col=n%cols,row=n/cols;int w=(std::max(width,160)-8*(cols+1))/cols;int y=(i<8?34:i<12?216:294+((i-12)/8)*110)+row*38;return RECT{8+col*(w+8),y,8+col*(w+8)+w,y+32};}
 static void fill(HDC dc,RECT r,COLORREF c){HBRUSH b=CreateSolidBrush(c);FillRect(dc,&r,b);DeleteObject(b);}
 static LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM w,LPARAM l){
  switch(msg){
@@ -1214,20 +1247,20 @@ static LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM w,LPARAM l){
  case WM_LBUTTONUP:{RECT r;GetClientRect(h,&r);POINT pt{(short)LOWORD(l),(short)HIWORD(l)};for(int i=1;i<count;++i){RECT b=buttonRect(i,r.right);if(PtInRect(&b,pt)){execute(i);break;}}return 0;}
  case WM_PAINT:{PAINTSTRUCT ps;HDC dc=BeginPaint(h,&ps);RECT r;GetClientRect(h,&r);fill(dc,r,RGB(52,57,63));SetBkMode(dc,TRANSPARENT);SetTextColor(dc,RGB(230,233,236));SelectObject(dc,GetStockObject(DEFAULT_GUI_FONT));RECT title{8,4,r.right-8,29};DrawTextA(dc,"GLOBAL AUTOMATION",-1,&title,DT_LEFT|DT_VCENTER|DT_SINGLELINE);
  int mode=getMode?getMode():-999;
- for(int i=1;i<count;++i){RECT b=buttonRect(i,r.right);bool on=i>=12?hidden[i-12]:i>=8?pendingFill==i-8:mode==actions[i].mode;COLORREF c=on?(i==1?RGB(55,121,75):i==2?RGB(161,62,66):RGB(66,123,155)):RGB(69,75,82);fill(dc,b,c);SetTextColor(dc,(i>=12&&!available[i-12])||(i>=8&&i<12&&!fillCmd[i-8])?RGB(130,135,140):RGB(230,233,236));DrawTextA(dc,actions[i].label,-1,&b,DT_CENTER|DT_VCENTER|DT_SINGLELINE);}
- SetTextColor(dc,RGB(230,233,236));RECT f{8,188,r.right-8,214},v{8,266,r.right-8,292};DrawTextA(dc,fillStatus.c_str(),-1,&f,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);DrawTextA(dc,"SUSPEND WRITE / ENVELOPE VISIBILITY",-1,&v,DT_LEFT|DT_VCENTER|DT_SINGLELINE);RECT status{8,154,r.right-8,180};DrawTextA(dc,mode==-1?"Individual track automation modes":"Global override active",-1,&status,DT_LEFT|DT_SINGLELINE|DT_VCENTER);EndPaint(h,&ps);return 0;}
+ for(int i=1;i<count;++i){RECT b=buttonRect(i,r.right);bool on=i>=12?hidden[(i-12)/8][(i-12)%8]:i>=8?pendingFill==i-8:mode==actions[i].mode;COLORREF c=on?(i==1?RGB(55,121,75):i==2?RGB(161,62,66):RGB(66,123,155)):RGB(69,75,82);fill(dc,b,c);SetTextColor(dc,(i>=12&&!available[(i-12)/8][(i-12)%8])||(i>=8&&i<12&&!fillCmd[i-8])?RGB(130,135,140):RGB(230,233,236));DrawTextA(dc,actions[i].label,-1,&b,DT_CENTER|DT_VCENTER|DT_SINGLELINE);}
+ SetTextColor(dc,RGB(230,233,236));RECT f{8,188,r.right-8,214},v{8,266,r.right-8,292};DrawTextA(dc,fillStatus.c_str(),-1,&f,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);DrawTextA(dc,"SUSPEND WRITE",-1,&v,DT_LEFT|DT_VCENTER|DT_SINGLELINE);RECT rd{8,376,r.right-8,402},sh{8,486,r.right-8,512};DrawTextA(dc,"SUSPEND READ",-1,&rd,DT_LEFT|DT_VCENTER|DT_SINGLELINE);DrawTextA(dc,"SHOW / HIDE ENVELOPES",-1,&sh,DT_LEFT|DT_VCENTER|DT_SINGLELINE);RECT status{8,154,r.right-8,180};DrawTextA(dc,mode==-1?"Individual track automation modes":"Global override active",-1,&status,DT_LEFT|DT_SINGLELINE|DT_VCENTER);EndPaint(h,&ps);return 0;}
  }
  return DefWindowProcA(h,msg,w,l);
 }
 static void show(){if(window){close();return;}WNDCLASSA wc{};wc.lpfnWndProc=proc;wc.hInstance=g_dll;wc.lpszClassName="ReaNuageAutomationPanel";wc.hCursor=LoadCursor(nullptr,IDC_ARROW);RegisterClassA(&wc);
- window=CreateWindowExA(WS_EX_TOOLWINDOW,wc.lpszClassName,"ReaNuage Automation Panel",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_THICKFRAME, CW_USEDEFAULT,CW_USEDEFAULT,440,430,g_host->hwnd_main,nullptr,g_dll,nullptr);
+ window=CreateWindowExA(WS_EX_TOOLWINDOW,wc.lpszClassName,"ReaNuage Automation Panel",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_THICKFRAME, CW_USEDEFAULT,CW_USEDEFAULT,440,650,g_host->hwnd_main,nullptr,g_dll,nullptr);
  if(window){refreshVisibility();if(dockAdd&&dockRemove){dockAdd(window,"Automation Panel",-1,true);docked=true;}ShowWindow(window,SW_SHOW);SetTimer(window,1,150,nullptr);}
 }
 static bool command(int cmd){for(int i=0;i<count;++i)if(actions[i].registered&&actions[i].cmd==cmd){if(i==0)show();else execute(i);return true;}return false;}
-static int state(int cmd){for(int i=0;i<count;++i)if(actions[i].registered&&actions[i].cmd==cmd)return i==0?(window!=nullptr):i>=12?(int)hidden[i-12]:i>=8?(pendingFill==i-8?1:0):(getMode&&getMode()==actions[i].mode);return -1;}
+static int state(int cmd){for(int i=0;i<count;++i)if(actions[i].registered&&actions[i].cmd==cmd)return i==0?(window!=nullptr):i>=12?(int)hidden[(i-12)/8][(i-12)%8]:i>=8?(pendingFill==i-8?1:0):(getMode&&getMode()==actions[i].mode);return -1;}
 static void init(){getMode=(decltype(getMode))g_host->GetFunc("GetGlobalAutomationOverride");setMode=(decltype(setMode))g_host->GetFunc("SetGlobalAutomationOverride");dockAdd=(decltype(dockAdd))g_host->GetFunc("DockWindowAdd");dockRemove=(decltype(dockRemove))g_host->GetFunc("DockWindowRemove");if(!getMode||!setMode)return;
- envUIState=(decltype(envUIState))g_host->GetFunc("GetEnvelopeUIState");envCount=(decltype(envCount))g_host->GetFunc("CountTrackEnvelopes");envAt=(decltype(envAt))g_host->GetFunc("GetTrackEnvelope");fxEnv=(decltype(fxEnv))g_host->GetFunc("GetFXEnvelope");builtinEnv=(decltype(builtinEnv))g_host->GetFunc("GetTrackEnvelopeByChunkName");envInfo=(decltype(envInfo))g_host->GetFunc("GetEnvelopeInfo_Value");envString=(decltype(envString))g_host->GetFunc("GetSetEnvelopeInfo_String");adjustWindows=(decltype(adjustWindows))g_host->GetFunc("TrackList_AdjustWindows");resolveFill();
- for(int i=0;i<count;++i){auto& a=actions[i];names[i]=std::string("ReaNuage: ")+a.label;a.cmd=g_host->Register("command_id",(void*)a.id);if(a.cmd){a.accel.accel.cmd=(WORD)a.cmd;a.accel.desc=names[i].c_str();a.registered=g_host->Register("gaccel",&a.accel)!=0;}}
+ getEnvChunk=(decltype(getEnvChunk))g_host->GetFunc("GetEnvelopeStateChunk");setEnvChunk=(decltype(setEnvChunk))g_host->GetFunc("SetEnvelopeStateChunk");envUIState=(decltype(envUIState))g_host->GetFunc("GetEnvelopeUIState");envCount=(decltype(envCount))g_host->GetFunc("CountTrackEnvelopes");envAt=(decltype(envAt))g_host->GetFunc("GetTrackEnvelope");fxEnv=(decltype(fxEnv))g_host->GetFunc("GetFXEnvelope");builtinEnv=(decltype(builtinEnv))g_host->GetFunc("GetTrackEnvelopeByChunkName");envInfo=(decltype(envInfo))g_host->GetFunc("GetEnvelopeInfo_Value");envString=(decltype(envString))g_host->GetFunc("GetSetEnvelopeInfo_String");adjustWindows=(decltype(adjustWindows))g_host->GetFunc("TrackList_AdjustWindows");resolveFill();
+ for(int i=0;i<count;++i){auto& a=actions[i];names[i]=std::string("ReaNuage: ")+(i>=28?"Show/Hide ":i>=20?"Suspend Read ":i>=12?"Suspend Write ":i>=8?"Fill ":"")+a.label;a.cmd=g_host->Register("command_id",(void*)a.id);if(a.cmd){a.accel.accel.cmd=(WORD)a.cmd;a.accel.desc=names[i].c_str();a.registered=g_host->Register("gaccel",&a.accel)!=0;}}
 }
 static void shutdown(){close();for(auto& a:actions)if(a.registered){g_host->Register("-gaccel",&a.accel);a.registered=false;} }
 }
