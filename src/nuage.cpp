@@ -1138,9 +1138,8 @@ static bool (*envString)(TrackEnvelope*,const char*,char*,bool)=nullptr;
 static void (*adjustWindows)(bool)=nullptr;
 static bool hidden[3][8]{}, available[3][8]{};
 static const char* envelopeFields[]={"ARM","ACTIVE","VISIBLE"};
-// For ARM and ACTIVE use the native boolean envelope attributes via state chunks.
-static bool (*getEnvChunk)(TrackEnvelope*,char*,int,bool)=nullptr;
-static bool (*setEnvChunk)(TrackEnvelope*,const char*,bool)=nullptr;
+// Use native envelope property setters without replacing envelope data.
+
 static std::vector<std::pair<TrackEnvelope*,int>> collect(){
  std::vector<std::pair<TrackEnvelope*,int>> result;
  if(!envCount||!envAt||!envString||!builtinEnv||!envInfo||!fxEnv)return result;
@@ -1165,14 +1164,16 @@ static std::vector<std::pair<TrackEnvelope*,int>> collect(){
  return result;
 }
 static bool envelopeFlag(TrackEnvelope* e,int group,bool& on,int desired=-1){
- if(group==2){char v[16]{};if(!envString(e,"VISIBLE",v,false))return false;on=v[0]=='1';if(desired>=0){char set[2]={desired?'1':'0',0};return envString(e,"VISIBLE",set,true);}return true;}
- if(!getEnvChunk||!setEnvChunk)return false;
- // Envelope chunks can contain many points; never truncate a chunk to write it.
- std::vector<char> buf(4096);while(!getEnvChunk(e,buf.data(),(int)buf.size(),false)){if(buf.size()>=64*1024*1024)return false;buf.resize(buf.size()*2);}
- std::string chunk(buf.data());const char* key=group==0?"\nARM ":"\nACT ";size_t pos=chunk.find(key);if(pos==std::string::npos)return false;pos+=strlen(key);
- if(pos>=chunk.size()||(chunk[pos]!='0'&&chunk[pos]!='1'))return false;
- on=chunk[pos]=='1';if(desired<0||on==(desired!=0))return true;
- chunk[pos]=desired?'1':'0';return setEnvChunk(e,chunk.c_str(),false);
+ if(!e||!envString||group<0||group>=3)return false;
+ const char* key=envelopeFields[group];
+ char v[16]{};
+ if(!envString(e,key,v,false)||(v[0]!='0'&&v[0]!='1'))return false;
+ on=v[0]=='1';
+ if(desired<0||on==(desired!=0))return true;
+ char set[2]={desired?'1':'0',0};
+ if(!envString(e,key,set,true))return false;
+ char check[16]{};
+ return envString(e,key,check,false)&&check[0]==(desired?'1':'0');
 }
 static void refreshVisibility(){
  for(int g=0;g<3;++g)for(int i=0;i<8;++i){hidden[g][i]=true;available[g][i]=false;}
@@ -1184,7 +1185,9 @@ static void visibility(int group,int cat){
  refreshVisibility();if(!available[group][cat])return;
  bool enable=hidden[group][cat];if(apiUndoBegin)apiUndoBegin(nullptr);
  // Only the requested flag is changed; ACT, ARM and VIS remain separate.
- for(auto& p:collect())if(cat==7||p.second==cat){bool on=false;envelopeFlag(p.first,group,on,enable?1:0);}
+ int ok=0,failed=0;
+ for(auto& p:collect())if(cat==7||p.second==cat){bool on=false;if(envelopeFlag(p.first,group,on,enable?1:0))++ok;else ++failed;}
+ fillStatus=std::string(group==0?"Write":group==1?"Read":"Visibility")+(enable?" enabled: ":" disabled: ")+std::to_string(ok)+" envelopes"+(failed?", failed: "+std::to_string(failed):"");
  if(adjustWindows)adjustWindows(false);if(apiJogUpdateArrange)apiJogUpdateArrange();
  if(apiUndoEnd)apiUndoEnd(nullptr,group==0?"ReaNuage: Suspend/resume automation write":group==1?"ReaNuage: Suspend/resume automation read":"ReaNuage: Change automation envelope visibility",-1);
  refreshVisibility();
@@ -1354,7 +1357,7 @@ static void show(){if(window){close();return;}WNDCLASSA wc{};wc.lpfnWndProc=proc
 static bool command(int cmd){for(int i=0;i<count;++i)if(actions[i].registered&&actions[i].cmd==cmd){if(i==0)show();else execute(i);return true;}return false;}
 static int state(int cmd){for(int i=0;i<count;++i)if(actions[i].registered&&actions[i].cmd==cmd)return i==0?(window!=nullptr):i>=12?(int)hidden[(i-12)/8][(i-12)%8]:i>=8?(pendingFill==i-8?1:0):(getMode&&getMode()==actions[i].mode);return -1;}
 static void init(){getMode=(decltype(getMode))g_host->GetFunc("GetGlobalAutomationOverride");setMode=(decltype(setMode))g_host->GetFunc("SetGlobalAutomationOverride");dockAdd=(decltype(dockAdd))g_host->GetFunc("DockWindowAdd");dockRemove=(decltype(dockRemove))g_host->GetFunc("DockWindowRemove");if(!getMode||!setMode)return;
- getEnvChunk=(decltype(getEnvChunk))g_host->GetFunc("GetEnvelopeStateChunk");setEnvChunk=(decltype(setEnvChunk))g_host->GetFunc("SetEnvelopeStateChunk");envUIState=(decltype(envUIState))g_host->GetFunc("GetEnvelopeUIState");envCount=(decltype(envCount))g_host->GetFunc("CountTrackEnvelopes");envAt=(decltype(envAt))g_host->GetFunc("GetTrackEnvelope");fxEnv=(decltype(fxEnv))g_host->GetFunc("GetFXEnvelope");builtinEnv=(decltype(builtinEnv))g_host->GetFunc("GetTrackEnvelopeByChunkName");envInfo=(decltype(envInfo))g_host->GetFunc("GetEnvelopeInfo_Value");envString=(decltype(envString))g_host->GetFunc("GetSetEnvelopeInfo_String");adjustWindows=(decltype(adjustWindows))g_host->GetFunc("TrackList_AdjustWindows");resolveFill();
+ envUIState=(decltype(envUIState))g_host->GetFunc("GetEnvelopeUIState");envCount=(decltype(envCount))g_host->GetFunc("CountTrackEnvelopes");envAt=(decltype(envAt))g_host->GetFunc("GetTrackEnvelope");fxEnv=(decltype(fxEnv))g_host->GetFunc("GetFXEnvelope");builtinEnv=(decltype(builtinEnv))g_host->GetFunc("GetTrackEnvelopeByChunkName");envInfo=(decltype(envInfo))g_host->GetFunc("GetEnvelopeInfo_Value");envString=(decltype(envString))g_host->GetFunc("GetSetEnvelopeInfo_String");adjustWindows=(decltype(adjustWindows))g_host->GetFunc("TrackList_AdjustWindows");resolveFill();
  for(int i=0;i<count;++i){auto& a=actions[i];names[i]=std::string("ReaNuage: ")+(i>=28?"Show/Hide ":i>=20?"Suspend Read ":i>=12?"Suspend Write ":i>=8?"Fill ":"")+a.label;a.cmd=g_host->Register("command_id",(void*)a.id);if(a.cmd){a.accel.accel.cmd=(WORD)a.cmd;a.accel.desc=names[i].c_str();a.registered=g_host->Register("gaccel",&a.accel)!=0;}}
 }
 static void shutdown(){close();for(auto& a:actions)if(a.registered){g_host->Register("-gaccel",&a.accel);a.registered=false;} }
