@@ -3806,6 +3806,7 @@ static int pressedAction=0;static std::string pressedTrack;
 static constexpr int TrackGridSize=32;
 static std::array<std::string,TrackGridSize> gridGUIDs{};
 static std::string pressedGridGUID;
+static constexpr int MarkerBankSize=12;
 static bool gridAction(int a){return a>=300&&a<300+TrackGridSize;}
 static Binding base(MediaTrack* tr,BindKind kind){Binding b;b.kind=kind;b.track=tr;b.trackGuid=focusGuid(tr);return b;}
 static Binding fxBind(MediaTrack* tr,int fx,int p,int steps=0,int dir=1,bool sw=false){
@@ -3903,12 +3904,15 @@ static void model(){
    for(int i=0;i<8;++i)add(20+i*95,321,92,55,n[i],"",ids[i],on[i],i==6?rgb(158,44,40):rgb(47,119,191));
    bottom(0,"Left Locator",time(l,5),31);bottom(1,"Right Locator",time(rr,5),32);bottom(2,"Pre-roll","--");bottom(3,"Post-roll","--");bottom(4,"Tempo",tempo?num(tempo()):"--");bottom(5,"Click",toggle&&toggle(40364)>0?"ON":"OFF",33,toggle&&toggle(40364)>0);bottom(6,"Position",time(cur,5));bottom(7,"Cycle",apiRepeat&&apiRepeat(-1)?"ON":"OFF",4,apiRepeat&&apiRepeat(-1));
   }else if(sub==1){
-   add(12,82,776,30,"ID                    Description                         Position / End");
-   for(int i=0;i<7&&marker;++i){bool rg=false;double p=0,e=0;const char* name=nullptr;int id=0,c=0;
-    if(!marker(nullptr,offset+i,&rg,&p,&e,&name,&id,&c))break;
-    add(12,116+i*39,776,36,std::string(rg?"R ":"M ")+std::to_string(id)+"    "+(name?name:""),time(p,5)+(rg?"  -  "+time(e,5):""),400+i);
+   add(12,76,240,28,"Marker Track");add(256,76,160,28,"All Markers");add(420,76,180,28,"Position");
+   add(604,76,90,28,"<","",offset>0?21:0);add(698,76,90,28,">","",22);
+   for(int i=0;i<MarkerBankSize&&marker;++i){
+    bool rg=false;double pos=0,e=0;const char* name=nullptr;int id=0,c=0;
+    if(!marker(nullptr,offset+i,&rg,&pos,&e,&name,&id,&c))break;
+    const int x=8+(i%4)*198,y=145+(i/4)*82;
+    add(x,y,194,78,std::string(rg?"R ":"M ")+std::to_string(id)+"  "+(name?name:""),time(pos,5)+(rg?" - "+time(e,5):""),400+i,false,rgb(72,152,161));
    }
-   bottom(0,"Previous","Page",21);bottom(1,"Next","Page",22);bottom(7,"Locate","Touch row");
+   bottom(0,"Previous","Page",21);bottom(1,"Next","Page",22);bottom(7,"Locate","Touch marker");
   }else if(sub==3){
    add(12,90,776,94,"Edit Cursor",time(cur,5));add(12,190,380,90,"Left Locator",time(l,5),31);
    add(398,190,390,90,"Right Locator",time(rr,5),32);add(12,288,776,96,"Loop Length",time(std::max(0.,rr-l)));
@@ -4141,7 +4145,7 @@ static void graphSignature(std::string& sig){
 }
 static void refresh(bool force=false){
  if(!window||!IsWindowVisible(window)||IsIconic(window))return;
- model();std::string sig;if(page==1)for(const auto& id:gridGUIDs){sig+=id;sig+='|';}for(const auto& c:cells){sig+=c.name;sig+='|';sig+=c.value;sig+=c.on?'1':'0';sig+=std::to_string(c.action);sig+=std::to_string(c.color);}
+ model();std::string sig;if(page==4&&sub==1&&cursor)sig+=std::to_string(cursor(nullptr));if(page==1)for(const auto& id:gridGUIDs){sig+=id;sig+='|';}for(const auto& c:cells){sig+=c.name;sig+='|';sig+=c.value;sig+=c.on?'1':'0';sig+=std::to_string(c.action);sig+=std::to_string(c.color);}
  graphSignature(sig);
  if(force||sig!=fingerprint){fingerprint=std::move(sig);InvalidateRect(window,nullptr,FALSE);}
 }
@@ -4153,8 +4157,8 @@ static void invoke(int a){
  else if(a==1&&apiStop)apiStop();else if(a==2&&apiPlay)apiPlay();else if(a==3&&apiRecord)apiRecord();
  else if(a==4&&apiRepeat)apiRepeat(apiRepeat(-1)?0:1);
  else if((a==5||a==6)&&apiRewFwd)apiRewFwd(0,a==5?-1:1);
- else if(a==21)offset=std::max(0,offset-7);
- else if(a==22&&marker){bool rg;double p,e;const char* n;int i,c;if(marker(nullptr,offset+7,&rg,&p,&e,&n,&i,&c))offset+=7;}
+ else if(a==21)offset=std::max(0,offset-MarkerBankSize);
+ else if(a==22&&marker){bool rg;double p,e;const char* n;int i,c;if(marker(nullptr,offset+MarkerBankSize,&rg,&p,&e,&n,&i,&c))offset+=MarkerBankSize;}
  else if(a==27)overviewTracks=true;
  else if(a==28)overviewTracks=false;
  else if(page==1&&overviewTracks&&a>=800&&a<812){int bank=(offset/(TrackGridSize*12))*12+a-800;offset=bank*TrackGridSize;overviewTracks=false;}
@@ -4162,7 +4166,7 @@ static void invoke(int a){
  else if(a==24&&apiCountTracks&&offset+TrackGridSize*(overviewTracks?12:1)<apiCountTracks(nullptr))offset+=TrackGridSize*(overviewTracks?12:1);
  else if((a==31||a==32)&&loop&&locate){double l=0,r=0;loop(nullptr,false,true,&l,&r,false);stationaryLocate(a==31?l:r);}
  else if(a==33&&command)command(40364,0);
- else if(a>=400&&a<407&&marker&&locate){bool rg=false;double p=0,e=0;const char* n=nullptr;int i=0,c=0;if(marker(nullptr,offset+a-400,&rg,&p,&e,&n,&i,&c))stationaryLocate(p);}
+ else if(a>=400&&a<400+MarkerBankSize&&marker&&locate){bool rg=false;double p=0,e=0;const char* n=nullptr;int i=0,c=0;if(marker(nullptr,offset+a-400,&rg,&p,&e,&n,&i,&c))stationaryLocate(p);}
  else if(page==1&&gridAction(a)&&apiGetTrack){MediaTrack* t=apiGetTrack(nullptr,offset+a-300);if(routeValid(t)&&apiGetVal&&!pressedGridGUID.empty()&&focusGuid(t)==pressedGridGUID){
   if(sub==0){
    if(selectionCtrl()&&apiSetTrackSelected)apiSetTrackSelected(t,!trackIsSelected(t));
@@ -4221,7 +4225,7 @@ static void paintGraphs(HDC dc){
   paintFocusStrip(dc,tr,-1,mod,12,113,673,280,base,ink,true);
  }else{
   const int fx=surroundPanFX(tr);
-  if(fx<0){label(dc,"No surround panner",12,134,776,263,18,muted,true);return;}
+  if(fx<0){label(dc,"No surround panner",12,134,673,263,18,muted,true);masterMeter(dc,tr,692,113,99,280);return;}
   const auto& map=nuagePanMap(16,tr,fx);
   const int viewW=323,viewH=224;
   for(int i=0;i<2;++i){
@@ -4236,10 +4240,20 @@ static void paintGraphs(HDC dc){
  }
  masterMeter(dc,tr,692,113,99,280);
 }
+static void paintMarkerOverview(HDC dc){
+ if(page!=4||sub!=1||!marker)return;
+ const int x=8,y=110,w=784,h=30;rect(dc,x,y,w,h,rgb(13,18,21));
+ double end=1.;if(apiJogArrange){double l=0,r=0;apiJogArrange(nullptr,false,0,0,&l,&r);end=std::max(end,r);}
+ for(int i=0;i<4096;++i){bool rg=false;double p=0,e=0;const char* name=nullptr;int id=0,col=0;if(!marker(nullptr,i,&rg,&p,&e,&name,&id,&col))break;end=std::max(end,rg?e:p);}
+ if(cursor)end=std::max(end,cursor(nullptr));
+ auto px=[&](double p){return x+3+(int)std::lround(clamp01(p/end)*(w-6));};
+ for(int i=0;i<4096;++i){bool rg=false;double p=0,e=0;const char* name=nullptr;int id=0,col=0;if(!marker(nullptr,i,&rg,&p,&e,&name,&id,&col))break;int xx=px(p);if(rg)rect(dc,xx,y+7,std::max(2,px(e)-xx),8,rgb(135,94,152));else line(dc,xx,y+6,xx,y+h-3,rgb(115,165,177),2);}
+ if(cursor){int xx=px(cursor(nullptr));line(dc,xx,y,xx,y+h-1,rgb(235,235,235));}
+}
 static void paint(HDC dc,int w,int h){
  const int saved=SaveDC(dc);SetMapMode(dc,MM_ANISOTROPIC);SetWindowExtEx(dc,800,480,nullptr);SetViewportExtEx(dc,w,h,nullptr);
  rect(dc,0,0,800,480,rgb(0,0,0));rect(dc,5,36,790,358,rgb(91,91,91));line(dc,5,36,795,36,rgb(149,149,149));rect(dc,3,397,794,83,rgb(46,47,46));line(dc,4,397,796,397,rgb(160,160,160),2);
- paintGraphs(dc);
+ paintGraphs(dc);paintMarkerOverview(dc);
  for(const auto& c:cells){
   if(page==1&&!overviewTracks&&c.y>=82&&c.y<398&&c.w==96&&c.h==75){
    const bool assigned=gridAction(c.action);
@@ -4266,7 +4280,8 @@ static void paint(HDC dc,int w,int h){
   line(dc,c.x,c.y,c.x+c.w,c.y,c.on?rgb(180,180,180):rgb(100,100,100));line(dc,c.x,c.y,c.x,c.y+c.h,rgb(80,80,80));
   if(((c.y>=140&&c.y<400)||(graphPage()&&c.y==400))&&c.w<=195&&!c.value.empty())rect(dc,c.x,c.y,3,c.h,c.color);
   COLORREF fg=c.y<110&&c.on?rgb(18,18,18):c.action||c.on?rgb(230,230,230):rgb(177,177,177);
-  bool two=!c.value.empty();int ts=c.y<80?13:c.y>=400?12:14;
+  bool two=!c.value.empty();int ts=c.y<35?10:c.y<80?13:c.y>=400?12:14;
+  if(c.y>=400&&c.h>=48&&c.action>=600&&c.action<608){auto it=bindings.find(c.action);if(it!=bindings.end()&&!it->second.sw&&it->second.kind!=BInsert&&valid(it->second)){const int bw=c.w-10;const int yy=c.y+c.h-8;rect(dc,c.x+5,yy,bw,5,rgb(5,5,5));rect(dc,c.x+5,yy,(int)std::lround(bw*norm(it->second)),5,c.color);if(editing&&dragAction==c.action){line(dc,c.x+1,c.y+1,c.x+c.w-2,c.y+1,c.color,2);}}}
   if(page==4&&sub==0&&c.y==211){label(dc,c.value,c.x,c.y,c.w,c.h,62,rgb(245,245,245),true,true);continue;}
   if(two){int hh=std::min(23,c.h/2);label(dc,c.name,c.x+5,c.y+2,c.w-10,hh,ts,fg,false,true);label(dc,c.value,c.x+5,c.y+hh,c.w-10,c.h-hh-1,c.y>=400?13:c.h>=65?22:13,rgb(226,226,226),true);}
   else label(dc,c.name,c.x+5,c.y,c.w-10,c.h,ts,fg,true,true);
