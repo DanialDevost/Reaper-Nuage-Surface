@@ -3882,6 +3882,143 @@ static void parameterCard(int i,const Param& p,const Binding& b,const Binding& s
   bottom(i,p.title,p.value,has?600+i:hasSw?620+i:0,false,c);
  }
 }
+
+// Independent dropdown state; the QCon rack's g_routeMenu is not reused.
+// Mutations go through the shared, slot-aware routing / FX helpers.
+static constexpr int OutputPicker=900,SendPicker=920,CuePicker=940,InsertPicker=960;
+enum class PickerKind{None,Route,Insert};
+struct PickerEntry {std::string label,identifier;SelectionIdentity destination;bool cancel=false,current=false;};
+struct PickerState {
+ PickerKind kind=PickerKind::None;SelectionIdentity source;
+ int slot=-1,state=-1,first=0,x=0,y=0,w=0;
+ bool replacing=false;GUID oldFX{};std::string oldDest,query;
+ std::vector<PickerEntry> options;std::vector<int> shown;
+};
+static PickerState picker;
+static constexpr int PickerRows=10,PickerRowHeight=28,PickerHeight=348;
+static bool pickerOpen(){return picker.kind!=PickerKind::None;}
+static bool pickerAction(int a){return (a>=OutputPicker&&a<OutputPicker+8)||(a>=SendPicker&&a<SendPicker+8)||(a>=CuePicker&&a<CuePicker+4)||(a>=InsertPicker&&a<InsertPicker+16);}
+static void closePicker(){picker=PickerState{};if(window)InvalidateRect(window,nullptr,FALSE);}
+static bool protectedFX(MediaTrack* tr,int fx){return fx>=0&&(fx==channelStripFX(tr)||fx==surroundPanFX(tr));}
+static std::string pickerRouteGUID(MediaTrack* tr,int slot){
+ MediaTrack* dest=nuageSendDest(tr,nuageRouteSend(tr,slot));return routeValid(dest)?focusGuid(dest):std::string{};
+}
+static bool pickerValid(){
+ if(!pickerOpen())return false;
+ MediaTrack* tr=picker.source.get();
+ if(!tr||selected()!=tr||page!=0||picker.source.guid.empty())return false;
+ if(apiProjectChangeCount&&apiProjectChangeCount(nullptr)!=picker.state)return false;
+ if(picker.kind==PickerKind::Route)return pickerRouteGUID(tr,picker.slot)==picker.oldDest;
+ int fx=insertFX(tr,picker.slot);
+ if(!picker.replacing)return fx<0;
+ if(fx<0||protectedFX(tr,fx)||!apiFXGUID)return false;
+ const GUID* id=apiFXGUID(tr,fx);return id&&std::memcmp(id,&picker.oldFX,sizeof(GUID))==0;
+}
+static void filterPicker(bool showCurrent=false){
+ picker.shown.clear();const std::string search=lowerParam(picker.query);
+ for(int i=0;i<(int)picker.options.size();++i){
+  const auto& e=picker.options[i];
+  if(e.cancel||search.empty()||lowerParam(e.label).find(search)!=std::string::npos)picker.shown.push_back(i);
+ }
+ picker.first=0;
+ if(showCurrent)for(int i=0;i<(int)picker.shown.size();++i)if(picker.options[picker.shown[i]].current){picker.first=std::max(0,i-PickerRows/2);break;}
+ picker.first=std::min(picker.first,std::max(0,(int)picker.shown.size()-PickerRows));
+ if(window)InvalidateRect(window,nullptr,FALSE);
+}
+static void openPicker(int action,const Cell& anchor){
+ closePicker();
+ MediaTrack* tr=selected();if(!routeValid(tr)||focusGuid(tr).empty()||!pickerAction(action))return;
+ PickerState next;next.source.set(tr);next.state=apiProjectChangeCount?apiProjectChangeCount(nullptr):-1;
+ next.w=action>=InsertPicker?540:390;
+ next.x=std::clamp(anchor.x,5,795-next.w);
+ next.y=std::clamp(anchor.y+anchor.h,38,396-PickerHeight);
+ if(action>=InsertPicker){
+  next.kind=PickerKind::Insert;next.slot=action-InsertPicker;
+  const int fx=insertFX(tr,next.slot);next.replacing=fx>=0;
+  if(protectedFX(tr,fx)){routeNotice("Channel Strip / Surround Panner is protected");return;}
+  if(!apiEnumFX||!apiFXAdd||!apiFXDelete||(next.replacing&&!apiFXGUID)){routeNotice("Plug-in browser unavailable");return;}
+  if(next.replacing){const GUID* id=apiFXGUID(tr,fx);if(!id)return;next.oldFX=*id;}
+  // Keep the managed surround panner last; an insertion after it would
+  // alter signal order. Earlier indexed slots remain available.
+  const int pan=surroundPanFX(tr);
+  if(!next.replacing&&pan>=0&&insertSlot(tr,pan)<next.slot){routeNotice("Insert must precede the surround panner");return;}
+  next.options.push_back({next.replacing?"Keep "+insertName(tr,fx):"Cancel / No Effect","",{},true,true});
+  for(int i=0;i<16384;++i){
+   const char* name=nullptr;const char* ident=nullptr;if(!apiEnumFX(i,&name,&ident))break;
+   if(name&&*name)next.options.push_back({name,name,{},false,false});
+  }
+  std::stable_sort(next.options.begin()+1,next.options.end(),[](const PickerEntry& a,const PickerEntry& b){return lowerParam(a.label)<lowerParam(b.label);});
+ }else{
+  if(isSurfaceMaster(tr))return;
+  next.kind=PickerKind::Route;
+  next.slot=action>=CuePicker?16+action-CuePicker:action>=SendPicker?action-SendPicker:8+action-OutputPicker;
+  next.oldDest=pickerRouteGUID(tr,next.slot);
+  next.options.push_back({"No Bus","",{},false,next.oldDest.empty()});
+  const int count=apiCountTracks?apiCountTracks(nullptr):0;
+  for(int i=0;i<count;++i){
+   MediaTrack* t=apiGetTrack?apiGetTrack(nullptr,i):nullptr;if(!routeValid(t)||t==tr)continue;
+   const bool current=focusGuid(t)==next.oldDest;
+   if(!current&&routeWouldLoop(tr,t))continue;
+   PickerEntry e;e.label=std::to_string(i+1)+"  "+trackName(t,i);e.destination.set(t);e.current=current;
+   if(!e.destination.guid.empty())next.options.push_back(std::move(e));
+  }
+ }
+ picker=std::move(next);filterPicker(true);
+}
+static void pickerScroll(int delta){
+ if(!pickerOpen())return;
+ picker.first=std::clamp(picker.first+delta,0,std::max(0,(int)picker.shown.size()-PickerRows));
+ if(window)InvalidateRect(window,nullptr,FALSE);
+}
+static void choosePicker(int row){
+ if(!pickerValid()){closePicker();routeNotice("Selection or project changed; reopen menu");return;}
+ const int i=picker.first+row;if(i<0||i>=(int)picker.shown.size())return;
+ const PickerEntry e=picker.options[picker.shown[i]];
+ MediaTrack* tr=picker.source.get();const int slot=picker.slot;const auto kind=picker.kind;const bool replacing=picker.replacing;
+ closePicker();
+ if(e.cancel||!routeValid(tr))return;
+ if(kind==PickerKind::Insert){
+  if(protectedFX(tr,insertFX(tr,slot)))return;
+  if(replacing)replaceInsert(tr,slot,e.identifier);else addInsert(tr,slot,e.identifier);
+ }else{
+  MediaTrack* dest=e.destination.get();if(!e.destination.guid.empty()&&!dest){routeNotice("Destination no longer available");return;}
+  if(dest&&routeWouldLoop(tr,dest)&&pickerRouteGUID(tr,slot)!=focusGuid(dest)){routeNotice("Feedback route blocked");return;}
+  if(apiUndoBegin&&apiUndoEnd)apiUndoBegin(nullptr);
+  setRouteDestination(tr,slot,dest);
+  if(apiUndoBegin&&apiUndoEnd)apiUndoEnd(nullptr,"ReaNuage routing",-1);
+ }
+ redrawNuageRacks();
+}
+static void paintPicker(HDC dc){
+ if(!pickerOpen())return;
+ const int x=picker.x,y=picker.y,w=picker.w;
+ rect(dc,x-2,y-2,w+4,PickerHeight+4,rgb(8,8,8));
+ rect(dc,x,y,w,PickerHeight,rgb(52,57,63));
+ const std::string title=picker.kind==PickerKind::Insert?"INSERT "+std::to_string(picker.slot+1)+"  /  Select plug-in":"Select destination";
+ label(dc,title,x+7,y,w-70,29,15,rgb(230,230,230),false,true);
+ rect(dc,x+w-58,y+3,54,25,rgb(83,88,92));label(dc,"CLOSE",x+w-58,y+3,54,25,11,rgb(235,235,235),true,true);
+ rect(dc,x+4,y+31,w-8,28,rgb(17,19,21));
+ label(dc,picker.query.empty()?"Type to filter":picker.query,x+9,y+31,w-18,28,13,rgb(200,205,209));
+ for(int row=0;row<PickerRows;++row){
+  const int idx=picker.first+row,yy=y+60+row*PickerRowHeight;
+  if(idx>=(int)picker.shown.size())break;
+  const auto& e=picker.options[picker.shown[idx]];
+  rect(dc,x+4,yy,w-40,PickerRowHeight-2,e.current?rgb(50,112,119):rgb(27,31,34));
+  label(dc,(e.current?"* ":"")+e.label,x+10,yy,w-52,PickerRowHeight-2,13,rgb(229,229,229),false,e.current);
+ }
+ // Paging controls are always visible and large enough to tap.
+ rect(dc,x+w-34,y+60,30,74,rgb(85,90,93));label(dc,"UP",x+w-34,y+60,30,74,11,rgb(235,235,235),true,true);
+ rect(dc,x+w-34,y+266,30,74,rgb(85,90,93));label(dc,"DN",x+w-34,y+266,30,74,11,rgb(235,235,235),true,true);
+ rect(dc,x+w-34,y+138,30,124,rgb(26,30,32));
+ if(picker.shown.size()>PickerRows){int bh=std::max(8,(int)(124*PickerRows/picker.shown.size()));int pos=(124-bh)*picker.first/std::max(1,(int)picker.shown.size()-PickerRows);rect(dc,x+w-31,y+138+pos,24,bh,rgb(130,134,137));}
+}
+static void touchPicker(int x,int y){
+ if(!pickerValid()){closePicker();return;}
+ const int dx=x-picker.x,dy=y-picker.y;
+ if(dx<0||dx>=picker.w||dy<0||dy>=PickerHeight||(dy<29&&dx>=picker.w-58)){closePicker();return;}
+ if(dy>=60&&dx>=picker.w-34){if(dy<138)pickerScroll(-PickerRows);else if(dy>=266)pickerScroll(PickerRows);else {int n=std::max(0,(int)picker.shown.size()-PickerRows);picker.first=std::clamp((dy-138)*n/124,0,n);InvalidateRect(window,nullptr,FALSE);}return;}
+ if(dy>=60&&dy<60+PickerRows*PickerRowHeight)choosePicker((dy-60)/PickerRowHeight);
+}
 static void model(){
  RenderCacheScope cache;
  bindings.clear();
@@ -3948,7 +4085,7 @@ static void model(){
    for(int i=0;i<8;++i){int logical=i+8,send=nuageRouteSend(tr,logical);Binding sw=sendBind(tr,logical,false,true);
     if(sw.kind!=BNone)bindings[700+i]=sw;
     add(350,149+i*29,45,26,"ON","",sw.kind!=BNone?700+i:0,sw.kind!=BNone&&active(sw));
-    add(398,149+i*29,292,26,std::to_string(i+1)+"  "+(auxSendValid(tr,send)?auxDestinationName(tr,send):"No Bus"));
+    add(398,149+i*29,292,26,std::to_string(i+1)+"  "+(auxSendValid(tr,send)?auxDestinationName(tr,send):"No Bus"),"",!isSurfaceMaster(tr)?OutputPicker+i:0);
    }
    add(699,115,46,30,"M","",41,apiGetVal(tr,"B_MUTE")>.5,rgb(155,125,35));
    add(748,115,46,30,"S","",42,apiGetVal(tr,"I_SOLO")>.5,rgb(158,45,45));
@@ -4002,7 +4139,7 @@ static void model(){
      if(has)bindings[600+i]=b;if(hasSw)bindings[620+i]=sw;
      if(sub==6){
       add(12,rowY,65,30,"I"+std::to_string(processingPage*8+i+1));
-      add(80,rowY,454,30,p.value,"",has?600+i:0);
+      add(80,rowY,454,30,p.value,"",protectedFX(tr,insertFX(tr,processingPage*8+i))?0:InsertPicker+processingPage*8+i);
       add(538,rowY,75,30,"IN","",hasSw?620+i:0,hasSw&&active(sw));
       add(617,rowY,75,30,"BYP","",hasSw?620+i:0,hasSw&&!active(sw));
       add(696,rowY,95,30,"e","",has?600+i:0);
@@ -4014,7 +4151,7 @@ static void model(){
       add(402,rowY,68,30,"ON","",hasSw?620+i:0,hasSw&&active(sw));
       Binding pre=sw;pre.preSwitch=true;if(hasSw)bindings[660+i]=pre;
       add(474,rowY,68,30,"PRE","",hasSw?660+i:0,hasSw&&active(pre),rgb(164,95,46));
-      add(546,rowY,245,30,auxSendValid(tr,send)?auxDestinationName(tr,send):"No Bus");
+      add(546,rowY,245,30,auxSendValid(tr,send)?auxDestinationName(tr,send):"No Bus","",!isSurfaceMaster(tr)?(sub==3?SendPicker+i:CuePicker+i/2):0);
       add(3+i*99,400,97,48,sub==3?"Send "+std::to_string(i+1):"Cue "+std::to_string(i/2+1)+(pan?" Pan":" Level"),p.value,has?600+i:0,false,col);
       if(hasSw){add(3+i*99,449,47,28,"ON","",620+i,active(sw),rgb(35,140,80));add(52+i*99,449,48,28,"PRE","",660+i,active(pre),rgb(164,95,46));}
      }
@@ -4145,6 +4282,7 @@ static void graphSignature(std::string& sig){
 }
 static void refresh(bool force=false){
  if(!window||!IsWindowVisible(window)||IsIconic(window))return;
+ if(pickerOpen()&&!pickerValid())closePicker();
  model();std::string sig;if(page==4&&sub==1&&cursor)sig+=std::to_string(cursor(nullptr));if(page==1)for(const auto& id:gridGUIDs){sig+=id;sig+='|';}for(const auto& c:cells){sig+=c.name;sig+='|';sig+=c.value;sig+=c.on?'1':'0';sig+=std::to_string(c.action);sig+=std::to_string(c.color);}
  graphSignature(sig);
  if(force||sig!=fingerprint){fingerprint=std::move(sig);InvalidateRect(window,nullptr,FALSE);}
@@ -4284,8 +4422,11 @@ static void paint(HDC dc,int w,int h){
   if(c.y>=400&&c.h>=48&&c.action>=600&&c.action<608){auto it=bindings.find(c.action);if(it!=bindings.end()&&!it->second.sw&&it->second.kind!=BInsert&&valid(it->second)){const int bw=c.w-10;const int yy=c.y+c.h-8;rect(dc,c.x+5,yy,bw,5,rgb(5,5,5));rect(dc,c.x+5,yy,(int)std::lround(bw*norm(it->second)),5,c.color);if(editing&&dragAction==c.action){line(dc,c.x+1,c.y+1,c.x+c.w-2,c.y+1,c.color,2);}}}
   if(page==4&&sub==0&&c.y==211){label(dc,c.value,c.x,c.y,c.w,c.h,62,rgb(245,245,245),true,true);continue;}
   if(two){int hh=std::min(23,c.h/2);label(dc,c.name,c.x+5,c.y+2,c.w-10,hh,ts,fg,false,true);label(dc,c.value,c.x+5,c.y+hh,c.w-10,c.h-hh-1,c.y>=400?13:c.h>=65?22:13,rgb(226,226,226),true);}
+  else if(pickerAction(c.action)){label(dc,c.name,c.x+5,c.y,c.w-29,c.h,ts,fg,false,true);label(dc,"v",c.x+c.w-24,c.y,20,c.h,12,rgb(150,175,188),true,true);}
   else label(dc,c.name,c.x+5,c.y,c.w-10,c.h,ts,fg,true,true);
  }
+ if(!pickerOpen()&&!g_routeNotice.empty()&&(LONG)(g_routeNoticeUntil-GetTickCount())>0){rect(dc,15,360,770,31,rgb(36,31,26));label(dc,g_routeNotice,20,360,760,31,13,rgb(255,205,132),true);}
+ paintPicker(dc);
  RestoreDC(dc,saved);
 }
 static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
@@ -4309,6 +4450,7 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
  case WM_LBUTTONDOWN:{
   RECT r{};GetClientRect(hwnd,&r);if(r.right<=0||r.bottom<=0)return 0;
   const int x=(int)(short)LOWORD(lp)*800/r.right,y=(int)(short)HIWORD(lp)*480/r.bottom;
+  if(pickerOpen()){pressedAction=-100;SetCapture(hwnd);return 0;}
   pressedAction=0;pressedTrack=focusGuid(selected());pressedGridGUID.clear();
   for(auto it=cells.rbegin();it!=cells.rend();++it)if(it->action&&x>=it->x&&x<it->x+it->w&&y>=it->y&&y<it->y+it->h){pressedAction=it->action;break;}
   if(page==1&&gridAction(pressedAction))pressedGridGUID=gridGUIDs[pressedAction-300];
@@ -4331,15 +4473,21 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
   if(editing){editing=false;pressedAction=0;dragAction=0;if(GetCapture()==hwnd)ReleaseCapture();refresh(true);return 0;}
   int a=pressedAction;pressedAction=0;if(GetCapture()==hwnd)ReleaseCapture();
   RECT r{};GetClientRect(hwnd,&r);if(r.right<=0||r.bottom<=0)return 0;int x=(int)(short)LOWORD(lp)*800/r.right,y=(int)(short)HIWORD(lp)*480/r.bottom;
+  if(a==-100){if(pickerOpen())touchPicker(x,y);refresh(true);return 0;}
+  if(pickerAction(a)){if(pressedTrack==focusGuid(selected()))for(const auto& c:cells)if(c.action==a&&x>=c.x&&x<c.x+c.w&&y>=c.y&&y<c.y+c.h){Cell anchor=c;openPicker(a,anchor);break;}refresh(true);return 0;}
   bool hit=false;for(const auto& c:cells)if(c.action==a&&x>=c.x&&x<c.x+c.w&&y>=c.y&&y<c.y+c.h){hit=true;break;}
   if(a&&hit){auto it=bindings.find(a);if(it!=bindings.end()){if(pressedTrack==focusGuid(selected()))clickBinding(it->second);refresh(true);}
    else if(!(page==0&&a>=41&&a<=45)||pressedTrack==focusGuid(selected()))invoke(a);}
   return 0;}
  case WM_MOUSEWHEEL:{
+  if(pickerOpen()){pickerScroll(-(short)HIWORD(wp)/120*3);return 0;}
   POINT p{(short)LOWORD(lp),(short)HIWORD(lp)};ScreenToClient(hwnd,&p);RECT r{};GetClientRect(hwnd,&r);if(r.right<=0||r.bottom<=0)return 0;int x=p.x*800/r.right,y=p.y*480/r.bottom;
   for(auto it=cells.rbegin();it!=cells.rend();++it)if(it->action&&x>=it->x&&x<it->x+it->w&&y>=it->y&&y<it->y+it->h){
    auto b=bindings.find(it->action);if(b!=bindings.end()&&valid(b->second)&&!b->second.sw&&b->second.kind!=BInsert){const auto& v=b->second;double ticks=(short)HIWORD(wp)/120.;if(ticks!=0)write(v,norm(v)+ticks*v.dir*(v.steps>1?1./(v.steps-1):(isShiftHeld()||(GetKeyState(VK_SHIFT)&0x8000))?.001:.01));refresh(true);}break;}return 0;}
+ case WM_KEYDOWN:if(pickerOpen()){if(wp==VK_ESCAPE)closePicker();else if(wp==VK_PRIOR)pickerScroll(-PickerRows);else if(wp==VK_NEXT)pickerScroll(PickerRows);else if(wp==VK_UP)pickerScroll(-1);else if(wp==VK_DOWN)pickerScroll(1);return 0;}break;
+ case WM_CHAR:if(pickerOpen()){if(wp==8){if(!picker.query.empty())picker.query.pop_back();filterPicker();}else if(wp>=32&&wp<127&&picker.query.size()<128){picker.query+=(char)wp;filterPicker();}return 0;}break;
  case WM_RBUTTONDOWN:case WM_NCRBUTTONDOWN:{
+  if(pickerOpen()){closePicker();return 0;}
   if(IsZoomed(hwnd))ShowWindow(hwnd,SW_RESTORE);GetCursorPos(&moveOrigin);GetWindowRect(hwnd,&moveBounds);moving=true;SetCapture(hwnd);return 0;}
  case WM_RBUTTONUP:if(moving){moving=false;if(GetCapture()==hwnd)ReleaseCapture();save();}return 0;
  case WM_RBUTTONDBLCLK:case WM_NCRBUTTONDBLCLK:moving=false;if(GetCapture()==hwnd)ReleaseCapture();ShowWindow(hwnd,IsZoomed(hwnd)?SW_RESTORE:SW_MAXIMIZE);save();return 0;
@@ -4366,7 +4514,7 @@ static void open(){
  ShowWindow(window,GetPrivateProfileIntA("Master","Maximized",0,ini.c_str())?SW_SHOWMAXIMIZED:SW_SHOWNORMAL);
  refresh(true);SetTimer(window,1,100,nullptr);
 }
-static void close(){if(window){save();DestroyWindow(window);window=nullptr;}cells.clear();bindings.clear();fingerprint.clear();moving=editing=false;pressedAction=0;}
+static void close(){closePicker();if(window){save();DestroyWindow(window);window=nullptr;}cells.clear();bindings.clear();fingerprint.clear();moving=editing=false;pressedAction=0;}
 }
 
 static void closeWindows(){MasterMFD::close();finishEQDrag();closeRouteMenu();for(HWND &w:g_windows){if(w){DestroyWindow(w);w=nullptr;}}for(int i=0;i<2;++i)releaseFrameBuffer(i);clearArtCache();releaseDrawObjects();}
