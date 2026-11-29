@@ -53,8 +53,14 @@ namespace CRRemote {
  static void midi(const MIDI_event_t* e){
   if(!e||e->size<3||e->midi_message[0]!=0xB1)return;
   const int cc=e->midi_message[1],v=e->midi_message[2];
-  if(cc<20||cc>23||!ready())return;
+  if(cc<20||cc>27||!ready())return;
   if(cc<=21)set(levels[cc-20],v/127.);
-  else set(mutes[cc-22],v>=64?1.:0.);
+  else if(cc<=23)set(mutes[cc-22],v>=64?1.:0.);
+  else if(cc<=25){
+   // Relative two's complement: 1..63 positive, 65..127 negative.
+   // One increment = 1 dB; 0 and 64 are neutral.
+   const int delta=v==64?0:v<64?v:v-128;
+   if(delta)set(levels[cc-24],value(levels[cc-24])+delta/80.);
+  }else if(v>=64)toggle(mutes[cc-26]);
  }
 }
