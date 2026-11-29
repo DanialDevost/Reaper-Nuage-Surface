@@ -1,0 +1,60 @@
+#pragma once
+namespace CRRemote {
+ struct Link{MediaTrack* track=nullptr;int fx=-1;GUID guid{};std::map<std::string,int> params;};
+ static Link cached;
+ static int (*recCount)(MediaTrack*)=nullptr;
+ static const char* levels[]={"CR Main Level","CR Phones Level","CR Cue 1 Level","CR Cue 2 Level"};
+ static const char* mutes[]={"CR Main Mute","CR Phones Mute","CR Cue 1 Mute","CR Cue 2 Mute"};
+ static const char* sources[]={"CR Phones Source","CR Cue 1 Source","CR Cue 2 Source"};
+ static const char* tb[]={"CR Phones Talkback","CR Cue 1 Talkback","CR Cue 2 Talkback"};
+ static const char* roles[]={"L","R","C","LFE","Ls","Rs","Lrs","Rrs","Tfl","Tfr","Tml","Tmr","Trl","Trr","Lw","Rw"};
+ static const char* formats[]={"Mono","Stereo","5.1","7.1","5.1.2","5.1.4","7.1.2","7.1.4","9.1.6"};
+ static unsigned maskFor(int f){
+  const unsigned lr=3,bed=63,seven=255,tf=3u<<8,tm=3u<<10,tr=3u<<12;
+  const unsigned masks[]={4,lr,bed,seven,bed|tm,bed|tf|tr,seven|tm,seven|tf|tr,65535};
+  return masks[std::clamp(f,0,8)];
+ }
+ static unsigned group(int g){const unsigned m[]={3,7|(3u<<14),240,8,63u<<8};return g>=0&&g<5?m[g]:0;}
+ static bool locate(){
+  if(!recCount&&g_host)recCount=(decltype(recCount))g_host->GetFunc("TrackFX_GetRecCount");
+  if(!recCount||!apiGetMasterTrack||!apiFXGetName||!apiFXGUID||!apiFXNumParams||!apiFXName||!nativeFXNormalized||!apiFXSetNormalized){cached={};return false;}
+  auto* tr=apiGetMasterTrack(nullptr);if(!tr){cached={};return false;}
+  int found=-1;
+  for(int i=0,n=recCount(tr);i<n;++i){
+   const int fx=0x1000000+i;char name[256]{};
+   if(apiFXGetName(tr,fx,name,sizeof(name))&&strstr(name,"Control Room Diagnostic")){
+    if(found>=0){cached={};return false;}found=fx;
+   }
+  }
+  if(found<0){cached={};return false;}
+  const GUID* id=apiFXGUID(tr,found);if(!id){cached={};return false;}
+  if(cached.track!=tr||cached.fx!=found||std::memcmp(id,&cached.guid,sizeof(GUID))){
+   cached={};cached.track=tr;cached.fx=found;cached.guid=*id;
+   for(int i=0,n=apiFXNumParams(tr,found);i<n;++i){char name[128]{};if(apiFXName(tr,found,i,name,sizeof(name)))cached.params[name]=i;}
+  }
+  return cached.params.count("CR Remote Link")&&cached.params.count("CR Main Level");
+ }
+ static int param(const std::string& name){auto it=cached.params.find(name);return it==cached.params.end()?-1:it->second;}
+ static double value(const std::string& name,double fallback=0.){int p=param(name);return p>=0?std::clamp(nativeFXNormalized(cached.track,cached.fx,p),0.,1.):fallback;}
+ static bool ready(){return locate()&&(!apiFXGetEnabled||apiFXGetEnabled(cached.track,cached.fx))&&value("CR Remote Link")>.5;}
+ static bool set(const std::string& name,double v){int p=param(name);return p>=0&&apiFXSetNormalized(cached.track,cached.fx,p,std::clamp(v,0.,1.));}
+ static int integer(const std::string& n,int max){return (int)std::lround(value(n)*max);}
+ static bool on(const std::string& n){return value(n)>.5;}
+ static void toggle(const std::string& n){set(n,on(n)?0.:1.);}
+ static std::string formatted(const std::string& n,const std::string& fallback="--"){
+  int p=param(n);char b[128]{};
+  return p>=0&&nativeFXFormatted&&nativeFXFormatted(cached.track,cached.fx,p,b,sizeof(b))&&*b?std::string(b):fallback;
+ }
+ static std::string mixName(int i){return formatted("CR Mix "+std::to_string(i+1)+" Name","Mix "+std::to_string(i+1));}
+ static std::string sourceName(int v){if(v==0)return "Follow Main";if(v<=7)return mixName(v-1);const char* n[]={"External 7.1","External Stereo","Cue 1","Cue 2"};return n[std::clamp(v-8,0,3)];}
+ static int soloFormat(){return integer("CR Solo Format",8);}
+ static unsigned soloMask(){return unsigned(integer("CR Solo Mask",65535))&maskFor(soloFormat());}
+ static void setMask(unsigned m){set("CR Solo Mask",double(m&maskFor(soloFormat()))/65535.);}
+ static void midi(const MIDI_event_t* e){
+  if(!e||e->size<3||e->midi_message[0]!=0xB1)return;
+  const int cc=e->midi_message[1],v=e->midi_message[2];
+  if(cc<20||cc>23||!ready())return;
+  if(cc<=21)set(levels[cc-20],v/127.);
+  else set(mutes[cc-22],v>=64?1.:0.);
+ }
+}
