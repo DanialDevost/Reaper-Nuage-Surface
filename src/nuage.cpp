@@ -1176,13 +1176,18 @@ static Action actions[]={
  {"REANUAGE_PREVIEW_SUSPEND","Preview Suspend",500},
  {"REANUAGE_PREVIEW_PUNCH","Punch",501},
  {"REANUAGE_PREVIEW_PLAY","Punch on Play",502},
- {"REANUAGE_PREVIEW_CANCEL","Clear Preview",503}
+ {"REANUAGE_PREVIEW_CANCEL","Clear Preview",503},
+ {"REANUAGE_JOIN_NOW","Join Now",600}
 };
 static constexpr int count=sizeof(actions)/sizeof(actions[0]);
 static std::string names[count];
 static int fillCmd[4]{};
 static int suspendCmd=0,saveClearCmd=0,restoreCmd=0,clearLatchCmd=0;
 static int presetSave[64]{},presetLoad[64]{},presetClear[64]{};
+static ReaProject* joinProject=nullptr;
+static bool joinReady=false,joinPass=false,joinWasPlaying=false,joinSaving=false;
+static ULONGLONG joinLastScan=0;
+static int stopCmd=0,playStopCmd=0,pauseCmd=0;
 static bool previewSuspended=false,punchOnPlay=false;
 static ReaProject* previewProject=nullptr;
 static bool wasPlaying=false;
@@ -1277,7 +1282,7 @@ static void runFill(int j){
 static void refreshPresets(){
  occupiedPresets.clear();occupancyKnown=false;
  if(!apiJogToggle)return;
- for(int i=0;i<63;++i)if(presetLoad[i]){
+ for(int i=0;i<62;++i)if(presetLoad[i]){
   int v=apiJogToggle(presetLoad[i]);
   if(v==1){occupancyKnown=true;occupiedPresets.push_back(i);}
  }
@@ -1286,6 +1291,48 @@ static void refreshPresets(){
 }
 static bool previewReady(){return getMode&&getMode()==6;}
 static void refreshAutoActions(){for(auto& a:actions)if(a.cmd&&apiJogRefreshToolbar)apiJogRefreshToolbar(a.cmd);if(window)InvalidateRect(window,nullptr,FALSE);}
+// A transport-stop hook captures exact final latches before REAPER
+// clears them. The watcher also keeps a live checkpoint for stop paths
+// that do not go through the command hook (end of project, external sync).
+static bool joinWriteMode(){
+ const int mode=getMode?getMode():-1;
+ return mode!=0&&mode!=1&&mode!=5&&mode!=6;
+}
+static void saveJoin(){
+ if(joinSaving||!apiJogCommand||!presetSave[62]||!presetLoad[62]||!joinWriteMode()||activeWriters()<=0)return;
+ joinSaving=true;
+ apiJogCommand(presetSave[62],0);
+ joinSaving=false;joinReady=true;joinPass=true;
+}
+static void watchJoin(){
+ auto* project=currentFillProject();
+ if(project!=joinProject){joinProject=project;joinReady=false;joinPass=false;joinWasPlaying=false;joinLastScan=0;}
+ const bool playing=apiPlayState&&(apiPlayState()&1);
+ if(!playing){
+  if(joinWasPlaying&&joinPass){fillStatus="Join: last writing pass saved to preset 63";refreshAutoActions();}
+  joinWasPlaying=false;joinPass=false;return;
+ }
+ if(!joinWasPlaying){joinPass=false;joinLastScan=0;}
+ joinWasPlaying=true;
+ const auto now=GetTickCount64();
+ if(now-joinLastScan>=100){joinLastScan=now;saveJoin();}
+}
+static void beforeStop(){
+ if(!apiPlayState||!(apiPlayState()&1))return;
+ if(joinProject!=currentFillProject()){joinProject=currentFillProject();joinReady=false;joinPass=false;}
+ joinWasPlaying=true;saveJoin();
+}
+static void joinNow(){
+ if(!joinReady||joinProject!=currentFillProject()||!apiJogCommand||!presetLoad[62]){
+  fillStatus="Join: no captured writing pass in this project";refreshAutoActions();return;
+ }
+ apiJogCommand(presetLoad[62],0);
+ fillStatus="Join: restored latch preset 63";refreshAutoActions();
+}
+static void observeStopCommand(int cmd){
+ if(joinSaving||!apiPlayState||!(apiPlayState()&1))return;
+ if((stopCmd&&cmd==stopCmd)||(playStopCmd&&cmd==playStopCmd)||(pauseCmd&&cmd==pauseCmd))beforeStop();
+}
 static bool punchPreview(){
  if(!previewReady()||previewSuspended||!setMode){fillStatus="Enable Preview and resume before punching";return false;}
  setMode(4);punchOnPlay=false;
@@ -1328,6 +1375,9 @@ static void resolveFill(){
  if(!strcmp(name,"Automation: Save and clear all track envelope latches"))saveClearCmd=id;
  if(!strcmp(name,"Automation: Restore all saved track envelope latches"))restoreCmd=id;
  if(!strcmp(name,"Automation: Clear all track envelope latches"))clearLatchCmd=id;
+ if(!strcmp(name,"Transport: Stop"))stopCmd=id;
+ if(!strcmp(name,"Transport: Play/stop"))playStopCmd=id;
+ if(!strcmp(name,"Transport: Pause"))pauseCmd=id;
  int slot=0,n=0;
  const char* savePrefixes[]={"Automation: Save latch preset %d for all tracks%n","Automation: Save latch preset %d%n","Automation: Save current latch state to preset %d%n"};
  const char* loadPrefixes[]={"Automation: Load latch preset %d for all tracks%n","Automation: Load latch preset %d%n","Automation: Restore latch preset %d%n"};
@@ -1343,7 +1393,8 @@ static void resolveFill(){
 static void close(){if(window){if(docked&&dockRemove)dockRemove(window);docked=false;DestroyWindow(window);window=nullptr;}}
 static void execute(int i){
  if(i==0)return;
- if(i>=36){previewCommand(i);}
+ if(i==40){joinNow();}
+ else if(i>=36){previewCommand(i);}
  else if(i>=12){visibility((i-12)/8,(i-12)%8);}
  else if(i>=8){
   int j=i-8;if(!fillCmd[j])resolveFill();
@@ -1367,6 +1418,7 @@ static RECT buttonRect(int i,int width){
   return logicalRect(xs[i],15,ws[i],23,width);
  }
  if(i>=8&&i<12)return logicalRect(142,72+(i-8)*22,122,22,width);
+ if(i==40)return logicalRect(16,72,123,22,width);
  if(i>=36&&i<=38)return logicalRect(267,94+(i-36)*22,123,22,width);
  if(i==39)return logicalRect(267,252,123,22,width);
  if(i>=12&&i<36){
@@ -1446,7 +1498,7 @@ static LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM w,LPARAM l){
   rounded(dc,logicalRect(x[j],53,widths[j],heights[j],width),RGB(65,72,79),RGB(45,51,58),8);
   RECT header=logicalRect(x[j],53,widths[j],18,width);fill(dc,header,RGB(97,105,113));centered(dc,header,heads[j],RGB(14,20,25));
  }
- rowButton(dc,logicalRect(16,72,123,22,width),"Join Now",false,false);
+ rowButton(dc,buttonRect(40,width),"Join Now",false,joinReady&&joinProject==currentFillProject()&&presetLoad[62]);
  rowButton(dc,logicalRect(16,94,123,22,width),"Auto Join",false,false);
  for(int i=8;i<12;++i)rowButton(dc,buttonRect(i,width),actions[i].label,false,fillCmd[i-8]!=0);
  rowButton(dc,logicalRect(142,160,122,22,width),"Gaps",false,false);
@@ -1491,6 +1543,7 @@ static void init(){getMode=(decltype(getMode))g_host->GetFunc("GetGlobalAutomati
 static void shutdown(){close();for(auto& a:actions)if(a.registered){g_host->Register("-gaccel",&a.accel);a.registered=false;} }
 }
 static bool stationaryCommandHook(int command,int){
+  AutomationPanel::observeStopCommand(command);
   if(AutomationPanel::command(command))return true;
   for(int i=0;i<5;++i)if(g_qActions[i].registered&&g_qActions[i].cmd==command){qLinkAction(i);return true;}
   if(!g_wheelInternal)finishWheelUndo();
@@ -5285,7 +5338,7 @@ static void invoke(int a){
  else if(a>=100&&a<111){page=a-100;sub=offset=processingPage=0;}
  else if(a>=200&&a<208){sub=a-200;if(page!=1)offset=0;processingPage=0;}
  else if(a>=240&&a<245){processingPage=a-240;}
- else if(a==1&&apiStop)apiStop();else if(a==2&&apiPlay)apiPlay();else if(a==3&&apiRecord)apiRecord();
+ else if(a==1&&apiStop){AutomationPanel::beforeStop();apiStop();}else if(a==2&&apiPlay)apiPlay();else if(a==3&&apiRecord)apiRecord();
  else if(a==4&&apiRepeat)apiRepeat(apiRepeat(-1)?0:1);
  else if((a==5||a==6)&&apiRewFwd)apiRewFwd(0,a==5?-1:1);
  else if(a==21)offset=std::max(0,offset-MarkerBankSize);
@@ -6024,7 +6077,7 @@ class ILP2Surface final:public IReaperControlSurface{
       case 0x56: if(apiRepeat)apiRepeat(apiRepeat(-1)?0:1);break;
       case 0x5B: if(apiRewFwd)apiRewFwd(0,-1);break;
       case 0x5C: if(apiRewFwd)apiRewFwd(0,1);break;
-      case 0x5D: if(apiStop)apiStop();break;
+      case 0x5D: if(apiStop){AutomationPanel::beforeStop();apiStop();}break;
       case 0x5E: if(apiPlay)apiPlay();break;
       case 0x5F: if(apiRecord)apiRecord();break;
       default:break;
@@ -6478,6 +6531,7 @@ public:
   void Run() override{
     reportPerf();PerfScope total(PerfRun);
     AutomationPanel::servicePreview();
+    AutomationPanel::watchJoin();
     if(g_wheelUndoProject&&(wheelProject()!=g_wheelUndoProject||!stoppedForJog()||
         GetTickCount64()-g_wheelUndoAt>250||(GetAsyncKeyState(VK_LBUTTON)&0x8000)||
         (GetAsyncKeyState(VK_RBUTTON)&0x8000)))finishWheelUndo();
