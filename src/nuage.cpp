@@ -5123,6 +5123,8 @@ static void touchPicker(int x,int y){
  if(dy>=60&&dy<60+PickerRows*PickerRowHeight)choosePicker((dy-60)/PickerRowHeight);
 }
 #include "control_room_mfd.h"
+static void refresh(bool force);
+#include "soft_keys_mfd.h"
 static void model(){
  RenderCacheScope cache;
  bindings.clear();
@@ -5319,9 +5321,7 @@ static void model(){
   add(278,388,112,37,"Auto Punch");
   button(278,426,112,37,"Touch Assist",41);
  }else if(page==5){
-  const char* banks[]={"BANK 1","BANK 2","BANK 3","BANK 4"};
-  for(int i=0;i<4;++i)add(399+i*98,40,96,32,banks[i],"",200+i,sub==i);
-  for(int i=0;i<24;++i)add(8+(i%8)*99,86+(i/8)*78,96,74,"E"+std::to_string(i+1));
+  SoftKeys::model();
   MediaItem* item=itemAt&&itemCount&&itemCount(nullptr)==1?itemAt(nullptr,0):nullptr;
   const char* n[]={"Start","Length","Offset","Volume","Fade-In","Fade-Out","Snap Point","Muted"};
   const char* props[]={"D_POSITION","D_LENGTH","D_SNAPOFFSET","D_VOL","D_FADEINLEN","D_FADEOUTLEN","D_SNAPOFFSET","B_MUTE"};
@@ -5330,10 +5330,11 @@ static void model(){
  }else if(page==3){
    crModel();
   }else if(page==6){
-  const char* n[]={"BANK 1","BANK 2","BANK 3","BANK 4"};for(int i=0;i<4;++i)add(399+i*98,40,96,32,n[i],"",200+i,sub==i);
-  for(int i=0;i<24;++i)add(8+(i%8)*99,86+(i/8)*78,96,74,"U"+std::to_string(i+1),"",0);
- }else if(page==7||page==8||page==9){
-   crModel();
+  SoftKeys::model();
+ }else if(page==9){
+    if(sub>0)SoftKeys::model();else{crModel();SoftKeys::tabs();}
+  }else if(page==7||page==8){
+    crModel();
   }else if(page==10){
   add(8,42,390,33,"SECTION CONTROL","",200,sub==0);
   add(402,42,390,33,"CHANNEL CONTROL","",201,sub==1);
@@ -5430,7 +5431,9 @@ static void refresh(bool force=false){
  if(force||sig!=fingerprint){fingerprint=std::move(sig);InvalidateRect(window,nullptr,FALSE);}
 }
 static void invoke(int a){
- if(crAction(a))crInvoke(a);
+ if(a==SoftKeys::Settings&&SoftKeys::group()>=0)SoftKeys::open(SoftKeys::group(),SoftKeys::bank(),0);
+ else if(SoftKeys::activePage()&&SoftKeys::pad(a)){if(selectionCtrl())SoftKeys::open(SoftKeys::group(),SoftKeys::bank(),a-SoftKeys::Base);else SoftKeys::run(a);}
+ else if(crAction(a))crInvoke(a);
  else if(page==2&&a>=AutomationBase&&a<AutomationBase+AutomationPanel::count)AutomationPanel::execute(a-AutomationBase);
  else if(page==4&&a>=2100&&a<2100+ExtraCount)toggleExtraTransport(a-2100);
  else if(page==10&&faderAction(a)){
@@ -5550,7 +5553,8 @@ static void paint(HDC dc,int w,int h){
  paintGraphs(dc);paintMarkerOverview(dc);
  if(page==2){rect(dc,5,36,790,442,rgb(93,93,93));rect(dc,5,36,790,25,rgb(7,7,7));for(int i=0;i<6;++i){int x=6+i*132;rect(dc,x,97,128,378,rgb(96,96,96));line(dc,x,97,x,475,rgb(10,10,10),2);}}
  for(const auto& c:cells){
-  if(page==2&&c.y>=37){
+   if(SoftKeys::activePage()&&SoftKeys::pad(c.action)){SoftKeys::paint(dc,c);continue;}
+   if(page==2&&c.y>=37){
    if(c.y==37||c.y==98){label(dc,c.name,c.x,c.y,c.w,c.h,13,rgb(222,222,222),c.y==98,true);continue;}
    const bool enabled=c.action>=AutomationBase&&c.action<AutomationBase+AutomationPanel::count;
    COLORREF edge=rgb(12,12,12);rect(dc,c.x,c.y,c.w,c.h,edge);
@@ -5680,7 +5684,7 @@ static void open(){
  ShowWindow(window,GetPrivateProfileIntA("Master","Maximized",0,ini.c_str())?SW_SHOWMAXIMIZED:SW_SHOWNORMAL);
  refresh(true);SetTimer(window,1,100,nullptr);
 }
-static void close(){releaseCRTalk();closePicker();if(window){save();DestroyWindow(window);window=nullptr;}cells.clear();bindings.clear();fingerprint.clear();moving=editing=false;pressedAction=0;}
+static void close(){SoftKeys::close();releaseCRTalk();closePicker();if(window){save();DestroyWindow(window);window=nullptr;}cells.clear();bindings.clear();fingerprint.clear();moving=editing=false;pressedAction=0;}
 }
 
 // REAPER's accelerator callback is called before its normal keyboard
@@ -5696,6 +5700,7 @@ static int surfaceKeyboardAccelerator(MSG* msg,accelerator_register_t*){
   }
   const HWND target=msg->hwnd;
   auto belongs=[&](HWND w){return w&&(target==w||IsChild(w,target));};
+  if(belongs(MasterMFD::SoftKeys::dialog))return -1;
   if(belongs(MasterMFD::window)){
     // The custom search picker must receive text and navigation normally,
     // not trigger project edits for each character entered.
