@@ -406,6 +406,7 @@ static GetTrackSendInfo_Value_t apiSendValue{};
 static SetTrackSendInfo_Value_t apiSetSendValue{};
 static bool (*apiSendUIRead)(MediaTrack*,int,double*,double*)=nullptr;
 static bool (*apiSendUIMute)(MediaTrack*,int,bool*)=nullptr;
+static bool (*apiToggleSendUIMute)(MediaTrack*,int)=nullptr;
 static bool (*apiSendUIVol)(MediaTrack*,int,double,int)=nullptr;
 static bool (*apiSendUIPan)(MediaTrack*,int,double,int)=nullptr;
 static GetSetTrackSendInfo_t apiGetSetSendInfo{};
@@ -3077,9 +3078,9 @@ static void confirmRouteMenu(){
 }
 static void toggleRouteMute(MediaTrack* tr,int slot){
   const int send=nuageRouteSend(tr,slot);
-  if(!auxSendValid(tr,send)||!apiSetSendValue)return;
+  if(!auxSendValid(tr,send)||!apiToggleSendUIMute)return;
   if(apiUndoBegin&&apiUndoEnd)apiUndoBegin(nullptr);
-  apiSetSendValue(tr,0,send,"B_MUTE",auxValue(tr,send,"B_MUTE",0.0)>=0.5?0.0:1.0);
+  apiToggleSendUIMute(tr,sendUIIndex(tr,send));
   if(apiUndoBegin&&apiUndoEnd)apiUndoEnd(nullptr,"ReaNuage output mute",-1);
   redrawNuageRacks();
 }
@@ -6562,6 +6563,7 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
   apiSetSendValue=(SetTrackSendInfo_Value_t)load("SetTrackSendInfo_Value");
   apiSendUIRead=(decltype(apiSendUIRead))load("GetTrackSendUIVolPan");
   apiSendUIMute=(decltype(apiSendUIMute))load("GetTrackSendUIMute");
+  apiToggleSendUIMute=(decltype(apiToggleSendUIMute))load("ToggleTrackSendUIMute");
   apiSendUIVol=(decltype(apiSendUIVol))load("SetTrackSendUIVol");
   apiSendUIPan=(decltype(apiSendUIPan))load("SetTrackSendUIPan");
   apiGetSetSendInfo=(GetSetTrackSendInfo_t)load("GetSetTrackSendInfo");
