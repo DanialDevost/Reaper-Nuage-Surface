@@ -2320,30 +2320,81 @@ static void observePanInstance(int slot,MediaTrack* tr,int fx){
 struct NuagePanSpec {const char* title;const char* names[4];int direction;};
 static const NuagePanSpec panSpecs[9][2]={
  {{"L-R PAN",{"scene X","Left-Right Pan","L-R Pan",nullptr},-1},{"F-R PAN",{"scene Y","Front-Rear Pan","F-R Pan",nullptr},-1}},
- {{"ROTATE SIG",{"Rotate Signal","Scene Rotation","Rotation",nullptr},1},{"ORBIT CTR",{"Orbit Center","Orbit Centre",nullptr,nullptr},1}},
+ {{"INPUT CH",{},1},{"OUTPUT CH",{},1}},
  {{"SIG WIDTH",{"Signal Width","Scene Width",nullptr,nullptr},1},{"SIG DEPTH",{"Signal Depth","Scene Depth",nullptr,nullptr},1}},
- {{"RADIUS",{"Radius","Orbit Radius",nullptr,nullptr},1},{"LFE",{"LFE Level","Global LFE","LFE",nullptr},1}},
- {{"CENTER DIST",{"Center Distribution","Centre Distribution",nullptr,nullptr},1},{"FRONT FOCUS",{"Front Focus",nullptr,nullptr,nullptr},1}},
- {{"SIDE FOCUS",{"Side Focus",nullptr,nullptr,nullptr},1},{"REAR FOCUS",{"Rear Focus",nullptr,nullptr,nullptr},1}},
+ {{"RADIUS",{"Radius","Orbit Radius",nullptr,nullptr},1},{"LFE",{"LFE Level","Global LFE","LFE","scene LFE"},1}},
+ {{"CENTER DIST",{"Center","Center %","Center Distribution","scene center"},1},{"FRONT FOCUS",{"Front Focus",nullptr,nullptr,nullptr},1}},
+ {{"SIDE FOCUS",{"Side","Side %","Side Focus","scene side"},1},{"REAR FOCUS",{"Rear Focus",nullptr,nullptr,nullptr},1}},
  {{"L PAN",{"in 1 X","Left Pan",nullptr,nullptr},-1},{"R PAN",{"in 2 X","Right Pan",nullptr,nullptr},-1}},
  {{"FRONT PAN",{"in 1 Y","Front Pan",nullptr,nullptr},-1},{"REAR PAN",{"in 2 Y","Rear Pan",nullptr,nullptr},-1}},
- {{"B-T PAN",{"scene Z","Bottom-Top Pan","B-T Pan","Elevation"},1},{"", {nullptr,nullptr,nullptr,nullptr},1}}
+ {{"B-T PAN",{"scene Z","Bottom-Top Pan","B-T Pan","Elevation"},1},{"Z SHAPE",{"Z shape","Z-shape","scene Z shape","Elevation Pattern"},1}}
 };
 static int exactPanParam(MediaTrack* t,int fx,const char* wanted){
   return renderParam(t,fx,wanted,true);
 }
 static int nuagePanInputCount(MediaTrack* tr,int fx);
-static int nuageInlinePanParam(MediaTrack* t,int fx){
-  const auto& spec=panSpecs[g_panPage][isAltHeld()?1:0];
-  // The original joystick pages address independent sources. Never
-  // operate on a dormant second input exposed by ReaSurroundPan.
-  if((g_panPage==6||g_panPage==7)&&isAltHeld()&&nuagePanInputCount(t,fx)==1)return -1;
-  for(const auto* name:spec.names){
-    const int p=exactPanParam(t,fx,name);if(p>=0)return p;
-  }
-  // Per-input LFE is equivalent to global LFE only on a mono input.
-  if(g_panPage==3&&isAltHeld()&&nuagePanInputCount(t,fx)==1)return exactPanParam(t,fx,"in 1 LFE");
+static int panParameter(MediaTrack* t,int fx,int page,int layer){
+  if(!t||fx<0||page<0||page>=9)return -1;
+  if((page==6||page==7)&&layer&&nuagePanInputCount(t,fx)==1)return -1;
+  for(const auto* name:panSpecs[page][layer].names){const int p=exactPanParam(t,fx,name);if(p>=0)return p;}
+  if(page==3&&layer&&nuagePanInputCount(t,fx)==1)return exactPanParam(t,fx,"in 1 LFE");
+  if(page==4&&!layer){for(const char* n:{"Centre","Centre %","Center percent","Center level","Center trim","Center gain","Center amount"}){int p=exactPanParam(t,fx,n);if(p>=0)return p;}}
+  if(page==5&&!layer){for(const char* n:{"Side percent","Side level","Side trim","Side gain","Side amount"}){int p=exactPanParam(t,fx,n);if(p>=0)return p;}}
   return -1;
+}
+static int nuageInlinePanParam(MediaTrack* t,int fx){return panParameter(t,fx,g_panPage,isAltHeld()?1:0);}
+static int panShapeSteps(MediaTrack* tr,int fx){
+  const int p=panParameter(tr,fx,8,1);if(p<0||!apiFXSteps)return 0;
+  double step=0,minor=0,major=0;bool toggle=false;
+  if(!apiFXSteps(tr,fx,p,&step,&minor,&major,&toggle)||toggle||step<=0.||step>1.)return 0;
+  const int n=1+(int)std::lround(1./step);
+  return n>=2&&n<=32?n:0;
+}
+struct PanLayout {const char* label;const char* code;int channels;};
+static const PanLayout panLayouts[]={{"Stereo","2",2},{"5.1","6",6},{"7.1","8",8},{"7.1.2","10",10},{"7.1.4","12",12},{"9.1.6","16",16}};
+static constexpr int PanLayoutCount=(int)(sizeof(panLayouts)/sizeof(panLayouts[0]));
+static std::string panOutputCode(MediaTrack* tr,int fx){
+  char buf[64]{};return tr&&fx>=0&&apiFXNamedConfig&&apiFXNamedConfig(tr,fx,"NUMSPEAKERS",buf,sizeof(buf))?buf:"";
+}
+static int panOutputIndex(MediaTrack* tr,int fx){
+  const auto code=panOutputCode(tr,fx);
+  for(int i=0;i<PanLayoutCount;++i)if(code==panLayouts[i].code)return i;
+  return -1;
+}
+static bool setPanConfig(MediaTrack* tr,int fx,bool output,int value){
+  if(!routeValid(tr)||fx<0||fx!=surroundPanFX(tr)||!apiFXSetConfig)return false;
+  if(output&&(value<0||value>=PanLayoutCount))return false;
+  if(!output&&(value<1||value>128))return false;
+  // Preserve existing track width/routing; expand only if necessary.
+  const int wanted=output?panLayouts[value].channels:value;
+  if(apiGetVal&&apiSetVal&&apiGetVal(tr,"I_NCHAN")<wanted)
+    apiSetVal(tr,"I_NCHAN",(double)std::max(2,(wanted+1)&~1));
+  const std::string code=output?panLayouts[value].code:std::to_string(value);
+  return apiFXSetConfig(tr,fx,output?"NUMSPEAKERS":"NUMCHANNELS",code.c_str());
+}
+static void stepPanInput(MediaTrack* tr,int fx,int ticks){
+  const int n=nuagePanInputCount(tr,fx);if(n<1||!ticks)return;
+  const int idx=n==1?0:(n+1)/2;
+  const int next=std::clamp(idx+ticks,0,64);setPanConfig(tr,fx,false,next==0?1:next*2);
+}
+static std::vector<int> panLFEParams(MediaTrack* tr,int fx){
+  std::vector<int> p;const int global=panParameter(tr,fx,3,1);if(global>=0){p.push_back(global);return p;}
+  const int n=nuagePanInputCount(tr,fx);
+  for(int i=1;i<=n;++i){const std::string name="in "+std::to_string(i)+" LFE";const int v=exactPanParam(tr,fx,name.c_str());if(v>=0)p.push_back(v);}
+  return p;
+}
+static void stepPanParameter(MediaTrack* tr,int fx,int page,int layer,int ticks){
+  if(!tr||fx<0||!ticks||!apiFXNormalized||!apiFXSetNormalized)return;
+  if(page==1&&!layer){stepPanInput(tr,fx,ticks);return;}
+  if(page==1&&layer){const int i=panOutputIndex(tr,fx);setPanConfig(tr,fx,true,std::clamp((i<0?0:i)+ticks,0,PanLayoutCount-1));return;}
+  if(page==3&&layer){
+    for(int p:panLFEParams(tr,fx))apiFXSetNormalized(tr,fx,p,clamp01(apiFXNormalized(tr,fx,p)+ticks*(isShiftHeld()?.001:.01)));
+    return;
+  }
+  const int p=panParameter(tr,fx,page,layer);if(p<0)return;
+  const double n=apiFXNormalized(tr,fx,p);
+  if(page==8&&layer){const int steps=panShapeSteps(tr,fx);if(steps>1)apiFXSetNormalized(tr,fx,p,std::clamp((int)std::lround(n*(steps-1))+ticks,0,steps-1)/(double)(steps-1));return;}
+  apiFXSetNormalized(tr,fx,p,clamp01(n+panSpecs[page][layer].direction*ticks*(isShiftHeld()?.001:.01)));
 }
 static int inlinePanSwitchParam(MediaTrack* t,int fx){
   return g_panPage==0&&!isAltHeld()?exactPanParam(t,fx,"pan defeat"):-1;
@@ -2355,11 +2406,15 @@ static Param inlinePanParam(MediaTrack* track,int fx,int param,const char* title
   if(apiFXFormatted)apiFXFormatted(track,fx,param,value,sizeof(value));
   return {title,value[0]?value:"--",clamp01(apiFXNormalized(track,fx,param))};
 }
-static Param getInlinePan(MediaTrack* track){
-  const int fx=surroundPanFX(track);
-  const auto& spec=panSpecs[g_panPage][isAltHeld()?1:0];
-  return inlinePanParam(track,fx,nuageInlinePanParam(track,fx),spec.title);
+static Param panRead(MediaTrack* tr,int fx,int page,int layer){
+  const char* title=panSpecs[page][layer].title;
+  if(!tr||fx<0)return {title,"--",0};
+  if(page==1&&!layer){int n=nuagePanInputCount(tr,fx);return {title,n>0?std::to_string(n):"--",n>0?n/128.:0.};}
+  if(page==1&&layer){int i=panOutputIndex(tr,fx);const auto code=panOutputCode(tr,fx);return {title,i>=0?panLayouts[i].label:code.empty()?"--":"Custom "+code,i>=0?i/(double)(PanLayoutCount-1):0.};}
+  if(page==3&&layer){const auto params=panLFEParams(tr,fx);if(params.empty())return {title,"--",0.};auto p=inlinePanParam(tr,fx,params.front(),title);if(params.size()>1){double sum=0;for(int k:params)sum+=apiFXNormalized(tr,fx,k);p.norm=sum/params.size();p.title="LFE ALL";}return p;}
+  return inlinePanParam(tr,fx,panParameter(tr,fx,page,layer),title);
 }
+static Param getInlinePan(MediaTrack* track){return panRead(track,surroundPanFX(track),g_panPage,isAltHeld()?1:0);}
 // Dream II AIR EQ VST3, based on the supplied exact 33-parameter order.
 // Each original Fairlight Dual Controller EQ page becomes two inline pages:
 // A: band gain / Q, press band-in / shape (plugin bands 2..5)
@@ -3228,6 +3283,15 @@ static bool routeMenuValid(){
     (g_routeMenu.focus?unitFocusTrack(g_routeMenu.panel)==g_routeMenu.track:!unitFocused(g_routeMenu.panel)&&trackAt(g_bank+g_routeMenu.panel*8+g_routeMenu.strip)==g_routeMenu.track)&&
     (!apiProjectChangeCount||apiProjectChangeCount(nullptr)==g_routeMenu.state);
 }
+static constexpr int PanOutputMenuRack=100;
+static void openPanOutputMenu(int panel,int strip){
+  closeRouteMenu();MediaTrack* tr=unitFocused(panel)?unitFocusTrack(panel):trackAt(g_bank+panel*8+strip);
+  const int fx=surroundPanFX(tr);if(!routeValid(tr)||fx<0||!apiFXSetConfig)return;
+  RouteMenu m;m.open=true;m.focus=unitFocused(panel);m.panel=panel;m.strip=strip;m.rack=PanOutputMenuRack;m.track=tr;
+  m.state=apiProjectChangeCount?apiProjectChangeCount(nullptr):-1;
+  for(int i=0;i<PanLayoutCount;++i)m.options.push_back({panLayouts[i].label,i,nullptr});
+  m.selected=std::max(0,panOutputIndex(tr,fx));g_routeMenu=std::move(m);redrawNuageRacks();
+}
 static void openVCAMenu(int panel,int strip){
   closeRouteMenu();
   MediaTrack* tr=unitFocused(panel)?unitFocusTrack(panel):trackAt(g_bank+panel*8+strip);
@@ -3424,6 +3488,7 @@ static void confirmRouteMenu(){
   const RouteMenu& m=g_routeMenu;const RouteOption choice=m.options[m.selected];
   MediaTrack* tr=m.track;const int slot=m.slot,rack=m.rack,panel=m.panel,strip=m.strip;
   closeRouteMenu();
+  if(rack==PanOutputMenuRack){if(!setPanConfig(tr,surroundPanFX(tr),true,choice.input))routeNotice("Panner output layout unavailable");redrawNuageRacks();return;}
   if(rack==RackVCA){selectVCAGroup(tr,choice.input);redrawNuageRacks();return;}
   if(rack==RackInserts){
     const int fx=insertFX(tr,slot);
@@ -3783,13 +3848,15 @@ static EncoderSwitch encoderSwitch(MediaTrack* tr,int panel,int strip){
   }
   if(g_panMode){
     const int fx=surroundPanFX(tr),p=inlinePanSwitchParam(tr,fx);
+    if(g_panPage==1&&isAltHeld())return {"SELECT",fx>=0&&apiFXSetConfig,menu};
+    if(g_panPage==8&&isAltHeld())return {"SHAPE",panShapeSteps(tr,fx)>1,false};
     return {"DEFEAT",p>=0,p>=0&&apiFXNormalized&&apiFXNormalized(tr,fx,p)>=.5};
   }
   return {};
 }
 // Focus assignments are explicitly resolved by name, not generic FX-index
 // arithmetic. All sixteen encoders address one REAPER-selected track.
-enum FocusKind {FocusNone,FocusFX,FocusSend,FocusRoute,FocusInsert,FocusGroup};
+enum FocusKind {FocusNone,FocusFX,FocusSend,FocusRoute,FocusInsert,FocusGroup,FocusPan};
 struct FocusCell {
   FocusKind kind=FocusNone;int fx=-1,param=-1,toggle=-1,slot=-1,rack=-1,steps=0,dir=1;
   bool pan=false;std::string title,button;
@@ -3854,17 +3921,16 @@ static FocusCell focusCell(MediaTrack* tr,int unit,int index){
   }else if(rack<0){
     const int page=f.page*4+index/2,layer=index%2;
     if(page>=9)return c;
-    const auto& p=panSpecs[page][layer];c.kind=FocusFX;c.fx=surroundPanFX(tr);c.title=p.title;c.dir=p.direction;
-    // Resolve exact scene/source names. Never bind a missing parameter to a different control.
-    for(auto name:p.names){c.param=exactPanParam(tr,c.fx,name);if(c.param>=0)break;}
-    if(page==3&&layer==1&&c.param<0&&nuagePanInputCount(tr,c.fx)==1)c.param=exactPanParam(tr,c.fx,"in 1 LFE");
-    if((page==6||page==7)&&layer==1&&nuagePanInputCount(tr,c.fx)==1)c.param=-1;
+    const auto& p=panSpecs[page][layer];c.kind=FocusPan;c.fx=surroundPanFX(tr);c.title=p.title;c.dir=p.direction;c.slot=page*2+layer;
+    c.param=panParameter(tr,c.fx,page,layer);
+    if(page==8&&layer)c.steps=panShapeSteps(tr,c.fx);
     if(page==0&&layer==0){c.toggle=exactPanParam(tr,c.fx,"pan defeat");c.button="DEFEAT";}
     return c;
   }
   return c;
 }
 static Param focusRead(MediaTrack* tr,const FocusCell& c){
+  if(c.kind==FocusPan)return panRead(tr,c.fx,c.slot/2,c.slot%2);
   if(c.kind==FocusFX){
     // The current plugin's two mid bands are fixed Bell filters. Display
     // their actual fixed shape without inventing an adjustable parameter.
@@ -3884,7 +3950,8 @@ static Param focusRead(MediaTrack* tr,const FocusCell& c){
 }
 static EncoderSwitch focusSwitch(MediaTrack* tr,const FocusCell& c,int panel,int strip){
   const bool menu=g_routeMenu.open&&g_routeMenu.panel==panel&&g_routeMenu.strip==strip;
-  if(c.kind==FocusFX)return {c.button,c.toggle>=0,c.toggle>=0&&apiFXNormalized&&apiFXNormalized(tr,c.fx,c.toggle)>=.5};
+  if(c.kind==FocusPan&&c.slot==3)return {"SELECT",c.fx>=0&&apiFXSetConfig,menu};
+  if(c.kind==FocusFX||c.kind==FocusPan)return {c.button,c.toggle>=0,c.toggle>=0&&apiFXNormalized&&apiFXNormalized(tr,c.fx,c.toggle)>=.5};
   if(c.kind==FocusSend){
     const int send=nuageRouteSend(tr,logicalRouteSlot(c.rack,c.slot));const bool valid=auxSendValid(tr,send);
     if(isShiftHeld()){const bool pre=valid&&auxValue(tr,send,"I_SENDMODE",0)!=0;return {pre?"PRE":"POST",valid,pre};}
@@ -3919,7 +3986,7 @@ static FlipBinding flipBinding(int unit,int strip){
   b.track=tr;
   if(unitFocused(unit)){
     const auto c=focusCell(tr,unit,strip);b.title=c.title;
-    if(c.kind==FocusFX){b.fx=c.fx;b.param=c.param;b.steps=c.steps;b.dir=c.dir;}
+    if(c.kind==FocusFX||c.kind==FocusPan){b.fx=c.fx;b.param=c.param;b.steps=c.steps;b.dir=c.dir;}
     else if(c.kind==FocusSend){b.slot=logicalRouteSlot(c.rack,c.slot);b.pan=c.pan;}
   }else if(g_stripMode){
     const auto& spec=stripSpecs[g_stripPage];const int k=isAltHeld()?1:0;
@@ -3971,7 +4038,8 @@ static void setFlipNorm(const FlipBinding& b,double n){
 static void turnFocus(int panel,int strip,int ticks){
   MediaTrack* tr=unitFocusTrack(panel);if(!routeValid(tr))return;
   const auto c=focusCell(tr,panel,strip);
-  if(c.kind==FocusFX&&c.param>=0&&apiFXNormalized&&apiFXSetNormalized){
+  if(c.kind==FocusPan){if(c.slot==3){openPanOutputMenu(panel,strip);if(g_routeMenu.open)moveRouteMenu(ticks);}else stepPanParameter(tr,c.fx,c.slot/2,c.slot%2,ticks);}
+  else if(c.kind==FocusFX&&c.param>=0&&apiFXNormalized&&apiFXSetNormalized){
     double v=clamp01(apiFXNormalized(tr,c.fx,c.param));
     if(c.steps>1)v=std::clamp((int)std::lround(v*(c.steps-1))+ticks*c.dir,0,c.steps-1)/(double)(c.steps-1);
     else v=clamp01(v+ticks*c.dir*(isShiftHeld()?.001:.005));
@@ -3987,7 +4055,9 @@ static void turnFocus(int panel,int strip,int ticks){
 static void pressFocus(int panel,int strip){
   MediaTrack* tr=unitFocusTrack(panel);if(!routeValid(tr))return;
   const auto c=focusCell(tr,panel,strip);
-  if(c.kind==FocusFX&&c.toggle>=0&&apiFXNormalized&&apiFXSetNormalized)
+  if(c.kind==FocusPan&&c.slot==3)openPanOutputMenu(panel,strip);
+  else if(c.kind==FocusPan&&c.slot==17)stepPanParameter(tr,c.fx,8,1,1);
+  else if((c.kind==FocusFX||c.kind==FocusPan)&&c.toggle>=0&&apiFXNormalized&&apiFXSetNormalized)
     apiFXSetNormalized(tr,c.fx,c.toggle,apiFXNormalized(tr,c.fx,c.toggle)>=.5?0.:1.);
   else if(c.kind==FocusSend){
     const int logical=logicalRouteSlot(c.rack,c.slot);
@@ -6409,14 +6479,8 @@ class ILP2Surface final:public IReaperControlSurface{
       changeInlineEQ(track,ticks);
     }else if(g_panMode){
       const int fx=surroundPanFX(track);
-      const int parameter=nuageInlinePanParam(track,fx);
-      if(fx<0||parameter<0||!apiFXNumParams||parameter>=apiFXNumParams(track,fx)
-         ||!apiFXNormalized||!apiFXSetNormalized)return;
-      const double value=apiFXNormalized(track,fx,parameter);
-      // ReaSurroundPan's L-R and F-R encoder directions are reversed
-      // relative to the physical QCon rotation. B-T and LFE are unchanged.
-      const int direction=panSpecs[g_panPage][isAltHeld()?1:0].direction;
-      apiFXSetNormalized(track,fx,parameter,clamp01(value+direction*ticks*0.01));
+      if(g_panPage==1&&isAltHeld()){openPanOutputMenu(unit,strip);if(g_routeMenu.open)moveRouteMenu(ticks);}
+      else stepPanParameter(track,fx,g_panPage,isAltHeld()?1:0,ticks);
     }
     for(HWND w:g_windows)if(w)InvalidateRect(w,nullptr,FALSE);
   }
@@ -6652,7 +6716,9 @@ class ILP2Surface final:public IReaperControlSurface{
         MediaTrack* track=trackAt(g_bank+unit*8+(m[1]-0x20));
         const int fx=surroundPanFX(track);
         const int param=inlinePanSwitchParam(track,fx);
-        if(track&&fx>=0&&param>=0&&apiFXNormalized&&apiFXSetNormalized){
+        if(g_panPage==1&&isAltHeld())openPanOutputMenu(unit,strip);
+        else if(g_panPage==8&&isAltHeld())stepPanParameter(track,fx,8,1,1);
+        else if(track&&fx>=0&&param>=0&&apiFXNormalized&&apiFXSetNormalized){
           const double now=apiFXNormalized(track,fx,param);
           apiFXSetNormalized(track,fx,param,now>=0.5?0.0:1.0);
           for(HWND w:g_windows)if(w)InvalidateRect(w,nullptr,FALSE);
