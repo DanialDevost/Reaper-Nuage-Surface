@@ -1236,24 +1236,119 @@ static void execute(int i){
  for(auto& a:actions)if(a.cmd&&apiJogRefreshToolbar)apiJogRefreshToolbar(a.cmd);}
  if(window)InvalidateRect(window,nullptr,FALSE);
 }
-static RECT buttonRect(int i,int width){int cols=i<8?3:4;int n=i<8?i-1:i<12?i-8:(i-12)%8;int col=n%cols,row=n/cols;int w=(std::max(width,160)-8*(cols+1))/cols;int y=(i<8?34:i<12?216:294+((i-12)/8)*110)+row*38;return RECT{8+col*(w+8),y,8+col*(w+8)+w,y+32};}
+// N8-inspired original GDI layout. All painting and hit testing share
+// the same logical coordinates; no Steinberg graphics are embedded.
+static RECT logicalRect(int x,int y,int w,int h,int width){
+ return RECT{MulDiv(x,width,934),y,MulDiv(x+w,width,934),y+h};
+}
+static RECT buttonRect(int i,int width){
+ if(i>=1&&i<=7){
+  const int xs[]={0,16,72,145,225,267,44,100};
+  const int ws[]={0,28,28,80,81,123,28,36};
+  if(i==5)return logicalRect(267,72,123,22,width);
+  return logicalRect(xs[i],15,ws[i],23,width);
+ }
+ if(i>=8&&i<12)return logicalRect(142,72+(i-8)*22,122,22,width);
+ if(i>=12&&i<count){
+  const int group=(i-12)/8,cat=(i-12)%8;
+  const int columns[]={676,551,801};
+  const int rows[]={0,1,6,2,3,4,5,8};
+  return logicalRect(columns[group],72+rows[cat]*22,122,22,width);
+ }
+ return RECT{};
+}
 static void fill(HDC dc,RECT r,COLORREF c){HBRUSH b=CreateSolidBrush(c);FillRect(dc,&r,b);DeleteObject(b);}
+static void rounded(HDC dc,RECT r,COLORREF color,COLORREF edge,int radius){
+ HBRUSH brush=CreateSolidBrush(color);HPEN pen=CreatePen(PS_SOLID,1,edge);
+ auto oldB=SelectObject(dc,brush);auto oldP=SelectObject(dc,pen);
+ RoundRect(dc,r.left,r.top,r.right,r.bottom,radius,radius);
+ SelectObject(dc,oldB);SelectObject(dc,oldP);DeleteObject(brush);DeleteObject(pen);
+}
+static void centered(HDC dc,RECT r,const char* text,COLORREF color){
+ SetTextColor(dc,color);DrawTextA(dc,text,-1,&r,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
+}
+static void topButton(HDC dc,RECT r,bool active,const char* text,bool enabled=true){
+ COLORREF c=active?RGB(227,235,240):RGB(148,157,166);
+ if(!enabled)c=RGB(104,112,120);
+ rounded(dc,r,c,RGB(47,54,61),4);
+ RECT shine=r;shine.left+=2;shine.right-=2;shine.top++;shine.bottom=shine.top+1;fill(dc,shine,active?RGB(255,255,255):RGB(179,187,194));
+ centered(dc,r,text,enabled?RGB(18,24,30):RGB(66,72,79));
+}
+static void rowButton(HDC dc,RECT r,const char* text,bool active,bool enabled){
+ if(active)fill(dc,r,RGB(76,113,139));
+ RECT line=r;line.top=line.bottom-1;line.left+=2;line.right-=2;fill(dc,line,RGB(54,61,68));
+ centered(dc,r,text,!enabled?RGB(91,98,105):active?RGB(247,250,252):RGB(218,223,228));
+}
 static LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM w,LPARAM l){
  switch(msg){
  case WM_ERASEBKGND:return 1;
  case WM_TIMER:{static int last=-1;static ReaProject* project=nullptr;auto* now=apiWheelProject?apiWheelProject(-1,nullptr,0):nullptr;int change=apiProjectChangeCount?apiProjectChangeCount(now):-1;if(now!=project||change!=last){project=now;last=change;refreshVisibility();}InvalidateRect(h,nullptr,FALSE);return 0;}
  case WM_CLOSE:close();return 0;
  case WM_DESTROY:KillTimer(h,1);return 0;
+ case WM_GETMINMAXINFO:{auto* m=(MINMAXINFO*)l;m->ptMinTrackSize.x=820;m->ptMinTrackSize.y=355;return 0;}
  case WM_LBUTTONUP:{RECT r;GetClientRect(h,&r);POINT pt{(short)LOWORD(l),(short)HIWORD(l)};for(int i=1;i<count;++i){RECT b=buttonRect(i,r.right);if(PtInRect(&b,pt)){execute(i);break;}}return 0;}
- case WM_PAINT:{PAINTSTRUCT ps;HDC dc=BeginPaint(h,&ps);RECT r;GetClientRect(h,&r);fill(dc,r,RGB(52,57,63));SetBkMode(dc,TRANSPARENT);SetTextColor(dc,RGB(230,233,236));SelectObject(dc,GetStockObject(DEFAULT_GUI_FONT));RECT title{8,4,r.right-8,29};DrawTextA(dc,"GLOBAL AUTOMATION",-1,&title,DT_LEFT|DT_VCENTER|DT_SINGLELINE);
- int mode=getMode?getMode():-999;
- for(int i=1;i<count;++i){RECT b=buttonRect(i,r.right);bool on=i>=12?hidden[(i-12)/8][(i-12)%8]:i>=8?pendingFill==i-8:mode==actions[i].mode;COLORREF c=on?(i==1?RGB(55,121,75):i==2?RGB(161,62,66):RGB(66,123,155)):RGB(69,75,82);fill(dc,b,c);SetTextColor(dc,(i>=12&&!available[(i-12)/8][(i-12)%8])||(i>=8&&i<12&&!fillCmd[i-8])?RGB(130,135,140):RGB(230,233,236));DrawTextA(dc,actions[i].label,-1,&b,DT_CENTER|DT_VCENTER|DT_SINGLELINE);}
- SetTextColor(dc,RGB(230,233,236));RECT f{8,188,r.right-8,214},v{8,266,r.right-8,292};DrawTextA(dc,fillStatus.c_str(),-1,&f,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);DrawTextA(dc,"SUSPEND WRITE",-1,&v,DT_LEFT|DT_VCENTER|DT_SINGLELINE);RECT rd{8,376,r.right-8,402},sh{8,486,r.right-8,512};DrawTextA(dc,"SUSPEND READ",-1,&rd,DT_LEFT|DT_VCENTER|DT_SINGLELINE);DrawTextA(dc,"SHOW / HIDE ENVELOPES",-1,&sh,DT_LEFT|DT_VCENTER|DT_SINGLELINE);RECT status{8,154,r.right-8,180};DrawTextA(dc,mode==-1?"Individual track automation modes":"Global override active",-1,&status,DT_LEFT|DT_SINGLELINE|DT_VCENTER);EndPaint(h,&ps);return 0;}
+ case WM_PAINT:{
+ PAINTSTRUCT ps;HDC target=BeginPaint(h,&ps);RECT r;GetClientRect(h,&r);int width=r.right;
+ if(width<=0||r.bottom<=0){EndPaint(h,&ps);return 0;}
+ HDC dc=CreateCompatibleDC(target);HBITMAP bmp=CreateCompatibleBitmap(target,width,r.bottom);auto oldBmp=SelectObject(dc,bmp);
+ fill(dc,r,RGB(12,15,17));SetBkMode(dc,TRANSPARENT);
+ HFONT font=CreateFontA(-15,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,"Segoe UI");
+ HFONT small=CreateFontA(-12,0,0,0,FW_SEMIBOLD,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,"Segoe UI");
+ auto oldFont=SelectObject(dc,small);
+ rounded(dc,logicalRect(8,7,918,277,width),RGB(45,51,58),RGB(120,129,137),12);
+ fill(dc,logicalRect(16,44,906,1,width),RGB(103,111,119));
+ const int mode=getMode?getMode():-999;
+ topButton(dc,buttonRect(1,width),mode==1,"R");
+ topButton(dc,buttonRect(6,width),mode==5,"Off");
+ topButton(dc,buttonRect(2,width),mode==3,"W");
+ topButton(dc,buttonRect(7,width),mode==-1,"Auto");
+ topButton(dc,buttonRect(3,width),mode==2,"Touch");
+ topButton(dc,buttonRect(4,width),mode==4,"Auto-Latch");
+ topButton(dc,logicalRect(306,15,80,23,width),false,"Cross-Over",false);
+ topButton(dc,logicalRect(395,15,76,23,width),false,"Trim",false);
+ topButton(dc,logicalRect(673,15,121,23,width),false,"Functions",false);
+ topButton(dc,logicalRect(803,15,120,23,width),false,"Passes",false);
+ const int x[]={16,142,267,392,551,676,801};
+ const int widths[]={123,122,123,157,122,122,122};
+ const int heights[]={88,132,110,222,222,222,222};
+ const char* heads[]={"Join","Fill","Preview","Punch Log","Suspend Read","Suspend Write","Show"};
+ SelectObject(dc,font);
+ for(int j=0;j<7;++j){
+  rounded(dc,logicalRect(x[j],53,widths[j],heights[j],width),RGB(65,72,79),RGB(45,51,58),8);
+  RECT header=logicalRect(x[j],53,widths[j],18,width);fill(dc,header,RGB(97,105,113));centered(dc,header,heads[j],RGB(14,20,25));
+ }
+ rowButton(dc,logicalRect(16,72,123,22,width),"Join Now",false,false);
+ rowButton(dc,logicalRect(16,94,123,22,width),"Auto Join",false,false);
+ for(int i=8;i<12;++i)rowButton(dc,buttonRect(i,width),actions[i].label,pendingFill==i-8,fillCmd[i-8]!=0);
+ rowButton(dc,logicalRect(142,160,122,22,width),"Gaps",false,false);
+ rowButton(dc,buttonRect(5,width),"Preview",mode==6,true);
+ rowButton(dc,logicalRect(267,94,123,22,width),"Suspend",false,false);
+ rowButton(dc,logicalRect(267,116,123,22,width),"Punch",false,false);
+ rowButton(dc,logicalRect(267,138,123,22,width),"Punch on Play",false,false);
+ rounded(dc,logicalRect(267,230,123,45,width),RGB(65,72,79),RGB(45,51,58),8);
+ rowButton(dc,logicalRect(267,230,123,22,width),"Auto Punch",false,false);
+ rowButton(dc,logicalRect(267,252,123,22,width),"Touch Assist",false,false);
+ fill(dc,logicalRect(393,72,155,179,width),RGB(75,82,89));
+ rowButton(dc,logicalRect(393,252,77,22,width),"Load",false,false);
+ rowButton(dc,logicalRect(471,252,77,22,width),"Delete",false,false);
+ for(int i=12;i<count;++i){
+  int g=(i-12)/8,k=(i-12)%8;
+  const char* text=k==4?"Dynamics":g==2&&k==7?"All":actions[i].label;
+  bool on=g==2?available[g][k]&&!hidden[g][k]:hidden[g][k];
+  rowButton(dc,buttonRect(i,width),text,on,available[g][k]);
+ }
+ for(int j=0;j<2;++j)rowButton(dc,logicalRect(j?676:551,226,122,22,width),"Others",false,false);
+ rowButton(dc,logicalRect(801,226,122,22,width),"Used Only",false,false);
+ // Keep status visible in the narrow footer without altering the reference geometry.
+ SelectObject(dc,small);SetTextColor(dc,RGB(171,180,188));RECT status=logicalRect(16,288,902,22,width);
+ DrawTextA(dc,fillStatus.c_str(),-1,&status,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
+ BitBlt(target,0,0,width,r.bottom,dc,0,0,SRCCOPY);
+ SelectObject(dc,oldFont);DeleteObject(font);DeleteObject(small);SelectObject(dc,oldBmp);DeleteObject(bmp);DeleteDC(dc);EndPaint(h,&ps);return 0;}
  }
  return DefWindowProcA(h,msg,w,l);
 }
 static void show(){if(window){close();return;}WNDCLASSA wc{};wc.lpfnWndProc=proc;wc.hInstance=g_dll;wc.lpszClassName="ReaNuageAutomationPanel";wc.hCursor=LoadCursor(nullptr,IDC_ARROW);RegisterClassA(&wc);
- window=CreateWindowExA(WS_EX_TOOLWINDOW,wc.lpszClassName,"ReaNuage Automation Panel",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_THICKFRAME, CW_USEDEFAULT,CW_USEDEFAULT,440,650,g_host->hwnd_main,nullptr,g_dll,nullptr);
+ window=CreateWindowExA(WS_EX_TOOLWINDOW,wc.lpszClassName,"ReaNuage Automation Panel",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_THICKFRAME, CW_USEDEFAULT,CW_USEDEFAULT,950,355,g_host->hwnd_main,nullptr,g_dll,nullptr);
  if(window){refreshVisibility();if(dockAdd&&dockRemove){dockAdd(window,"Automation Panel",-1,true);docked=true;}ShowWindow(window,SW_SHOW);SetTimer(window,1,150,nullptr);}
 }
 static bool command(int cmd){for(int i=0;i<count;++i)if(actions[i].registered&&actions[i].cmd==cmd){if(i==0)show();else execute(i);return true;}return false;}
