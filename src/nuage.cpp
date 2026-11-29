@@ -210,7 +210,7 @@ static void (*g_surfaceControl)(void*,int)=nullptr;
 enum NuageRack {RackRouting,RackPre,RackInserts,RackEQ,RackStrip,RackSends,RackCues,RackVCA,RackCount};
 struct UnitFocus {bool active=false;int rack=-1,page=0;MediaTrack* track=nullptr;std::string guid;};
 static UnitFocus g_unitFocus[2];
-namespace PluginEdit { static bool active(int);static int count(int);static int current(int);static void setPage(int,int);static void close(int,bool); }
+namespace PluginEdit { static bool active(int);static int count(int);static int current(int);static void setPage(int,int);static void close(int,bool);static int target(int);static void choose(int); }
 static bool unitFocused(int unit){return unit>=0&&unit<2&&g_unitFocus[unit].active;}
 static int g_focusOwner=-1;
 static bool g_channelSettings=false;
@@ -281,7 +281,9 @@ struct KnobsetInfo {int* page;int count,selector;};
 // onto a different button when ALT is released.
 static int g_assignmentSelector=0x2A;
 // Shared physical and touchscreen assignment path.
-static void assignSurfaceRack(int rack,int selector){
+static void assignSurfaceRack(int rack,int selector,int source=-1){
+  const int editor=PluginEdit::target(source);
+  if(editor>=0)PluginEdit::close(editor,true);
   g_routingMode=rack==RackRouting;g_vcaMode=rack==RackVCA;
   g_insertMode=rack==RackInserts;g_stripMode=rack==RackStrip;
   g_auxMode=rack==RackSends||rack==RackCues;g_cueMode=rack==RackCues;
@@ -321,7 +323,9 @@ static KnobsetInfo activeKnobset(int unit=-1){
 }
 // Page commands, like knobset selectors, are surface-global. Inline and
 // focused layouts have different page counts, so validate them separately.
-static bool selectKnobsetAbsolutePage(int page){
+static bool selectKnobsetAbsolutePage(int page,int source=-1){
+  const int editor=PluginEdit::target(source);
+  if(editor>=0){PluginEdit::setPage(editor,page);return true;}
   bool handled=false;
   auto select=[&](KnobsetInfo k){
     if(k.page&&page>=0&&page<k.count){*k.page=page;handled=true;}
@@ -331,8 +335,10 @@ static bool selectKnobsetAbsolutePage(int page){
   if(handled)redrawNuageRacks();
   return handled;
 }
-static bool selectKnobsetPage(int key){return selectKnobsetAbsolutePage(key+(isShiftHeld()?8:0));}
-static bool stepKnobsetPage(int delta){
+static bool selectKnobsetPage(int key,int source=-1){return selectKnobsetAbsolutePage(key+(isShiftHeld()?8:0),source);}
+static bool stepKnobsetPage(int delta,int source=-1){
+  const int editor=PluginEdit::target(source);
+  if(editor>=0){PluginEdit::setPage(editor,PluginEdit::current(editor)+delta);return true;}
   bool handled=false;
   auto step=[&](KnobsetInfo k){
     if(k.page&&k.count>0){*k.page=std::clamp(*k.page+delta,0,k.count-1);handled=true;}
@@ -343,8 +349,9 @@ static bool stepKnobsetPage(int delta){
   return handled;
 }
 static int knobsetLED(int note,int unit){
-  if(PluginEdit::active(unit)){
-    const int page=PluginEdit::current(unit),count=PluginEdit::count(unit);
+  const int editor=PluginEdit::target(unit);
+  if(editor>=0&&(PluginEdit::active(unit)||unit<0||note==0x30||note==0x31||(note>=0x36&&note<=0x3D))){
+    const int page=PluginEdit::current(editor),count=PluginEdit::count(editor);
     if(note==0x33||note==0x2B)return 127;
     if(note==0x30)return page>0?127:0;
     if(note==0x31)return page+1<count?127:0;
@@ -4670,7 +4677,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
     rect(dc,contentX,top,contentW,bottom-top,shade(base,-12));
     rect(dc,contentX,top,contentW,Y(21),header);
     const auto pages=activeKnobset(panel);
-    const std::string focusTitle=std::string(focusModeName(panel))+(pages.page?"   |   PAGE "+std::to_string(*pages.page+1)+" / "+std::to_string(pages.count):"");
+    const std::string focusTitle=PluginEdit::active(panel)?"PLUG-IN EDIT   |   PAGE "+std::to_string(PluginEdit::current(panel)+1)+" / "+std::to_string(PluginEdit::count(panel)):std::string(focusModeName(panel))+(pages.page?"   |   PAGE "+std::to_string(*pages.page+1)+" / "+std::to_string(pages.count):"");
     label(dc,focusTitle,contentX+6,top,contentW-12,Y(21),font(13),ink,true,true);
     if(rack==RackStrip){
       paintFocusStrip(dc,focus,panel,g_unitFocus[panel].page,contentX+3,body,contentW-6,h,base,ink);
@@ -5499,31 +5506,37 @@ static void model(){
   }else if(page==10){
   add(8,42,390,33,"SECTION CONTROL","",200,sub==0);
   add(402,42,390,33,"CHANNEL CONTROL","",201,sub==1);
+  const int editor=PluginEdit::target(-1);
   const int unit=unitFocused(g_focusOwner)?g_focusOwner:-1;
   const auto k=activeKnobset(unit);
+  const int pageCount=editor>=0?PluginEdit::count(editor):k.count;
   const int rack=unitFocused(unit)?g_unitFocus[unit].rack:currentInlineRack();
   const int count=surfaceTrackCount();
   const bool ready=g_surfaceControl!=nullptr;
   if(sub==0){
-   const int pg=k.page?*k.page:0;
+   const int pg=editor>=0?PluginEdit::current(editor):k.page?*k.page:0;
+   if(upperPages&&pageCount<=8)upperPages=false;
    for(int i=0;i<8;++i){
     const int p=i+(upperPages?8:0);
-    add(10+i*98,84,94,47,std::to_string(p+1),"",ready&&p<k.count?FaderBase+p:0,p==pg&&p<k.count);
+    add(10+i*98,84,94,47,std::to_string(p+1),"",ready&&p<pageCount?FaderBase+p:0,p==pg&&p<pageCount);
    }
    add(10,137,190,40,"PAGES 1 - 8","",FaderBase+16,!upperPages);
-   add(204,137,190,40,"PAGES 9 - 16","",k.count>8?FaderBase+17:0,upperPages&&k.count>8);
+   add(204,137,190,40,"PAGES 9 - 16","",pageCount>8?FaderBase+17:0,upperPages&&pageCount>8);
    add(398,137,190,40,"PREVIOUS","",ready&&pg>0?FaderBase+18:0,pg>0);
-   add(592,137,198,40,"NEXT","",ready&&pg+1<k.count?FaderBase+19:0,pg+1<k.count);
+   add(592,137,198,40,"NEXT","",ready&&pg+1<pageCount?FaderBase+19:0,pg+1<pageCount);
    const char* labels[]={"METER","VCA","PRE","ROUTING","PAN","SENDS","CUES","INSERT","DYN","EQ","QUICK CTRL","EDIT"};
    const int racks[]={-99,RackVCA,RackPre,RackRouting,-1,RackSends,RackCues,RackInserts,RackStrip,RackEQ,-98,-97};
    const COLORREF colors[]={rgb(100,112,120),rgb(133,171,191),rgb(47,191,47),rgb(133,171,191),rgb(191,47,47),rgb(47,119,191),rgb(47,191,167),rgb(47,191,191),rgb(191,95,47),rgb(35,140,35),rgb(100,112,120),rgb(133,171,191)};
    for(int i=0;i<12;++i){
     const bool available=ready&&i!=10;
-    const bool active=i==0?g_openRack<0&&!g_channelSettings:i==11?g_channelSettings:racks[i]==rack;
+    const bool active=editor>=0?(i==11||i==7):i==0?g_openRack<0&&!g_channelSettings:i==11?g_channelSettings:racks[i]==rack;
     add(10+(i%4)*196,184+(i/4)*68,192,64,labels[i],i==10?"Not mapped":"",available?FaderBase+20+i:0,active,colors[i]);
    }
-   bottom(0,"Knobset",rack<0?"PAN":rack==RackStrip?"DYN":rack==RackInserts?"INSERT":rack==RackSends?"SENDS":rack==RackCues?"CUES":rack==RackPre?"PRE":rack==RackRouting?"ROUTING":rack==RackVCA?"VCA":"EQ");
-   bottom(1,"Page",std::to_string(pg+1)+" / "+std::to_string(k.count));
+   if(editor>=0){
+    for(int u=0;u<2;++u){const int fx=PluginEdit::resolve(u);add(10+u*390,394,386,54,"FADER UNIT "+std::to_string(u+1),fx>=0?insertName(PluginEdit::units[u].track,fx):"No plug-in open",fx>=0?FaderBase+84+u:0,editor==u);}
+   }
+   bottom(0,"Knobset",editor>=0?"PLUG-IN "+std::to_string(editor+1):rack<0?"PAN":rack==RackStrip?"DYN":rack==RackInserts?"INSERT":rack==RackSends?"SENDS":rack==RackCues?"CUES":rack==RackPre?"PRE":rack==RackRouting?"ROUTING":rack==RackVCA?"VCA":"EQ");
+   bottom(1,"Page",std::to_string(pg+1)+" / "+std::to_string(pageCount));
    bottom(3,"Q-LINK","",FaderBase+60,g_qLink);
     bottom(4,"ABS","",FaderBase+61,g_qAbs);
     bottom(5,"SUS","",FaderBase+62,g_qSus);
@@ -5921,8 +5934,6 @@ class ILP2Surface final:public IReaperControlSurface{
     int lastFader[8]{-1,-1,-1,-1,-1,-1,-1,-1};
     int lastAlt=-1,lastShift=-1,lastCtrl=-1;
     int lastKnobsetLED[18]{};
-    int pluginRing[8]{-1,-1,-1,-1,-1,-1,-1,-1};
-    std::string pluginLCD[2][8];bool pluginFeedback=false;
     int extraTransportLED[ExtraCount]{-1,-1,-1,-1,-1,-1};
     FlipBinding flipTouch[8]{};
     bool blockedTouch[8]{};
@@ -6149,29 +6160,6 @@ class ILP2Surface final:public IReaperControlSurface{
     std::memcpy(event->midi_message,data,15);
     u.output->SendMsg(event,-1);
   }
-  void sendPluginLCD(int unit,int row,int strip,const std::string& wanted){
-    auto& u=units[unit];if(!u.output)return;
-    const auto value=field(wanted);
-    if(u.pluginLCD[row][strip]==value)return;
-    u.pluginLCD[row][strip]=value;
-    unsigned char data[15]{0xF0,0x00,0x00,0x66,0x14,0x12,(unsigned char)(row*56+strip*7)};
-    std::memcpy(data+7,value.data(),7);data[14]=0xF7;
-    const size_t bytes=offsetof(MIDI_event_t,midi_message)+15;
-    std::vector<unsigned int> storage((bytes+sizeof(unsigned int)-1)/sizeof(unsigned int));
-    auto* event=reinterpret_cast<MIDI_event_t*>(storage.data());event->frame_offset=0;event->size=15;
-    std::memcpy(event->midi_message,data,15);u.output->SendMsg(event,-1);
-  }
-  void syncPluginFeedback(int unit){
-    auto& u=units[unit];if(!u.output)return;const bool active=PluginEdit::active(unit);
-    if(!active&&!u.pluginFeedback)return;
-    for(int i=0;i<8;++i){
-      auto p=active?PluginEdit::read(unit,i):Param{"","--",0};
-      sendPluginLCD(unit,0,i,p.title);sendPluginLCD(unit,1,i,p.title.empty()?"":p.value);
-      const int ring=p.title.empty()?0:1+(int)std::lround(clamp01(p.norm)*10);
-      if(u.pluginRing[i]!=ring){u.pluginRing[i]=ring;u.output->Send(0xB0,(unsigned char)(0x30+i),(unsigned char)ring,-1);}
-    }
-    u.pluginFeedback=active;
-  }
   void light(int unit,int strip,int column,int note,bool on){
     Unit &u=units[unit];
     if(!u.output)return;
@@ -6183,7 +6171,6 @@ class ILP2Surface final:public IReaperControlSurface{
   void resetUnit(int unit){
     Unit &u=units[unit];
     if(!u.output)return;
-    for(int row=0;row<2;++row)for(int strip=0;strip<8;++strip){u.pluginLCD[row][strip].clear();sendPluginLCD(unit,row,strip,"");}
     // Clear both lines of the QCon-specific lower LCD. Bypass the value
     // cache: shutdown should blank hardware even if its state differs.
     for(int row=0;row<2;++row)for(int strip=0;strip<8;++strip){
@@ -6266,7 +6253,6 @@ class ILP2Surface final:public IReaperControlSurface{
     for(int unit=0;unit<2;++unit){
       Unit &u=units[unit];
       syncKnobsetLEDs(u.output,u.lastKnobsetLED,unit);
-      syncPluginFeedback(unit);
       if(!u.output){u.lastAlt=u.lastShift=u.lastCtrl=-1;for(auto& v:u.extraTransportLED)v=-1;continue;}
       for(int i=0;i<ExtraCount;++i){const int v=extraTransportOn(i)?127:0;if(u.extraTransportLED[i]!=v){u.output->Send(0x90,(unsigned char)extraTransportNotes[i],(unsigned char)v,-1);u.extraTransportLED[i]=v;}}
       const int alt=isAltHeld()?127:0;
@@ -6508,11 +6494,10 @@ class ILP2Surface final:public IReaperControlSurface{
       return true;
     }
     if(down)markAltUsed();
-    if(PluginEdit::active(source)){
-      if(note==0x33){if(down){if(isShiftHeld())PluginEdit::editor(source);else PluginEdit::close(source,true);}return true;}
-      if(note>=0x36&&note<=0x3D){if(down)PluginEdit::setPage(source,note-0x36+(isShiftHeld()?8:0));return true;}
-      if(note==0x30||note==0x31){if(down)PluginEdit::setPage(source,PluginEdit::current(source)+(note==0x30?-1:1));return true;}
-      if(down&&note>=0x28&&note<=0x2D)PluginEdit::close(source,true);
+    const int editor=PluginEdit::target(source);
+    if(editor>=0&&note==0x33){
+      if(down){if(isShiftHeld())PluginEdit::editor(editor);else PluginEdit::close(editor,true);}
+      return true;
     }
     if(note==0x32){ // Standard MCU FLIP
       if(down){
@@ -6534,7 +6519,7 @@ class ILP2Surface final:public IReaperControlSurface{
       if(down){
         if(g_eqDrag.hwnd)finishEQDrag();
         if(g_routeMenu.open)closeRouteMenu();
-        selectKnobsetPage(note-0x36);
+        selectKnobsetPage(note-0x36,source);
       }
       return true;
     }
@@ -6544,10 +6529,10 @@ class ILP2Surface final:public IReaperControlSurface{
       if(down){
         const bool alt=isAltMomentary();
         const int rack=note==0x28?(alt?RackPre:RackRouting):note==0x29?(alt?RackCues:RackSends):note==0x2A?-1:note==0x2B?(alt?RackStrip:RackInserts):note==0x2C?(alt?RackPre:RackEQ):(alt?RackVCA:RackStrip);
-        assignSurfaceRack(rack,note);
+        assignSurfaceRack(rack,note,source);
       }
     }else if(note==0x30||note==0x31){
-      if(down){const int delta=note==0x30?-1:1;if(!stepKnobsetPage(delta)&&!g_rackPreviewMode)bankBy(delta);}
+      if(down){const int delta=note==0x30?-1:1;if(!stepKnobsetPage(delta,source)&&!g_rackPreviewMode)bankBy(delta);}
     }else if(note==0x2E||note==0x2F){
       if(down){const int step=isAltMomentary()?1:8;bankBy(note==0x2E?-step:step);}
     }else return false;
@@ -6559,13 +6544,15 @@ class ILP2Surface final:public IReaperControlSurface{
     if(op>=10000){bankBy(op-10000-g_bank);return;}
     if(op>=0&&op<16)selectKnobsetAbsolutePage(op);
     else if(op==18||op==19)stepKnobsetPage(op==18?-1:1);
-    else if(op==20){openNuageRack(-1);}
+    else if(op==20){const int editor=PluginEdit::target(-1);if(editor>=0)PluginEdit::close(editor,true);openNuageRack(-1);}
     else if(op>=21&&op<=29){
       const int racks[]={RackVCA,RackPre,RackRouting,-1,RackSends,RackCues,RackInserts,RackStrip,RackEQ};
       const int notes[]={0x2D,0x28,0x28,0x2A,0x29,0x29,0x2B,0x2D,0x2C};
       assignSurfaceRack(racks[op-21],notes[op-21]);
-    }else if(op==31){resetSelectDoublePress();toggleChannelFocus();}
+    }else if(op==31){const int editor=PluginEdit::target(-1);if(editor>=0){if(isShiftHeld())PluginEdit::editor(editor);else PluginEdit::close(editor,true);}else{resetSelectDoublePress();toggleChannelFocus();}}
+    else if(op==84||op==85)PluginEdit::choose(op-84);
     else if(op==32){
+      for(int u=0;u<2;++u)PluginEdit::close(u,true);
       g_flip=!g_flip;
       for(auto& u:units)for(int i=0;i<8;++i){u.lastFader[i]=-1;u.altTouchUnity[i]=false;u.blockedTouch[i]=u.touched[i];u.flipTouch[i]=FlipBinding{};}
     }else if(op==33)g_altLatched=!g_altLatched;
