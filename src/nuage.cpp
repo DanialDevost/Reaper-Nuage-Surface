@@ -1294,7 +1294,8 @@ static void refreshPresets(){
 }
 static bool previewReady(){return getMode&&getMode()==6;}
 static bool punchPreview(){
- if(!previewReady()||previewSuspended||!fillCmd[3]||!apiJogCommand){fillStatus="Enable Preview and resume before punching";return false;}
+ if(!previewReady()||previewSuspended){fillStatus="Enable Preview and resume before punching";return false;}
+ if(!fillCmd[3]||!apiJogCommand){fillStatus="Native write-to-selection action not resolved";return false;}
  double a=0.,b=0.;if(timeRange)timeRange(nullptr,false,false,&a,&b,false);
  if(b<=a){fillStatus="Punch requires a time selection";return false;}
  if(activeWriters()==0){fillStatus="No previewed parameters to punch";return false;}
@@ -1302,9 +1303,9 @@ static bool punchPreview(){
 }
 static void previewCommand(int i){
  if(!previewReady()){fillStatus="Enable Preview first";return;}
- if(i==36&&suspendCmd&&restoreCmd&&apiJogCommand){
+ if(i==36&&suspendCmd&&apiJogCommand){
   if(!previewSuspended&&activeWriters()==0){fillStatus="No previewed parameters to suspend";return;}
-  apiJogCommand(previewSuspended?restoreCmd:suspendCmd,0);previewSuspended=!previewSuspended;previewProject=currentFillProject();
+  apiJogCommand(suspendCmd,0);previewSuspended=!previewSuspended;previewProject=currentFillProject();
   fillStatus=previewSuspended?"Preview suspended":"Preview restored";
  }else if(i==37){punchPreview();}
  else if(i==38){punchOnPlay=!punchOnPlay;previewProject=currentFillProject();wasPlaying=apiPlayState&&(apiPlayState()&1);fillStatus=punchOnPlay?"Punch armed for next Play":"Punch on Play cancelled";}
@@ -1320,8 +1321,8 @@ static void resolveFill(){
  const char* labels[]={"Automation: Write current values for actively-writing envelopes from cursor to first touch position","Automation: Write current values for actively-writing envelopes from cursor to start of project","Automation: Write current values for actively-writing envelopes from cursor to end of project","Automation: Write current values for actively-writing envelopes to time selection"};
  if(!apiTransportSection||!apiTransportEnumAction)return;
  auto* section=apiTransportSection(0);if(!section)return;
- for(int i=0;i<50000;++i){const char* name=nullptr;int id=apiTransportEnumAction(section,i,&name);if(id<=0)break;if(!name)continue;for(int j=0;j<4;++j)if(!strcmp(name,labels[j]))fillCmd[j]=id;
- if(!strcmp(name,"Automation: Save and clear all track envelope latches"))suspendCmd=id;
+ for(int i=0,miss=0;i<50000&&miss<128;++i){const char* name=nullptr;int id=apiTransportEnumAction(section,i,&name);if(id<=0||!name){++miss;continue;}miss=0;for(int j=0;j<4;++j)if(!strcmp(name,labels[j]))fillCmd[j]=id;
+ if(!strcmp(name,"Automation: Save and clear all track envelope latches if any, otherwise restore saved latches"))suspendCmd=id;
  if(!strcmp(name,"Automation: Restore all saved track envelope latches"))restoreCmd=id;
  if(!strcmp(name,"Automation: Clear all track envelope latches"))clearLatchCmd=id;
  int slot=0,n=0;
@@ -1444,7 +1445,7 @@ static LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM w,LPARAM l){
  for(int i=8;i<12;++i)rowButton(dc,buttonRect(i,width),actions[i].label,pendingFill==i-8,fillCmd[i-8]!=0);
  rowButton(dc,logicalRect(142,160,122,22,width),"Gaps",false,false);
  rowButton(dc,buttonRect(5,width),"Preview",mode==6,true);
- rowButton(dc,buttonRect(36,width),"Suspend",previewSuspended,mode==6&&suspendCmd&&restoreCmd);
+ rowButton(dc,buttonRect(36,width),"Suspend",previewSuspended,mode==6&&suspendCmd);
  rowButton(dc,buttonRect(37,width),"Punch",false,mode==6&&!previewSuspended);
  rowButton(dc,buttonRect(38,width),"Punch on Play",punchOnPlay,mode==6);
  rounded(dc,logicalRect(267,230,123,45,width),RGB(65,72,79),RGB(45,51,58),8);
