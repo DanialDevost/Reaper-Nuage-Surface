@@ -199,6 +199,11 @@ static std::vector<std::pair<std::string,bool>> g_agentVisibility;
 static int (*channelViewSetMaster)(int)=nullptr;
 static void (*channelViewAdjustWindows)(bool)=nullptr;
 static double (*channelViewPlayPos)(ReaProject*)=nullptr;
+static int (*channelViewInstrument)(MediaTrack*)=nullptr;
+static MediaItem_Take* (*channelViewActiveTake)(MediaItem*)=nullptr;
+static bool (*channelViewTakeIsMIDI)(MediaItem_Take*)=nullptr;
+static PCM_source* (*channelViewTakeSource)(MediaItem_Take*)=nullptr;
+static int (*channelViewSourceChannels)(PCM_source*)=nullptr;
 static void (*channelViewLoop)(ReaProject*,bool,bool,double*,double*,bool)=nullptr;
 static void* g_surfaceControlContext=nullptr;
 static void (*g_surfaceControl)(void*,int)=nullptr;
@@ -1858,13 +1863,29 @@ static DWORD g_lastMixerMapScan=0;
 // Native MCP visibility commands. The surface map never applies private filters.
 static std::string channelViewGUID(MediaTrack* t){char buf[128]{};return t&&apiTrackString&&apiTrackString(t,"GUID",buf,false)?buf:"";}
 static unsigned channelType(MediaTrack* t){
- if(!apiGetVal)return 32;
- if(apiSendCount&&apiSendCount(t,1)>0)return 4;
- if(wheelTrackItemCount&&wheelTrackItemCount(t)>0)return 2;
- if(apiGetVal(t,"I_FOLDERDEPTH")>0.5)return 16;
- if(apiSendCount&&apiSendCount(t,-1)>0)return apiFXCount&&apiFXCount(t)>0?8:16;
- if(apiGetVal(t,"I_RECARM")>.5&&apiGetVal(t,"I_RECINPUT")>=0)return 1;
- return 32;
+ if(!t)return 0;
+ unsigned types=0;
+ // Folder-based roles come from named ancestor folders, never routing guesses.
+ if(apiGetParentTrack&&apiGetTrackName)for(auto* p=apiGetParentTrack(t);p;p=apiGetParentTrack(p)){
+  char name[512]{};if(!apiGetTrackName(p,name,sizeof(name)))continue;
+  std::string n=name;auto first=n.find_first_not_of(" \t");if(first==std::string::npos)continue;
+  n=n.substr(first,n.find_last_not_of(" \t")-first+1);
+  auto eq=[&](const char* value){return _stricmp(n.c_str(),value)==0;};
+  if(eq("Output Channel")||eq("Output Channels"))types|=4;
+  else if(eq("FX Channel")||eq("FX Channels"))types|=8;
+  else if(eq("Group Channel")||eq("Group Channels"))types|=16;
+  else if(eq("VCA")||eq("VCAs")||eq("VCA Channel")||eq("VCA Channels"))types|=32;
+ }
+ if(channelViewInstrument&&channelViewInstrument(t)>=0)types|=1;
+ // Only actual audio sources on active takes qualify; MIDI and empty items do not.
+ if(wheelTrackItemCount&&wheelTrackItem&&channelViewActiveTake&&channelViewTakeIsMIDI&&channelViewTakeSource&&channelViewSourceChannels){
+  for(int i=0,n=wheelTrackItemCount(t);i<n;++i){
+   auto* item=wheelTrackItem(t,i);if(!item)continue;
+   auto* take=channelViewActiveTake(item);if(!take||channelViewTakeIsMIDI(take))continue;
+   auto* source=channelViewTakeSource(take);if(source&&channelViewSourceChannels(source)>0){types|=2;break;}
+  }
+ }
+ return types;
 }
 static bool channelEvent(MediaTrack* t,int mode,double l,double r){
  if(!wheelTrackItemCount)return false;
@@ -1890,7 +1911,7 @@ static void channelViewFeedback(){
  if(project!=g_channelViewProject){g_channelViewProject=project;g_channelAgent=0;g_agentVisibility.clear();}
  if(g_channelAgent&&channelVisibilitySnapshot()!=g_agentVisibility){g_channelAgent=0;g_agentVisibility.clear();}
  unsigned any=0;bool all=true;
- if(apiGetMasterTrack&&apiMasterVisibility){if(masterShownInMixer())any|=4;else all=false;}
+ if(apiGetMasterTrack&&apiMasterVisibility&&!masterShownInMixer())all=false;
  for(int i=0,n=apiCountTracks?apiCountTracks(nullptr):0;i<n;++i)if(auto* t=apiGetTrack(nullptr,i)){
   if(channelNativeVisible(t,false))any|=channelType(t);else all=false;
  }
@@ -1898,6 +1919,22 @@ static void channelViewFeedback(){
 }
 // Apply a visibility agent once, as a normal native mixer visibility edit.
 // No deferred filter will overwrite manual visibility changes or screensets.
+static int channelLinkCommand(){
+ if(!apiTransportSection||!apiTransportEnumAction)return 0;
+ auto* sec=apiTransportSection(0);if(!sec)return 0;
+ for(int i=0;i<100000;++i){const char* name=nullptr;int id=apiTransportEnumAction(sec,i,&name);if(id<=0)break;
+  if(name&&!std::strcmp(name,"SWS/S&M: Set selected tracks to first unused group (default flags)"))return id;
+ }
+ return 0;
+}
+static void channelLinkSelected(){
+ if(!apiJogCommand||!apiCountTracks||!apiGetTrack||!apiGetVal)return;
+ int selected=0;for(int i=0,n=apiCountTracks(nullptr);i<n;++i)if(auto* t=apiGetTrack(nullptr,i))if(apiGetVal(t,"I_SELECTED")>.5)++selected;
+ if(selected<1)return;
+ int cmd=channelLinkCommand();
+ if(cmd)apiJogCommand(cmd,0);
+ else MessageBoxA(nullptr,"LINK requires the SWS/S&M action: Set selected tracks to first unused group (default flags).","ReaNuage",MB_OK|MB_ICONINFORMATION);
+}
 static void channelViewApply(int op){
  if(!apiGetVal||!apiSetVal||!apiGetTrack||!apiCountTracks)return;
  channelViewFeedback();
@@ -1914,7 +1951,7 @@ static void channelViewApply(int op){
   JogRefreshScope guard;
   auto apply=[&](MediaTrack* t,bool master){
    if(!t)return;bool old=channelNativeVisible(t,master),show=old;
-   unsigned type=master?4:channelType(t);bool selected=apiGetVal(t,"I_SELECTED")>.5;
+   unsigned type=master?0:channelType(t);bool selected=apiGetVal(t,"I_SELECTED")>.5;
    if(category){if(isolate)show=(type&bit)!=0;else if(type&bit)show=showCategory;}
    else if(op==46)show=true;
    else if(op==79){if(selected)show=false;}
@@ -5476,7 +5513,7 @@ static void model(){
    // Original NUAGE control order. No channel list.
     add(211,83,378,23,"CHANNEL VIEW CONTROL");
     for(int i=0;i<4;++i)add(235+i*100,112,42,42,std::to_string(i+1),"",ready&&trackViewAction(i,isShiftHeld())?FaderBase+40+i:0,false);
-    const char* types[]={"INPUT","AUDIO","OUTPUT","FX","GROUP","OTHERS"};
+    const char* types[]={"INSTRUMENT","AUDIO","OUTPUT","FX","GROUP","VCA"};
     for(int i=0;i<6;++i)add(218+(i%3)*124,160+(i/3)*43,116,38,types[i],"",ready?FaderBase+70+i:0,(g_channelTypes&(1u<<i))!=0);
     const char* agents[]={"EVENT ON TR","EVENT CYCLE","PLAYING CH","SEL CH","EXPAND","ALL CH"};
     const int ops[]={76,77,78,45,0,46};
@@ -5486,7 +5523,7 @@ static void model(){
      add(218+(i%3)*124,253+(i/3)*43,116,38,agents[i],"",enabled?FaderBase+ops[i]:0,on);
     }
     add(218,345,190,18,"< LOCK >");add(421,345,70,18,"LINK");add(519,345,70,18,"HIDE");
-    add(235,364,42,42,"","",0);add(335,364,42,42,"","",0);add(435,364,42,42,"","",0);
+    add(235,364,42,42,"","",0);add(335,364,42,42,"","",0);add(435,364,42,42,"","",ready?FaderBase+83:0);
     add(535,364,42,42,"","",ready?FaderBase+79:0,false);
     add(218,420,116,48,"<","",ready&&g_bank>0?FaderBase+80:0);
     add(342,420,116,48,"BANK","",ready?FaderBase+81:0,g_channelBankMode);
@@ -6478,6 +6515,7 @@ class ILP2Surface final:public IReaperControlSurface{
       for(auto& u:units)for(int i=0;i<8;++i){u.lastFader[i]=-1;u.altTouchUnity[i]=false;u.blockedTouch[i]=u.touched[i];u.flipTouch[i]=FlipBinding{};}
     }else if(op==33)g_altLatched=!g_altLatched;
     else if(op==45||op==46||(op>=70&&op<=79)){channelViewApply(op);bankBy(-g_bank);}
+     else if(op==83)channelLinkSelected();
      else if(op==81)g_channelBankMode=!g_channelBankMode;
      else if(op==80||op==82)bankBy((op==80?-1:1)*(g_channelBankMode&&!isAltHeld()?8:1));
     else if(op>=47&&op<=52){
@@ -6988,6 +7026,11 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
   apiPlayState=(GetPlayState_t)load("GetPlayState");
   apiJogCursor=(decltype(apiJogCursor))load("GetCursorPositionEx");
   channelViewPlayPos=(decltype(channelViewPlayPos))load("GetPlayPositionEx");
+  channelViewInstrument=(decltype(channelViewInstrument))load("TrackFX_GetInstrument");
+  channelViewActiveTake=(decltype(channelViewActiveTake))load("GetActiveTake");
+  channelViewTakeIsMIDI=(decltype(channelViewTakeIsMIDI))load("TakeIsMIDI");
+  channelViewTakeSource=(decltype(channelViewTakeSource))load("GetMediaItemTake_Source");
+  channelViewSourceChannels=(decltype(channelViewSourceChannels))load("GetMediaSourceNumChannels");
   channelViewLoop=(decltype(channelViewLoop))load("GetSet_LoopTimeRange2");
   channelViewSetMaster=(decltype(channelViewSetMaster))load("SetMasterTrackVisibility");
   channelViewAdjustWindows=(decltype(channelViewAdjustWindows))load("TrackList_AdjustWindows");
