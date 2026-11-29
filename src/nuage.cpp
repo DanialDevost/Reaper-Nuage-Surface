@@ -1065,7 +1065,62 @@ static void readMidiSettings(){
     g_midiPorts[i]=GetPrivateProfileIntA("MIDI",key.c_str(),-1,path.c_str());
   }
 }
+
+namespace AutomationPanel {
+static HWND window=nullptr;
+static int (*getMode)()=nullptr;
+static void (*setMode)(int)=nullptr;
+static void (*dockAdd)(HWND,const char*,int,bool)=nullptr;
+static void (*dockRemove)(HWND)=nullptr;
+static bool docked=false;
+struct Action {const char* id;const char* label;int mode;int cmd=0;gaccel_register_t accel{};bool registered=false;};
+static Action actions[]={
+ {"REANUAGE_AUTOMATION_PANEL","Automation Panel",-100},
+ {"REANUAGE_AUTO_READ","Read All",1},
+ {"REANUAGE_AUTO_WRITE","Write All",3},
+ {"REANUAGE_AUTO_TOUCH","Touch",2},
+ {"REANUAGE_AUTO_LATCH","Auto-Latch",4},
+ {"REANUAGE_AUTO_PREVIEW","Preview",5},
+ {"REANUAGE_AUTO_BYPASS","Suspend All",6},
+ {"REANUAGE_AUTO_NORMAL","Use track modes",-1}
+};
+static std::string names[8];
+static void close(){if(window){if(docked&&dockRemove)dockRemove(window);docked=false;DestroyWindow(window);window=nullptr;}}
+static void execute(int i){
+ if(i==0)return;
+ if(getMode&&setMode){int mode=actions[i].mode;setMode(getMode()==mode?-1:mode);
+ for(auto& a:actions)if(a.cmd&&apiJogRefreshToolbar)apiJogRefreshToolbar(a.cmd);}
+ if(window)InvalidateRect(window,nullptr,FALSE);
+}
+static RECT buttonRect(int i,int width){int col=(i-1)%3,row=(i-1)/3;int w=(width-32)/3;return RECT{8+col*(w+8),34+row*38,8+col*(w+8)+w,66+row*38};}
+static void fill(HDC dc,RECT r,COLORREF c){HBRUSH b=CreateSolidBrush(c);FillRect(dc,&r,b);DeleteObject(b);}
+static LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM w,LPARAM l){
+ switch(msg){
+ case WM_ERASEBKGND:return 1;
+ case WM_TIMER:InvalidateRect(h,nullptr,FALSE);return 0;
+ case WM_CLOSE:close();return 0;
+ case WM_DESTROY:KillTimer(h,1);return 0;
+ case WM_LBUTTONUP:{RECT r;GetClientRect(h,&r);POINT pt{(short)LOWORD(l),(short)HIWORD(l)};for(int i=1;i<8;++i){RECT b=buttonRect(i,r.right);if(PtInRect(&b,pt)){execute(i);break;}}return 0;}
+ case WM_PAINT:{PAINTSTRUCT ps;HDC dc=BeginPaint(h,&ps);RECT r;GetClientRect(h,&r);fill(dc,r,RGB(52,57,63));SetBkMode(dc,TRANSPARENT);SetTextColor(dc,RGB(230,233,236));SelectObject(dc,GetStockObject(DEFAULT_GUI_FONT));RECT title{8,4,r.right-8,29};DrawTextA(dc,"GLOBAL AUTOMATION",-1,&title,DT_LEFT|DT_VCENTER|DT_SINGLELINE);
+ int mode=getMode?getMode():-999;
+ for(int i=1;i<8;++i){RECT b=buttonRect(i,r.right);bool on=mode==actions[i].mode;COLORREF c=on?(i==1?RGB(55,121,75):i==2?RGB(161,62,66):RGB(66,123,155)):RGB(69,75,82);fill(dc,b,c);DrawTextA(dc,actions[i].label,-1,&b,DT_CENTER|DT_VCENTER|DT_SINGLELINE);}
+ RECT status{8,154,r.right-8,180};DrawTextA(dc,mode==-1?"Individual track automation modes":"Global override active",-1,&status,DT_LEFT|DT_SINGLELINE|DT_VCENTER);EndPaint(h,&ps);return 0;}
+ }
+ return DefWindowProcA(h,msg,w,l);
+}
+static void show(){if(window){close();return;}WNDCLASSA wc{};wc.lpfnWndProc=proc;wc.hInstance=g_dll;wc.lpszClassName="ReaNuageAutomationPanel";wc.hCursor=LoadCursor(nullptr,IDC_ARROW);RegisterClassA(&wc);
+ window=CreateWindowExA(WS_EX_TOOLWINDOW,wc.lpszClassName,"ReaNuage Automation Panel",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_THICKFRAME, CW_USEDEFAULT,CW_USEDEFAULT,390,230,g_host->hwnd_main,nullptr,g_dll,nullptr);
+ if(window){if(dockAdd&&dockRemove){dockAdd(window,"Automation Panel",-1,true);docked=true;}ShowWindow(window,SW_SHOW);SetTimer(window,1,150,nullptr);}
+}
+static bool command(int cmd){for(int i=0;i<8;++i)if(actions[i].registered&&actions[i].cmd==cmd){if(i==0)show();else execute(i);return true;}return false;}
+static int state(int cmd){for(int i=0;i<8;++i)if(actions[i].registered&&actions[i].cmd==cmd)return i==0?(window!=nullptr):(getMode&&getMode()==actions[i].mode);return -1;}
+static void init(){getMode=(decltype(getMode))g_host->GetFunc("GetGlobalAutomationOverride");setMode=(decltype(setMode))g_host->GetFunc("SetGlobalAutomationOverride");dockAdd=(decltype(dockAdd))g_host->GetFunc("DockWindowAdd");dockRemove=(decltype(dockRemove))g_host->GetFunc("DockWindowRemove");if(!getMode||!setMode)return;
+ for(int i=0;i<8;++i){auto& a=actions[i];names[i]=std::string("ReaNuage: ")+a.label;a.cmd=g_host->Register("command_id",(void*)a.id);if(a.cmd){a.accel.accel.cmd=(WORD)a.cmd;a.accel.desc=names[i].c_str();a.registered=g_host->Register("gaccel",&a.accel)!=0;}}
+}
+static void shutdown(){close();for(auto& a:actions)if(a.registered){g_host->Register("-gaccel",&a.accel);a.registered=false;} }
+}
 static bool stationaryCommandHook(int command,int){
+  if(AutomationPanel::command(command))return true;
   for(int i=0;i<5;++i)if(g_qActions[i].registered&&g_qActions[i].cmd==command){qLinkAction(i);return true;}
   if(!g_wheelInternal)finishWheelUndo();
   for(const auto& a:g_wheelActions)if(a.registered&&a.command==command){
@@ -1088,6 +1143,7 @@ static bool stationaryCommandHook(int command,int){
   return true;
 }
 static int stationaryToggleHook(int command){
+  int autoState=AutomationPanel::state(command);if(autoState>=0)return autoState;
   for(int i=0;i<5;++i)if(g_qActions[i].registered&&g_qActions[i].cmd==command)return i==0?(int)g_qLink:i==3?(int)g_qAbs:i==4?(int)g_qSus:-1;
   for(const auto& a:g_wheelActions)if(a.registered&&a.command==command)
     return a.quick?(quickZoomActive()?1:0):
@@ -6160,7 +6216,7 @@ static HWND showSurfaceConfig(const char*,HWND parent,const char*){
 }
 static reaper_csurf_reg_t g_registration={"REANUAGE","ReaNuage - Dual QCon + Artist Transport",createSurface,showSurfaceConfig};
 extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_HINSTANCE h,reaper_plugin_info_t* rec){
-  if(!rec){unregisterSurfaceKeyboard();unregisterStationaryAction();closeWindows();g_panStrip.reset();g_meterBackground.reset();g_blueKnob.reset();g_panGraphBackground.reset();g_panDot.reset();if(g_gdiplusToken){Gdiplus::GdiplusShutdown(g_gdiplusToken);g_gdiplusToken=0;}g_host=nullptr;return 0;}
+  if(!rec){AutomationPanel::shutdown();unregisterSurfaceKeyboard();unregisterStationaryAction();closeWindows();g_panStrip.reset();g_meterBackground.reset();g_blueKnob.reset();g_panGraphBackground.reset();g_panDot.reset();if(g_gdiplusToken){Gdiplus::GdiplusShutdown(g_gdiplusToken);g_gdiplusToken=0;}g_host=nullptr;return 0;}
   if(rec->caller_version!=REAPER_PLUGIN_VERSION)return 0;
   g_dll=(HINSTANCE)h;g_host=rec;
   Gdiplus::GdiplusStartupInput gdiplusInput;
@@ -6275,6 +6331,7 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
   if(!apiCountTracks||!apiGetTrack||!apiGetVal||!apiGetTrackName) return 0;
   if(!rec->Register("csurf",&g_registration))return 0;
   registerStationaryAction();
+  AutomationPanel::init();
   registerSurfaceKeyboard();
   return 1;
 }
