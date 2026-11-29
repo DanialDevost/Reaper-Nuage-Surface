@@ -6791,9 +6791,10 @@ static HWND showSurfaceConfig(const char*,HWND parent,const char*){
       WS_CHILD|WS_VISIBLE,8,190,430,20,panel,nullptr,g_dll,nullptr);
   return panel;
 }
+#include "soft_key_native_actions.h"
 static reaper_csurf_reg_t g_registration={"REANUAGE","ReaNuage - Dual QCon + Artist Transport",createSurface,showSurfaceConfig};
 extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_HINSTANCE h,reaper_plugin_info_t* rec){
-  if(!rec){AutomationPanel::shutdown();unregisterSurfaceKeyboard();unregisterStationaryAction();closeWindows();g_panStrip.reset();g_meterBackground.reset();g_blueKnob.reset();g_panGraphBackground.reset();g_panDot.reset();if(g_gdiplusToken){Gdiplus::GdiplusShutdown(g_gdiplusToken);g_gdiplusToken=0;}g_host=nullptr;return 0;}
+  if(!rec){SoftKeyNative::close();AutomationPanel::shutdown();unregisterSurfaceKeyboard();unregisterStationaryAction();closeWindows();g_panStrip.reset();g_meterBackground.reset();g_blueKnob.reset();g_panGraphBackground.reset();g_panDot.reset();if(g_gdiplusToken){Gdiplus::GdiplusShutdown(g_gdiplusToken);g_gdiplusToken=0;}g_host=nullptr;return 0;}
   if(rec->caller_version!=REAPER_PLUGIN_VERSION)return 0;
   g_dll=(HINSTANCE)h;g_host=rec;
   Gdiplus::GdiplusStartupInput gdiplusInput;
@@ -6929,6 +6930,7 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
   if(!rec->Register("csurf",&g_registration))return 0;
   registerStationaryAction();
   AutomationPanel::init();
+  SoftKeyNative::init();
   registerSurfaceKeyboard();
   return 1;
 }

@@ -1,7 +1,10 @@
 // Native Master MFD Main-section action assignments.
 namespace SoftKeys {
-static constexpr int Base=5000,Settings=5100,Banks=4,Slots=24;
+static constexpr int Base=5000,Settings=5100,Banks=6,Slots=24;
 static const char* names[]={"Edit","User","Comm"};
+static int bankCount(int group){return group==1?6:4;} // retain existing extra Comm banks
+#include "soft_keys_defaults.h"
+static bool fillDefaults();
 static std::array<std::array<std::array<std::string,Slots>,Banks>,3> ids{};
 static const char* (*getText)(int,KbdSectionInfo*)=nullptr;
 static const char* (*reverse)(int)=nullptr;
@@ -25,6 +28,9 @@ static void init(){
   char buf[1024]{};GetPrivateProfileStringA(section(x).c_str(),key(y,z).c_str(),"",buf,sizeof(buf),path.c_str());ids[x][y][z]=buf;
  }
  loaded=true;
+ // Apply once on upgrade, without changing any existing non-empty assignment.
+ if(!GetPrivateProfileIntA("SoftKeys","NuageDefaultsV1",0,path.c_str())&&fillDefaults())
+  WritePrivateProfileStringA("SoftKeys","NuageDefaultsV1","1",path.c_str());
 }
 static int resolve(const std::string& token){
  if(token.empty())return 0;
@@ -40,19 +46,35 @@ static std::string token(int cmd){
  if(cmd<=0||!reverse)return {};
  const char* id=reverse(cmd);return id&&*id?(*id=='_'?std::string(id):"_"+std::string(id)):std::to_string(cmd);
 }
+static bool fillDefaults(){
+ auto* sec=mainSection();if(!sec||!apiTransportEnumAction||!reverse)return false;
+ std::map<std::string,int> byName;
+ for(int i=0;i<100000;++i){const char* n=nullptr;int id=apiTransportEnumAction(sec,i,&n);if(id<=0)break;if(n&&*n)byName.emplace(n,id);}
+ if(byName.empty())return false;
+ bool ok=true;
+ for(const auto& d:defaults){
+  auto& val=ids[d.group][d.bank][d.key];if(!val.empty())continue;
+  for(auto n:d.names){if(!n)continue;auto it=byName.find(n);if(it==byName.end())continue;
+   auto id=token(it->second);if(id.empty()||resolve(id)!=it->second)continue;
+   if(WritePrivateProfileStringA(section(d.group).c_str(),key(d.bank,d.key).c_str(),id.c_str(),windowSettingsPath().c_str()))val=id;else ok=false;
+   break;
+  }
+ }
+ return ok;
+}
 static std::wstring wide(const std::string& v){
  int n=MultiByteToWideChar(CP_UTF8,0,v.c_str(),-1,nullptr,0);if(n<=0)return {};
  std::wstring out(n,L'\0');MultiByteToWideChar(CP_UTF8,0,v.c_str(),-1,&out[0],n);out.resize(n-1);return out;
 }
 static std::wstring lower(std::wstring v){if(!v.empty())CharLowerBuffW(&v[0],(DWORD)v.size());return v;}
 static int group(){return page==5?0:page==6?1:page==9?2:-1;}
-static int bank(){return std::clamp(page==9?sub-1:sub,0,Banks-1);}
+static int bank(){return std::clamp(page==9?sub-1:sub,0,bankCount(std::max(0,group()))-1);}
 static bool activePage(){return page==5||page==6||(page==9&&sub>0);}
 static bool pad(int a){return a>=Base&&a<Base+Slots;}
 static void tabs(){
  add(8,40,180,32,"SOFT KEY SETTINGS","",Settings);
  if(page==9)add(194,40,195,32,"TALKBACK","",200,sub==0);
- for(int i=0;i<Banks;++i)add(399+i*98,40,96,32,"BANK "+std::to_string(i+1),"",200+i+(page==9?1:0),activePage()&&bank()==i);
+ const int count=bankCount(std::max(0,group()));const int left=page==6?202:399;for(int i=0;i<count;++i)add(left+i*98,40,96,32,"BANK "+std::to_string(i+1),"",200+i+(page==9?1:0),activePage()&&bank()==i);
 }
 static void model(){
  init();tabs();int x=group(),y=bank();if(x<0)return;
@@ -73,13 +95,14 @@ static void paint(HDC dc,const Cell& c){
  DrawTextW(dc,w.c_str(),-1,&r,DT_WORDBREAK|DT_CENTER|DT_END_ELLIPSIS|DT_NOPREFIX|DT_EDITCONTROL);SelectObject(dc,of);
 }
 static void run(int a){if(!activePage()||!pad(a))return;int cmd=resolve(ids[group()][bank()][a-Base]);if(command&&!text(cmd).empty())command(cmd,0);}
-enum{PageID=101,BankID,KeyID,SearchID,ListID,AssignID,ClearID,ReloadID,CloseID};
+enum{PageID=101,BankID,KeyID,SearchID,ListID,AssignID,ClearID,ReloadID,CloseID,DefaultsID};
 static HWND make(const wchar_t* cls,const wchar_t* title,DWORD style,int x,int y,int w,int h,int id=0){
  HWND c=CreateWindowExW(0,cls,title,WS_CHILD|WS_VISIBLE|style,x,y,w,h,dialog,(HMENU)(INT_PTR)id,g_dll,nullptr);
  if(c)SendMessageW(c,WM_SETFONT,(WPARAM)GetStockObject(DEFAULT_GUI_FONT),TRUE);return c;
 }
+static void bankOptions(){SendMessageW(bk,CB_RESETCONTENT,0,0);for(int i=0;i<bankCount(g);++i){auto v=L"Bank "+std::to_wstring(i+1);SendMessageW(bk,CB_ADDSTRING,0,(LPARAM)v.c_str());}b=std::clamp(b,0,bankCount(g)-1);SendMessageW(bk,CB_SETCURSEL,b,0);}
 static void select(){
- SendMessageW(pg,CB_SETCURSEL,g,0);SendMessageW(bk,CB_SETCURSEL,b,0);SendMessageW(ky,CB_SETCURSEL,k,0);
+ SendMessageW(pg,CB_SETCURSEL,g,0);bankOptions();SendMessageW(ky,CB_SETCURSEL,k,0);
 }
 static void status(){
  auto& id=ids[g][b][k];auto n=text(resolve(id));auto msg="Assigned: "+(id.empty()?std::string("Unassigned"):n.empty()?"Missing action ("+id+")":n+" ["+id+"]");
@@ -129,7 +152,7 @@ static LRESULT CALLBACK proc(HWND w,UINT msg,WPARAM wp,LPARAM lp){
   bk=make(L"COMBOBOX",L"",CBS_DROPDOWNLIST|WS_TABSTOP,160,33,140,180,BankID);
   ky=make(L"COMBOBOX",L"",CBS_DROPDOWNLIST|WS_TABSTOP|WS_VSCROLL,308,33,140,300,KeyID);
   for(auto n:names){auto v=wide(n);SendMessageW(pg,CB_ADDSTRING,0,(LPARAM)v.c_str());}
-  for(int i=0;i<Banks;++i){auto v=L"Bank "+std::to_wstring(i+1);SendMessageW(bk,CB_ADDSTRING,0,(LPARAM)v.c_str());}
+  
   for(int i=0;i<Slots;++i){auto v=L"Key "+std::to_wstring(i+1);SendMessageW(ky,CB_ADDSTRING,0,(LPARAM)v.c_str());}
   current=make(L"STATIC",L"",SS_LEFT|SS_NOPREFIX,12,68,600,42);
   make(L"STATIC",L"Search REAPER Main actions",0,12,115,400,20);
@@ -139,6 +162,7 @@ static LRESULT CALLBACK proc(HWND w,UINT msg,WPARAM wp,LPARAM lp){
   SendMessageW(list,LB_SETHORIZONTALEXTENT,1200,0);
   make(L"BUTTON",L"Assign selected action",WS_TABSTOP,12,490,202,32,AssignID);
   make(L"BUTTON",L"Clear key",WS_TABSTOP,224,490,112,32,ClearID);
+  make(L"BUTTON",L"Fill defaults",WS_TABSTOP,347,490,140,32,DefaultsID);
   make(L"BUTTON",L"Close",WS_TABSTOP,498,490,112,32,CloseID);
   select();reload();return 0;
  }
@@ -146,11 +170,11 @@ static LRESULT CALLBACK proc(HWND w,UINT msg,WPARAM wp,LPARAM lp){
   int id=LOWORD(wp),n=HIWORD(wp);
   if((id==PageID||id==BankID||id==KeyID)&&n==CBN_SELCHANGE){
    g=std::clamp((int)SendMessageW(pg,CB_GETCURSEL,0,0),0,2);
-   b=std::clamp((int)SendMessageW(bk,CB_GETCURSEL,0,0),0,Banks-1);
+   if(id==PageID){bankOptions();}else b=std::clamp((int)SendMessageW(bk,CB_GETCURSEL,0,0),0,bankCount(g)-1);
    k=std::clamp((int)SendMessageW(ky,CB_GETCURSEL,0,0),0,Slots-1);status();filter();
   }else if(id==SearchID&&n==EN_CHANGE)filter();
   else if(id==AssignID||(id==ListID&&n==LBN_DBLCLK))assign();
-  else if(id==ClearID)save("");else if(id==ReloadID)reload();else if(id==CloseID)DestroyWindow(w);
+  else if(id==ClearID)save("");else if(id==DefaultsID){if(MessageBoxW(dialog,L"Fill empty keys with the Nuage starting assignments? Existing assignments are kept.",L"ReaNuage",MB_YESNO|MB_ICONQUESTION)==IDYES){if(!fillDefaults())MessageBoxW(dialog,L"Some assignments could not be saved or the action list is unavailable.",L"ReaNuage",MB_OK|MB_ICONWARNING);reload();if(window)refresh(true);}}else if(id==ReloadID)reload();else if(id==CloseID)DestroyWindow(w);
   return 0;
  }
  case WM_CLOSE:DestroyWindow(w);return 0;
@@ -158,7 +182,7 @@ static LRESULT CALLBACK proc(HWND w,UINT msg,WPARAM wp,LPARAM lp){
  }return DefWindowProcW(w,msg,wp,lp);
 }
 static void open(int x,int y,int z){
- init();g=std::clamp(x,0,2);b=std::clamp(y,0,Banks-1);k=std::clamp(z,0,Slots-1);
+ init();g=std::clamp(x,0,2);b=std::clamp(y,0,bankCount(g)-1);k=std::clamp(z,0,Slots-1);
  if(dialog){select();reload();ShowWindow(dialog,SW_RESTORE);SetForegroundWindow(dialog);return;}
  WNDCLASSW wc{};wc.hInstance=g_dll;wc.lpfnWndProc=proc;wc.lpszClassName=L"ReaNuageSoftKeys";wc.hCursor=LoadCursor(nullptr,IDC_ARROW);wc.hbrBackground=(HBRUSH)(COLOR_BTNFACE+1);
  if(!RegisterClassW(&wc)&&GetLastError()!=ERROR_CLASS_ALREADY_EXISTS)return;
