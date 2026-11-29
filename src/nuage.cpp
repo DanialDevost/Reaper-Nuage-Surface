@@ -4852,6 +4852,7 @@ static bool ensureWindows(){
 
 // NUAGE Master MFD: 800x480 logical canvas, independently rendered.
 // Original APS.SRF resources were used as layout reference only.
+#include "control_room_remote.h"
 namespace MasterMFD {
 static HWND window=nullptr;
 static int page=4,sub=0,offset=0,processingPage=0;
@@ -4895,7 +4896,7 @@ static void card(int i,const std::string& n,const std::string& v,int a=0,bool on
 }
 
 // Independent Master assignments; do not change the QCon knobset or focus owner.
-enum BindKind {BNone,BFX,BSend,BVolume,BPan,BInsert};
+enum BindKind {BNone,BFX,BSend,BVolume,BPan,BInsert,BCR};
 struct Binding {
  BindKind kind=BNone; MediaTrack* track=nullptr; std::string trackGuid,destGuid;
  int fx=-1,param=-1,logical=-1,steps=0,dir=1; bool pan=false,sw=false,preSwitch=false,hasFXGuid=false; GUID fxGuid{};
@@ -4927,6 +4928,7 @@ static Binding insertBind(MediaTrack* tr,int slot,bool sw){
  return b;
 }
 static bool valid(const Binding& b){
+  if(b.kind==BCR)return CRRemote::ready()&&b.track==CRRemote::cached.track&&b.fx==CRRemote::cached.fx&&b.hasFXGuid&&!std::memcmp(&b.fxGuid,&CRRemote::cached.guid,sizeof(GUID))&&b.param>=0&&b.param<apiFXNumParams(b.track,b.fx);
  if(b.kind==BNone||!routeValid(b.track)||selected()!=b.track||b.trackGuid.empty()||focusGuid(b.track)!=b.trackGuid)return false;
  if(b.kind==BFX||b.kind==BInsert){
   if(!b.hasFXGuid||!apiFXGUID||!apiFXCount||b.fx<0||b.fx>=apiFXCount(b.track))return false;
@@ -4938,7 +4940,8 @@ static bool valid(const Binding& b){
  return true;
 }
 static double norm(const Binding& b){
- if(b.kind==BFX)return clamp01(apiFXNormalized(b.track,b.fx,b.param));
+ if(b.kind==BCR)return clamp01(nativeFXNormalized(b.track,b.fx,b.param));
+  if(b.kind==BFX)return clamp01(apiFXNormalized(b.track,b.fx,b.param));
  if(b.kind==BSend)return sendRead(b.track,b.logical,b.pan).norm;
  if(b.kind==BVolume)return clamp01((ampDB(surfaceVolume(b.track))+90.)/102.);
  if(b.kind==BPan)return clamp01((apiGetVal(b.track,"D_PAN")+1.)*.5);
@@ -4953,7 +4956,7 @@ static bool active(const Binding& b){
 static void write(const Binding& b,double n){
  if(!valid(b))return;n=clamp01(n);
  if(b.steps>1)n=std::round(n*(b.steps-1))/(b.steps-1);
- if(b.kind==BFX)apiFXSetNormalized(b.track,b.fx,b.param,n);
+ if(b.kind==BFX||b.kind==BCR)apiFXSetNormalized(b.track,b.fx,b.param,n);
  else if(b.kind==BSend)sendSetNormalized(b.track,b.logical,b.pan,n);
  else if(b.kind==BVolume&&apiVolumeChange)qVolume(b.track,n<=0?0.:std::pow(10.,(-90.+102.*n)/20.),false);
  else if(b.kind==BPan&&apiPanChange)qPan(b.track,n*2.-1.,false);
@@ -5119,6 +5122,7 @@ static void touchPicker(int x,int y){
  if(dy>=60&&dx>=picker.w-34){if(dy<138)pickerScroll(-PickerRows);else if(dy>=266)pickerScroll(PickerRows);else {int n=std::max(0,(int)picker.shown.size()-PickerRows);picker.first=std::clamp((dy-138)*n/124,0,n);InvalidateRect(window,nullptr,FALSE);}return;}
  if(dy>=60&&dy<60+PickerRows*PickerRowHeight)choosePicker((dy-60)/PickerRowHeight);
 }
+#include "control_room_mfd.h"
 static void model(){
  RenderCacheScope cache;
  bindings.clear();
@@ -5324,33 +5328,13 @@ static void model(){
   for(int i=0;i<8;++i){std::string v="--";if(item&&itemValue&&i!=2){double x=itemValue(item,props[i]);v=i==3?num(ampDB(x))+" dB":i==7?(x>.5?"ON":"OFF"):time(x);}bottom(i,n[i],v);}
 
  }else if(page==3){
-  add(8,40,400,31,"Control Room");add(440,40,115,31,"MAIN","",200,sub==0);add(559,40,115,31,"SPEAKERS","",201,sub==1);add(678,40,115,31,"INSERT","",202,sub==2);
-  if(sub==0){
-   add(8,79,200,31,"PHONES");add(214,79,460,31,"CONTROL ROOM");add(680,79,112,31,"SOLO");
-   add(8,115,73,50,"CLICK");add(8,170,73,50,"LE");add(85,115,123,231,"","--");add(8,350,73,39,"ON");
-   add(214,115,73,50,"CLICK");add(214,170,73,50,"LE");add(291,115,268,231,"","--");
-   add(565,115,109,40,"REF");add(565,350,109,39,"DIM");
-   add(680,115,112,40,"SOLO");add(680,159,112,40,"AFL");add(680,203,112,40,"PFL");add(680,350,112,39,"LE LEVEL");
-   bottom(0,"Phones Level","--");bottom(2,"Level","--");bottom(3,"SPL","--");
-  }else if(sub==1){
-   add(8,79,210,31,"DOWN MIX");add(224,79,210,31,"MONITOR SELECT");
-   for(int i=0;i<4;++i){add(8,115+i*57,210,53,"Downmix "+std::to_string(i+1));add(224,115+i*57,210,53,"Monitor "+std::string(1,'A'+i));}
-   add(440,79,254,272,"SPEAKER CONTROL","--");add(700,79,92,272,"LEVEL","--");add(440,355,254,34,"BASS MANAGEMENT");
-  }else for(int i=0;i<8;++i)add(8,83+i*37,784,34,"Insert "+std::to_string(i+1),"--");
-  bottom(7,"Control Room","Not linked");
-
- }else if(page==6){
+   crModel();
+  }else if(page==6){
   const char* n[]={"BANK 1","BANK 2","BANK 3","BANK 4"};for(int i=0;i<4;++i)add(399+i*98,40,96,32,n[i],"",200+i,sub==i);
   for(int i=0;i<24;++i)add(8+(i%8)*99,86+(i/8)*78,96,74,"U"+std::to_string(i+1),"",0);
- }else if(page==7){
-  for(int i=0;i<4;++i){int x=8+i*198;add(x,76,194,30,"CUE "+std::to_string(i+1));for(int j=0;j<5;++j){const char* n[]={"EXT","CUES","MIX","CLICK","TE"};add(x+5,117+j*45,67,40,n[j]);}add(x+78,117,111,220,"","--");add(x+5,346,184,40,"Unavailable");bottom(i*2,"Cue "+std::to_string(i+1)+" Level","--");}
- }else if(page==8){
-  const char* n[]={"External","Mix","Cue 1","Cue 2","Cue 3","Cue 4","Phones","Control Room"};
-  for(int i=0;i<8;++i){int x=5+i*99;add(x,76,96,40,n[i]);for(int j=0;j<(i<2?6:3);++j)add(x+4,123+j*42,88,38,i<2?std::to_string(j+1):j==0?"EXT":j==1?"MIX":"CUES");}
- }else if(page==9){
-  for(int i=0;i<12;++i)add(8+(i%4)*198,76+(i/4)*76,194,72,"C"+std::to_string(i+1));
-  add(8,310,784,32,"Talk Back Enable");for(int i=0;i<4;++i)add(8+i*105,348,100,38,"CUE "+std::to_string(i+1));add(678,348,114,38,"Talk Back");
- }else if(page==10){
+ }else if(page==7||page==8||page==9){
+   crModel();
+  }else if(page==10){
   add(8,42,390,33,"SECTION CONTROL","",200,sub==0);
   add(402,42,390,33,"CHANNEL CONTROL","",201,sub==1);
   const int unit=unitFocused(g_focusOwner)?g_focusOwner:-1;
@@ -5446,7 +5430,8 @@ static void refresh(bool force=false){
  if(force||sig!=fingerprint){fingerprint=std::move(sig);InvalidateRect(window,nullptr,FALSE);}
 }
 static void invoke(int a){
- if(page==2&&a>=AutomationBase&&a<AutomationBase+AutomationPanel::count)AutomationPanel::execute(a-AutomationBase);
+ if(crAction(a))crInvoke(a);
+ else if(page==2&&a>=AutomationBase&&a<AutomationBase+AutomationPanel::count)AutomationPanel::execute(a-AutomationBase);
  else if(page==4&&a>=2100&&a<2100+ExtraCount)toggleExtraTransport(a-2100);
  else if(page==10&&faderAction(a)){
   const int op=a-FaderBase;
@@ -5632,7 +5617,8 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
   if(pickerOpen()){pressedAction=-100;SetCapture(hwnd);return 0;}
   pressedAction=0;pressedTrack=focusGuid(selected());pressedGridGUID.clear();
   for(auto it=cells.rbegin();it!=cells.rend();++it)if(it->action&&x>=it->x&&x<it->x+it->w&&y>=it->y&&y<it->y+it->h){pressedAction=it->action;break;}
-  if(page==1&&gridAction(pressedAction))pressedGridGUID=gridGUIDs[pressedAction-300];
+  if(pressedAction==CRBase+45){if(CRRemote::ready()){CRRemote::set("CR Talkback",1.);crTalkHeld=true;SetCapture(hwnd);refresh(true);}return 0;}
+   if(page==1&&gridAction(pressedAction))pressedGridGUID=gridGUIDs[pressedAction-300];
   if(pressedAction==90){pressedAction=0;if(IsZoomed(hwnd))ShowWindow(hwnd,SW_RESTORE);GetCursorPos(&moveOrigin);GetWindowRect(hwnd,&moveBounds);moving=true;SetCapture(hwnd);return 0;}
   auto it=bindings.find(pressedAction);
   if(it!=bindings.end()&&valid(it->second)&&!it->second.sw&&it->second.kind!=BInsert){
@@ -5648,7 +5634,8 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
     write(dragBinding,n);refresh();}
   }return 0;}break;}
  case WM_LBUTTONUP:{
-  if(moving){moving=false;if(GetCapture()==hwnd)ReleaseCapture();save();return 0;}
+  if(crTalkHeld){releaseCRTalk();pressedAction=0;if(GetCapture()==hwnd)ReleaseCapture();refresh(true);return 0;}
+   if(moving){moving=false;if(GetCapture()==hwnd)ReleaseCapture();save();return 0;}
   if(editing){editing=false;pressedAction=0;dragAction=0;if(GetCapture()==hwnd)ReleaseCapture();refresh(true);return 0;}
   int a=pressedAction;pressedAction=0;if(GetCapture()==hwnd)ReleaseCapture();
   RECT r{};GetClientRect(hwnd,&r);if(r.right<=0||r.bottom<=0)return 0;int x=(int)(short)LOWORD(lp)*800/r.right,y=(int)(short)HIWORD(lp)*480/r.bottom;
@@ -5671,8 +5658,8 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
   if(IsZoomed(hwnd))ShowWindow(hwnd,SW_RESTORE);GetCursorPos(&moveOrigin);GetWindowRect(hwnd,&moveBounds);moving=true;SetCapture(hwnd);return 0;}
  case WM_RBUTTONUP:if(moving){moving=false;if(GetCapture()==hwnd)ReleaseCapture();save();}return 0;
  case WM_RBUTTONDBLCLK:case WM_NCRBUTTONDBLCLK:moving=false;if(GetCapture()==hwnd)ReleaseCapture();ShowWindow(hwnd,IsZoomed(hwnd)?SW_RESTORE:SW_MAXIMIZE);save();return 0;
- case WM_CAPTURECHANGED:moving=editing=false;pressedAction=dragAction=0;return 0;
- case WM_CLOSE:save();ShowWindow(hwnd,SW_MINIMIZE);return 0;
+ case WM_CAPTURECHANGED:releaseCRTalk();moving=editing=false;pressedAction=dragAction=0;return 0;
+ case WM_CLOSE:releaseCRTalk();save();ShowWindow(hwnd,SW_MINIMIZE);return 0;
  case WM_DESTROY:KillTimer(hwnd,1);freeBuffer();return 0;
  }return DefWindowProc(hwnd,msg,wp,lp);
 }
@@ -5693,7 +5680,7 @@ static void open(){
  ShowWindow(window,GetPrivateProfileIntA("Master","Maximized",0,ini.c_str())?SW_SHOWMAXIMIZED:SW_SHOWNORMAL);
  refresh(true);SetTimer(window,1,100,nullptr);
 }
-static void close(){closePicker();if(window){save();DestroyWindow(window);window=nullptr;}cells.clear();bindings.clear();fingerprint.clear();moving=editing=false;pressedAction=0;}
+static void close(){releaseCRTalk();closePicker();if(window){save();DestroyWindow(window);window=nullptr;}cells.clear();bindings.clear();fingerprint.clear();moving=editing=false;pressedAction=0;}
 }
 
 // REAPER's accelerator callback is called before its normal keyboard
@@ -6170,6 +6157,7 @@ class ILP2Surface final:public IReaperControlSurface{
     if(!event||event->size<3)return;
     const unsigned char* msg=event->midi_message;
     const int status=msg[0]&0xF0;
+    if((msg[0]&0x0F)==1){CRRemote::midi(event);return;}
     if((status==0x90||status==0x80)&&msg[1]==MCUScrubNote){
       // SCRUB invokes the same Select toggle as the native keyboard action.
       if(status==0x90&&msg[2]!=0){
