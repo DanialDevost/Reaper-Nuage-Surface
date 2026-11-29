@@ -1172,11 +1172,24 @@ static Action actions[]={
  {"REANUAGE_SHOW_STRIP","Strip",404},
  {"REANUAGE_SHOW_SEND","Sends",405},
  {"REANUAGE_SHOW_INSERT","Inserts",406},
- {"REANUAGE_SHOW_ALL","All",407}
+ {"REANUAGE_SHOW_ALL","All",407},
+ {"REANUAGE_PREVIEW_SUSPEND","Preview Suspend",500},
+ {"REANUAGE_PREVIEW_PUNCH","Punch",501},
+ {"REANUAGE_PREVIEW_PLAY","Punch on Play",502},
+ {"REANUAGE_PREVIEW_CANCEL","Clear Preview",503}
 };
 static constexpr int count=sizeof(actions)/sizeof(actions[0]);
 static std::string names[count];
 static int fillCmd[4]{};
+static int suspendCmd=0,restoreCmd=0,clearLatchCmd=0;
+static int presetSave[64]{},presetLoad[64]{},presetClear[64]{};
+static bool previewSuspended=false,punchOnPlay=false;
+static ReaProject* previewProject=nullptr;
+static bool wasPlaying=false;
+static void (*timeRange)(ReaProject*,bool,bool,double*,double*,bool)=nullptr;
+static int selectedPreset=-1,presetScroll=0;
+static std::vector<int> occupiedPresets;
+static bool occupancyKnown=false;
 static int (*envUIState)(TrackEnvelope*)=nullptr;
 static int pendingFill=-1;
 static ReaProject* fillProject=nullptr;
@@ -1269,17 +1282,59 @@ static void serviceFill(bool release){
  if(fillProject!=currentFillProject()||(getMode&&fillMode!=getMode())||(apiPlayState&&!(apiPlayState()&1)&&release==false)){cancelFill();fillStatus="Pending Fill cancelled";return;}
  if(release&&activeWriters()>0)runFill(pendingFill);
 }
+static void refreshPresets(){
+ occupiedPresets.clear();occupancyKnown=false;
+ if(!apiJogToggle)return;
+ for(int i=0;i<63;++i)if(presetLoad[i]){
+  int v=apiJogToggle(presetLoad[i]);
+  if(v==1){occupancyKnown=true;occupiedPresets.push_back(i);}
+ }
+ if(std::find(occupiedPresets.begin(),occupiedPresets.end(),selectedPreset)==occupiedPresets.end())selectedPreset=-1;
+ presetScroll=std::clamp(presetScroll,0,std::max(0,(int)occupiedPresets.size()-8));
+}
+static bool previewReady(){return getMode&&getMode()==6;}
+static bool punchPreview(){
+ if(!previewReady()||previewSuspended||!fillCmd[3]||!apiJogCommand){fillStatus="Enable Preview and resume before punching";return false;}
+ double a=0.,b=0.;if(timeRange)timeRange(nullptr,false,false,&a,&b,false);
+ if(b<=a){fillStatus="Punch requires a time selection";return false;}
+ if(activeWriters()==0){fillStatus="No previewed parameters to punch";return false;}
+ apiJogCommand(fillCmd[3],0);fillStatus="Punch: native write to time selection sent";return true;
+}
+static void previewCommand(int i){
+ if(!previewReady()){fillStatus="Enable Preview first";return;}
+ if(i==36&&suspendCmd&&restoreCmd&&apiJogCommand){
+  if(!previewSuspended&&activeWriters()==0){fillStatus="No previewed parameters to suspend";return;}
+  apiJogCommand(previewSuspended?restoreCmd:suspendCmd,0);previewSuspended=!previewSuspended;previewProject=currentFillProject();
+  fillStatus=previewSuspended?"Preview suspended":"Preview restored";
+ }else if(i==37){punchPreview();}
+ else if(i==38){punchOnPlay=!punchOnPlay;previewProject=currentFillProject();wasPlaying=apiPlayState&&(apiPlayState()&1);fillStatus=punchOnPlay?"Punch armed for next Play":"Punch on Play cancelled";}
+ else if(i==39&&clearLatchCmd&&apiJogCommand&&!previewSuspended){apiJogCommand(clearLatchCmd,0);fillStatus="Preview latches cleared";}
+}
+static void servicePreview(){
+ bool playing=apiPlayState&&(apiPlayState()&1);
+ if(!previewReady()||previewProject!=currentFillProject()){previewSuspended=false;punchOnPlay=false;}
+ if(punchOnPlay&&playing&&!wasPlaying){punchOnPlay=false;punchPreview();}
+ wasPlaying=playing;
+}
 static void resolveFill(){
  const char* labels[]={"Automation: Write current values for actively-writing envelopes from cursor to first touch position","Automation: Write current values for actively-writing envelopes from cursor to start of project","Automation: Write current values for actively-writing envelopes from cursor to end of project","Automation: Write current values for actively-writing envelopes to time selection"};
  if(!apiTransportSection||!apiTransportEnumAction)return;
  auto* section=apiTransportSection(0);if(!section)return;
- for(int i=0;i<50000;++i){const char* name=nullptr;int id=apiTransportEnumAction(section,i,&name);if(id<=0)break;if(name)for(int j=0;j<4;++j)if(!strcmp(name,labels[j]))fillCmd[j]=id;}
+ for(int i=0;i<50000;++i){const char* name=nullptr;int id=apiTransportEnumAction(section,i,&name);if(id<=0)break;if(!name)continue;for(int j=0;j<4;++j)if(!strcmp(name,labels[j]))fillCmd[j]=id;
+ if(!strcmp(name,"Automation: Save and clear all track envelope latches"))suspendCmd=id;
+ if(!strcmp(name,"Automation: Restore all saved track envelope latches"))restoreCmd=id;
+ if(!strcmp(name,"Automation: Clear all track envelope latches"))clearLatchCmd=id;
+ int slot=0,n=0;
+ if(sscanf(name,"Automation: Save latch preset %d for all tracks%n",&slot,&n)==1&&n>0&&name[n]==0&&slot>=1&&slot<=64)presetSave[slot-1]=id;
+ n=0;if(sscanf(name,"Automation: Load latch preset %d for all tracks%n",&slot,&n)==1&&n>0&&name[n]==0&&slot>=1&&slot<=64)presetLoad[slot-1]=id;
+ n=0;if(sscanf(name,"Automation: Clear latch preset %d%n",&slot,&n)==1&&n>0&&name[n]==0&&slot>=1&&slot<=64)presetClear[slot-1]=id;}
  for(int j=0;j<4;++j){char msg[128];std::snprintf(msg,sizeof(msg),"[ReaNuage] Fill %s native command=%d\n",actions[8+j].label,fillCmd[j]);OutputDebugStringA(msg);}
 }
 static void close(){if(window){if(docked&&dockRemove)dockRemove(window);docked=false;DestroyWindow(window);window=nullptr;}}
 static void execute(int i){
  if(i==0)return;
- if(i>=12){visibility((i-12)/8,(i-12)%8);}
+ if(i>=36){previewCommand(i);}
+ else if(i>=12){visibility((i-12)/8,(i-12)%8);}
  else if(i>=8){
   int j=i-8;if(!fillCmd[j])resolveFill();
   if(!fillCmd[j])fillStatus="Native Fill action unavailable";
@@ -1305,7 +1360,9 @@ static RECT buttonRect(int i,int width){
   return logicalRect(xs[i],15,ws[i],23,width);
  }
  if(i>=8&&i<12)return logicalRect(142,72+(i-8)*22,122,22,width);
- if(i>=12&&i<count){
+ if(i>=36&&i<=38)return logicalRect(267,94+(i-36)*22,123,22,width);
+ if(i==39)return logicalRect(267,252,123,22,width);
+ if(i>=12&&i<36){
   const int group=(i-12)/8,cat=(i-12)%8;
   const int columns[]={676,551,801};
   const int rows[]={0,1,6,2,3,4,5,8};
@@ -1338,11 +1395,20 @@ static void rowButton(HDC dc,RECT r,const char* text,bool active,bool enabled){
 static LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM w,LPARAM l){
  switch(msg){
  case WM_ERASEBKGND:return 1;
- case WM_TIMER:{static int last=-1;static ReaProject* project=nullptr;auto* now=apiWheelProject?apiWheelProject(-1,nullptr,0):nullptr;int change=apiProjectChangeCount?apiProjectChangeCount(now):-1;if(now!=project||change!=last){project=now;last=change;refreshVisibility();}InvalidateRect(h,nullptr,FALSE);return 0;}
+ case WM_TIMER:{static int last=-1;static ReaProject* project=nullptr;auto* now=apiWheelProject?apiWheelProject(-1,nullptr,0):nullptr;int change=apiProjectChangeCount?apiProjectChangeCount(now):-1;if(now!=project||change!=last){project=now;last=change;refreshVisibility();refreshPresets();}InvalidateRect(h,nullptr,FALSE);return 0;}
  case WM_CLOSE:close();return 0;
  case WM_DESTROY:KillTimer(h,1);return 0;
  case WM_GETMINMAXINFO:{auto* m=(MINMAXINFO*)l;m->ptMinTrackSize.x=820;m->ptMinTrackSize.y=355;return 0;}
- case WM_LBUTTONUP:{RECT r;GetClientRect(h,&r);POINT pt{(short)LOWORD(l),(short)HIWORD(l)};for(int i=1;i<count;++i){RECT b=buttonRect(i,r.right);if(PtInRect(&b,pt)){execute(i);break;}}return 0;}
+ case WM_MOUSEWHEEL:{presetScroll=std::clamp(presetScroll-(GET_WHEEL_DELTA_WPARAM(w)>0?1:-1),0,std::max(0,(int)occupiedPresets.size()-8));InvalidateRect(h,nullptr,FALSE);return 0;}
+ case WM_LBUTTONUP:{RECT r;GetClientRect(h,&r);POINT pt{(short)LOWORD(l),(short)HIWORD(l)};
+ for(int i=1;i<count;++i){RECT b=buttonRect(i,r.right);if(PtInRect(&b,pt)){execute(i);return 0;}}
+ for(int j=0;j<8&&j+presetScroll<(int)occupiedPresets.size();++j){RECT b=logicalRect(393,72+j*22,155,22,r.right);if(PtInRect(&b,pt)){selectedPreset=occupiedPresets[j+presetScroll];InvalidateRect(h,nullptr,FALSE);return 0;}}
+ RECT load=logicalRect(393,252,77,22,r.right),del=logicalRect(471,252,77,22,r.right);
+ if(selectedPreset>=0&&apiJogCommand){
+ if(PtInRect(&load,pt)&&presetLoad[selectedPreset]&&previewReady()&&!previewSuspended){apiJogCommand(presetLoad[selectedPreset],0);fillStatus="Native latch preset loaded";}
+ if(PtInRect(&del,pt)&&presetClear[selectedPreset]){apiJogCommand(presetClear[selectedPreset],0);refreshPresets();}
+ }
+ InvalidateRect(h,nullptr,FALSE);return 0;}
  case WM_PAINT:{
  PAINTSTRUCT ps;HDC target=BeginPaint(h,&ps);RECT r;GetClientRect(h,&r);int width=r.right;
  if(width<=0||r.bottom<=0){EndPaint(h,&ps);return 0;}
@@ -1378,16 +1444,18 @@ static LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM w,LPARAM l){
  for(int i=8;i<12;++i)rowButton(dc,buttonRect(i,width),actions[i].label,pendingFill==i-8,fillCmd[i-8]!=0);
  rowButton(dc,logicalRect(142,160,122,22,width),"Gaps",false,false);
  rowButton(dc,buttonRect(5,width),"Preview",mode==6,true);
- rowButton(dc,logicalRect(267,94,123,22,width),"Suspend",false,false);
- rowButton(dc,logicalRect(267,116,123,22,width),"Punch",false,false);
- rowButton(dc,logicalRect(267,138,123,22,width),"Punch on Play",false,false);
+ rowButton(dc,buttonRect(36,width),"Suspend",previewSuspended,mode==6&&suspendCmd&&restoreCmd);
+ rowButton(dc,buttonRect(37,width),"Punch",false,mode==6&&!previewSuspended);
+ rowButton(dc,buttonRect(38,width),"Punch on Play",punchOnPlay,mode==6);
  rounded(dc,logicalRect(267,230,123,45,width),RGB(65,72,79),RGB(45,51,58),8);
  rowButton(dc,logicalRect(267,230,123,22,width),"Auto Punch",false,false);
- rowButton(dc,logicalRect(267,252,123,22,width),"Touch Assist",false,false);
+ rowButton(dc,buttonRect(39,width),"Clear Preview",false,mode==6&&clearLatchCmd&&!previewSuspended);
  fill(dc,logicalRect(393,72,155,179,width),RGB(75,82,89));
- rowButton(dc,logicalRect(393,252,77,22,width),"Load",false,false);
- rowButton(dc,logicalRect(471,252,77,22,width),"Delete",false,false);
- for(int i=12;i<count;++i){
+ for(int j=0;j<8&&j+presetScroll<(int)occupiedPresets.size();++j){int slot=occupiedPresets[j+presetScroll];char name[32];snprintf(name,sizeof(name),"Latch Preset %02d",slot+1);rowButton(dc,logicalRect(393,72+j*22,155,22,width),name,selectedPreset==slot,true);}
+ if(!occupancyKnown)centered(dc,logicalRect(393,72,155,44,width),"Slots not exposed",RGB(170,177,183));
+ rowButton(dc,logicalRect(393,252,77,22,width),"Load",false,selectedPreset>=0&&mode==6&&!previewSuspended);
+ rowButton(dc,logicalRect(471,252,77,22,width),"Delete",false,selectedPreset>=0);
+ for(int i=12;i<36;++i){
   int g=(i-12)/8,k=(i-12)%8;
   const char* text=k==4?"Dynamics":g==2&&k==7?"All":actions[i].label;
   bool on=g==2?available[g][k]&&!hidden[g][k]:hidden[g][k];
@@ -1405,13 +1473,13 @@ static LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM w,LPARAM l){
 }
 static void show(){if(window){close();return;}WNDCLASSA wc{};wc.lpfnWndProc=proc;wc.hInstance=g_dll;wc.lpszClassName="ReaNuageAutomationPanel";wc.hCursor=LoadCursor(nullptr,IDC_ARROW);RegisterClassA(&wc);
  window=CreateWindowExA(WS_EX_TOOLWINDOW,wc.lpszClassName,"ReaNuage Automation Panel",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_THICKFRAME, CW_USEDEFAULT,CW_USEDEFAULT,950,355,g_host->hwnd_main,nullptr,g_dll,nullptr);
- if(window){refreshVisibility();if(dockAdd&&dockRemove){dockAdd(window,"Automation Panel",-1,true);docked=true;}ShowWindow(window,SW_SHOW);SetTimer(window,1,150,nullptr);}
+ if(window){refreshVisibility();refreshPresets();if(dockAdd&&dockRemove){dockAdd(window,"Automation Panel",-1,true);docked=true;}ShowWindow(window,SW_SHOW);SetTimer(window,1,150,nullptr);}
 }
 static bool command(int cmd){for(int i=0;i<count;++i)if(actions[i].registered&&actions[i].cmd==cmd){if(i==0)show();else execute(i);return true;}return false;}
-static int state(int cmd){for(int i=0;i<count;++i)if(actions[i].registered&&actions[i].cmd==cmd)return i==0?(window!=nullptr):i>=12?(int)hidden[(i-12)/8][(i-12)%8]:i>=8?(pendingFill==i-8?1:0):(getMode&&getMode()==actions[i].mode);return -1;}
+static int state(int cmd){for(int i=0;i<count;++i)if(actions[i].registered&&actions[i].cmd==cmd)return i==0?(window!=nullptr):i>=36?(i==36?(int)previewSuspended:i==38?(int)punchOnPlay:-1):i>=12?(int)hidden[(i-12)/8][(i-12)%8]:i>=8?(pendingFill==i-8?1:0):(getMode&&getMode()==actions[i].mode);return -1;}
 static void init(){getMode=(decltype(getMode))g_host->GetFunc("GetGlobalAutomationOverride");setMode=(decltype(setMode))g_host->GetFunc("SetGlobalAutomationOverride");dockAdd=(decltype(dockAdd))g_host->GetFunc("DockWindowAdd");dockRemove=(decltype(dockRemove))g_host->GetFunc("DockWindowRemove");if(!getMode||!setMode)return;
- envUIState=(decltype(envUIState))g_host->GetFunc("GetEnvelopeUIState");envCount=(decltype(envCount))g_host->GetFunc("CountTrackEnvelopes");envAt=(decltype(envAt))g_host->GetFunc("GetTrackEnvelope");fxEnv=(decltype(fxEnv))g_host->GetFunc("GetFXEnvelope");builtinEnv=(decltype(builtinEnv))g_host->GetFunc("GetTrackEnvelopeByChunkName");envInfo=(decltype(envInfo))g_host->GetFunc("GetEnvelopeInfo_Value");envString=(decltype(envString))g_host->GetFunc("GetSetEnvelopeInfo_String");adjustWindows=(decltype(adjustWindows))g_host->GetFunc("TrackList_AdjustWindows");resolveFill();
- for(int i=0;i<count;++i){auto& a=actions[i];names[i]=std::string("ReaNuage: ")+(i>=28?"Show/Hide ":i>=20?"Suspend Read ":i>=12?"Suspend Write ":i>=8?"Fill ":"")+a.label;a.cmd=g_host->Register("command_id",(void*)a.id);if(a.cmd){a.accel.accel.cmd=(WORD)a.cmd;a.accel.desc=names[i].c_str();a.registered=g_host->Register("gaccel",&a.accel)!=0;}}
+ timeRange=(decltype(timeRange))g_host->GetFunc("GetSet_LoopTimeRange2");envUIState=(decltype(envUIState))g_host->GetFunc("GetEnvelopeUIState");envCount=(decltype(envCount))g_host->GetFunc("CountTrackEnvelopes");envAt=(decltype(envAt))g_host->GetFunc("GetTrackEnvelope");fxEnv=(decltype(fxEnv))g_host->GetFunc("GetFXEnvelope");builtinEnv=(decltype(builtinEnv))g_host->GetFunc("GetTrackEnvelopeByChunkName");envInfo=(decltype(envInfo))g_host->GetFunc("GetEnvelopeInfo_Value");envString=(decltype(envString))g_host->GetFunc("GetSetEnvelopeInfo_String");adjustWindows=(decltype(adjustWindows))g_host->GetFunc("TrackList_AdjustWindows");resolveFill();
+ for(int i=0;i<count;++i){auto& a=actions[i];names[i]=std::string("ReaNuage: ")+(i>=36?"":i>=28?"Show/Hide ":i>=20?"Suspend Read ":i>=12?"Suspend Write ":i>=8?"Fill ":"")+a.label;a.cmd=g_host->Register("command_id",(void*)a.id);if(a.cmd){a.accel.accel.cmd=(WORD)a.cmd;a.accel.desc=names[i].c_str();a.registered=g_host->Register("gaccel",&a.accel)!=0;}}
 }
 static void shutdown(){close();for(auto& a:actions)if(a.registered){g_host->Register("-gaccel",&a.accel);a.registered=false;} }
 }
@@ -6404,6 +6472,7 @@ public:
   void Run() override{
     reportPerf();PerfScope total(PerfRun);
     AutomationPanel::serviceFill(false);
+    AutomationPanel::servicePreview();
     if(g_wheelUndoProject&&(wheelProject()!=g_wheelUndoProject||!stoppedForJog()||
         GetTickCount64()-g_wheelUndoAt>250||(GetAsyncKeyState(VK_LBUTTON)&0x8000)||
         (GetAsyncKeyState(VK_RBUTTON)&0x8000)))finishWheelUndo();
