@@ -191,6 +191,13 @@ static void releaseFrameBuffer(int panel){
 }
 static int g_bank = 0;  // zero-based first strip in common 16-channel bank
 static bool g_selectedChannelView=false;
+static unsigned g_channelTypes=63;
+static int g_channelAgent=0;
+static bool g_channelBankMode=true;
+static std::vector<std::string> g_channelHidden;
+static ReaProject* g_channelViewProject=nullptr;
+static double (*channelViewPlayPos)(ReaProject*)=nullptr;
+static void (*channelViewLoop)(ReaProject*,bool,bool,double*,double*,bool)=nullptr;
 static void* g_surfaceControlContext=nullptr;
 static void (*g_surfaceControl)(void*,int)=nullptr;
 enum NuageRack {RackRouting,RackPre,RackInserts,RackEQ,RackStrip,RackSends,RackCues,RackVCA,RackCount};
@@ -1846,10 +1853,35 @@ static bool mixerFolderCollapsed(MediaTrack* tr){
   return cached.collapsed;
 }
 static DWORD g_lastMixerMapScan=0;
+// Surface-only view filters, preserving REAPER mixer visibility.
+static std::string channelViewGUID(MediaTrack* t){char buf[128]{};return t&&apiTrackString&&apiTrackString(t,"GUID",buf,false)?buf:"";}
+static unsigned channelType(MediaTrack* t){
+ if(!apiGetVal)return 32;
+ if(apiSendCount&&apiSendCount(t,1)>0)return 4;
+ if(wheelTrackItemCount&&wheelTrackItemCount(t)>0)return 2;
+ if(apiGetVal(t,"I_FOLDERDEPTH")>0.5)return 16;
+ if(apiSendCount&&apiSendCount(t,-1)>0)return apiFXCount&&apiFXCount(t)>0?8:16;
+ if(apiGetVal(t,"I_RECARM")>.5&&apiGetVal(t,"I_RECINPUT")>=0)return 1;
+ return 32;
+}
+static bool channelEvent(MediaTrack* t,int mode,double l,double r){
+ if(!wheelTrackItemCount)return false;
+ int n=wheelTrackItemCount(t);if(mode==1)return n>0;
+ if(!wheelTrackItem||!wheelItemValue)return false;
+ for(int i=0;i<n;++i){auto* item=wheelTrackItem(t,i);if(!item)continue;
+  double p=wheelItemValue(item,"D_POSITION"),e=p+wheelItemValue(item,"D_LENGTH");
+  if(mode==2&&r>l&&p<r&&e>l)return true;
+  if(mode==3&&p<=l&&e>l&&wheelItemValue(item,"B_MUTE")<.5)return true;
+ }return false;
+}
 static bool refreshMixerTracks(bool force=false){
   const DWORD now=GetTickCount();
   if(!force&&(!g_perfMap||now-g_lastMixerMapScan<500))return false;
   PerfScope perf(PerfMixer);g_lastMixerMapScan=now;
+  auto* current=wheelProject();if(current!=g_channelViewProject){g_channelViewProject=current;g_channelHidden.clear();g_channelTypes=63;g_channelAgent=0;g_selectedChannelView=false;}
+  double agentLeft=0,agentRight=0;
+  if(g_channelAgent==2&&channelViewLoop)channelViewLoop(nullptr,false,true,&agentLeft,&agentRight,false);
+  if(g_channelAgent==3){if(!apiPlayState||!(apiPlayState()&1))g_channelAgent=0;else if(channelViewPlayPos)agentLeft=channelViewPlayPos(nullptr);}
   if(g_folderCollapse.size()>2048)g_folderCollapse.clear();
   const int flags=readMixerInt("mixeruiflag",1|2|8);
   const bool showTop=(flags&1)!=0,showFolders=(flags&2)!=0;
@@ -1880,6 +1912,9 @@ static bool refreshMixerTracks(bool force=false){
          (inside&&showInside)||
          (receives&&showReceives)))continue;
     if(g_selectedChannelView&&apiGetVal(tr,"I_SELECTED")<.5)continue;
+    if(g_channelTypes!=63&&!(g_channelTypes&channelType(tr)))continue;
+    if(!g_channelHidden.empty()&&std::find(g_channelHidden.begin(),g_channelHidden.end(),channelViewGUID(tr))!=g_channelHidden.end())continue;
+    if(g_channelAgent&&!channelEvent(tr,g_channelAgent,agentLeft,agentRight))continue;
     int category=2;
     if(folder&&(flags&4))category=0;
     else if(receives&&(flags&16))category=1;
@@ -1890,7 +1925,7 @@ static bool refreshMixerTracks(bool force=false){
     [](const Candidate& a,const Candidate& b){return a.category<b.category;});
   std::vector<MediaTrack*> ordered;
   ordered.reserve(candidates.size()+1);
-  const bool master=masterShownInMixer()&&(!g_selectedChannelView||(apiGetVal&&apiGetMasterTrack&&apiGetVal(apiGetMasterTrack(nullptr),"I_SELECTED")>.5));
+  const bool master=masterShownInMixer()&&(g_channelTypes&4)&&g_channelAgent==0&&(!g_selectedChannelView||(apiGetVal&&apiGetMasterTrack&&apiGetVal(apiGetMasterTrack(nullptr),"I_SELECTED")>.5))&&std::find(g_channelHidden.begin(),g_channelHidden.end(),channelViewGUID(apiGetMasterTrack(nullptr)))==g_channelHidden.end();
   const bool right=master&&masterOnRight();
   if(master&&!right)ordered.push_back(apiGetMasterTrack(nullptr));
   for(const auto& item:candidates)ordered.push_back(item.track);
@@ -5363,30 +5398,30 @@ static void model(){
    }
    bottom(0,"Knobset",rack<0?"PAN":rack==RackStrip?"DYN":rack==RackInserts?"INSERT":rack==RackSends?"SENDS":rack==RackCues?"CUES":rack==RackPre?"PRE":rack==RackRouting?"ROUTING":rack==RackVCA?"VCA":"EQ");
    bottom(1,"Page",std::to_string(pg+1)+" / "+std::to_string(k.count));
-   bottom(6,"FLIP","",ready?FaderBase+32:0,g_flip);
+   bottom(3,"Q-LINK","",FaderBase+60,g_qLink);
+    bottom(4,"ABS","",FaderBase+61,g_qAbs);
+    bottom(5,"SUS","",FaderBase+62,g_qSus);
+    bottom(6,"FLIP","",ready?FaderBase+32:0,g_flip);
    bottom(7,"ALT LAYER","",ready?FaderBase+33:0,isAltHeld());
   }else{
-   for(int i=0;i<4;++i){MediaTrack* mem=bankMemory[i].get();add(10+i*196,84,192,53,"MEMORY "+std::to_string(i+1),mem?trackName(mem,0):"Empty",ready?FaderBase+40+i:0,mem&&mem==trackAt(g_bank));}
-   add(10,142,190,40,"STORE","",FaderBase+44,storeBank);
-   add(204,142,190,40,"SEL CH","",ready?FaderBase+45:0,g_selectedChannelView);
-   add(398,142,190,40,"ALL CH","",ready?FaderBase+46:0,!g_selectedChannelView);
-   add(592,142,198,40,"EDIT","",ready?FaderBase+31:0,g_channelSettings);
-   add(10,190,390,36,"CHANNEL VIEW",count?std::to_string(g_bank+1)+" - "+std::to_string(std::min(count,g_bank+16))+" / "+std::to_string(count):"No channels");
-   add(404,190,126,36,"Q-LINK","",FaderBase+60,g_qLink);
-   add(534,190,126,36,"ABS","",FaderBase+61,g_qAbs);
-   add(664,190,126,36,"SUS","",FaderBase+62,g_qSus);
-   for(int i=0;i<16;++i){
-    MediaTrack* t=trackAt(g_bank+i);
-    add(10+(i%8)*98,231+(i/8)*46,94,43,t?trackName(t,g_bank+i):"--","",0,t&&trackIsSelected(t),t?channelTextColor(t):rgb(52,57,63));
-   }
-   add(10,328,190,60,"<< BANK","8 channels",ready&&g_bank>0?FaderBase+47:0,g_bank>0);
-   add(204,328,190,60,"< NUDGE","1 channel",ready&&g_bank>0?FaderBase+48:0,g_bank>0);
-   add(398,328,190,60,"NUDGE >","1 channel",ready&&g_bank+1<count?FaderBase+49:0,g_bank+1<count);
-   add(592,328,198,60,"BANK >>","8 channels",ready&&g_bank+1<count?FaderBase+50:0,g_bank+1<count);
-   bottom(0,"View",g_selectedChannelView?"SELECTED":"ALL");
-   bottom(1,"Bank start",count?std::to_string(g_bank+1):"--");
-   bottom(6,"First bank","",ready&&g_bank>0?FaderBase+51:0);
-   bottom(7,"Last bank","",ready&&g_bank+1<count?FaderBase+52:0);
+   // Original NUAGE control order. No channel list.
+    add(211,83,378,23,"CHANNEL VIEW CONTROL");
+    for(int i=0;i<4;++i){auto* mem=bankMemory[i].get();add(235+i*100,112,42,42,std::to_string(i+1),"",ready?FaderBase+40+i:0,mem&&mem==trackAt(g_bank));}
+    const char* types[]={"INPUT","AUDIO","OUTPUT","FX","GROUP","OTHERS"};
+    for(int i=0;i<6;++i)add(218+(i%3)*124,160+(i/3)*43,116,38,types[i],"",ready?FaderBase+70+i:0,(g_channelTypes&(1u<<i))!=0);
+    const char* agents[]={"EVENT ON TR","EVENT CYCLE","PLAYING CH","SEL CH","EXPAND","ALL CH"};
+    const int ops[]={76,77,78,45,0,46};
+    for(int i=0;i<6;++i){
+     bool on=i<3?g_channelAgent==i+1:i==3?g_selectedChannelView:i==5?g_channelTypes==63&&!g_channelAgent&&!g_selectedChannelView&&g_channelHidden.empty():false;
+     bool enabled=ready&&ops[i]&&(i!=2||(apiPlayState&&(apiPlayState()&1)));
+     add(218+(i%3)*124,253+(i/3)*43,116,38,agents[i],"",enabled?FaderBase+ops[i]:0,on);
+    }
+    add(218,345,190,18,"< LOCK >");add(421,345,70,18,"LINK");add(519,345,70,18,"HIDE");
+    add(235,364,42,42,"","",0);add(335,364,42,42,"","",0);add(435,364,42,42,"","",0);
+    add(535,364,42,42,"","",ready?FaderBase+79:0,!g_channelHidden.empty());
+    add(218,420,116,48,"<","",ready&&g_bank>0?FaderBase+80:0);
+    add(342,420,116,48,"BANK","",ready?FaderBase+81:0,g_channelBankMode);
+    add(466,420,116,48,">","",ready&&g_bank+1<count?FaderBase+82:0);
   }
  }
 }
@@ -5551,9 +5586,23 @@ static void paint(HDC dc,int w,int h){
  const int saved=SaveDC(dc);SetMapMode(dc,MM_ANISOTROPIC);SetWindowExtEx(dc,800,480,nullptr);SetViewportExtEx(dc,w,h,nullptr);
  rect(dc,0,0,800,480,rgb(0,0,0));rect(dc,5,36,790,358,rgb(91,91,91));line(dc,5,36,795,36,rgb(149,149,149));rect(dc,3,397,794,83,rgb(46,47,46));line(dc,4,397,796,397,rgb(160,160,160),2);
  paintGraphs(dc);paintMarkerOverview(dc);
+ if(page==10&&sub==1){rect(dc,5,77,790,403,rgb(47,49,51));rect(dc,205,79,390,397,rgb(88,90,92));rect(dc,211,83,378,23,rgb(22,24,26));line(dc,218,247,582,247,rgb(27,29,30),2);}
  if(page==2){rect(dc,5,36,790,442,rgb(93,93,93));rect(dc,5,36,790,25,rgb(7,7,7));for(int i=0;i<6;++i){int x=6+i*132;rect(dc,x,97,128,378,rgb(96,96,96));line(dc,x,97,x,475,rgb(10,10,10),2);}}
  for(const auto& c:cells){
    if(SoftKeys::activePage()&&SoftKeys::pad(c.action)){SoftKeys::paint(dc,c);continue;}
+   if(page==10&&sub==1&&c.y>=83){
+    bool circle=c.y==112||c.y==364;
+    if(c.y==83||c.y==345){label(dc,c.name,c.x,c.y,c.w,c.h,13,rgb(235,235,235),true,true);continue;}
+    COLORREF face=c.on?rgb(57,143,187):c.action?rgb(43,46,48):rgb(65,67,69);
+    COLORREF ink=c.action?rgb(242,242,242):rgb(145,148,151);
+    auto pen=SelectObject(dc,cachedPen(rgb(16,18,20),2));auto brush=SelectObject(dc,cachedBrush(face));
+    if(circle){Ellipse(dc,c.x,c.y,c.x+c.w,c.y+c.h);SelectObject(dc,cachedPen(rgb(160,164,168),1));Ellipse(dc,c.x+5,c.y+5,c.x+c.w-5,c.y+c.h-5);}
+    else{RoundRect(dc,c.x,c.y,c.x+c.w,c.y+c.h,7,7);SelectObject(dc,cachedPen(rgb(135,139,143),1));RoundRect(dc,c.x+3,c.y+3,c.x+c.w-3,c.y+c.h-3,5,5);}
+    SelectObject(dc,brush);SelectObject(dc,pen);
+    if(c.y==420&&(c.name=="<"||c.name==">")){int cx=c.x+c.w/2,cy=c.y+c.h/2,dir=c.name=="<"?-1:1;POINT pts[]={{cx+dir*10,cy},{cx-dir*8,cy-9},{cx-dir*8,cy+9}};auto p=SelectObject(dc,cachedPen(ink,1));auto b=SelectObject(dc,cachedBrush(ink));Polygon(dc,pts,3);SelectObject(dc,b);SelectObject(dc,p);}
+    else label(dc,c.name,c.x+3,c.y,c.w-6,c.h,circle?15:12,ink,true,true);
+    continue;
+   }
    if(page==2&&c.y>=37){
    if(c.y==37||c.y==98){label(dc,c.name,c.x,c.y,c.w,c.h,13,rgb(222,222,222),c.y==98,true);continue;}
    const bool enabled=c.action>=AutomationBase&&c.action<AutomationBase+AutomationPanel::count;
@@ -6353,7 +6402,20 @@ class ILP2Surface final:public IReaperControlSurface{
       g_flip=!g_flip;
       for(auto& u:units)for(int i=0;i<8;++i){u.lastFader[i]=-1;u.altTouchUnity[i]=false;u.blockedTouch[i]=u.touched[i];u.flipTouch[i]=FlipBinding{};}
     }else if(op==33)g_altLatched=!g_altLatched;
-    else if(op==45||op==46){g_selectedChannelView=op==45;bankBy(-g_bank);}
+    else if(op==45||op==46){
+       if(op==45){g_selectedChannelView=!g_selectedChannelView;g_channelAgent=0;}
+       else{g_selectedChannelView=false;g_channelTypes=63;g_channelAgent=0;g_channelHidden.clear();}
+       bankBy(-g_bank);
+     }else if(op>=70&&op<=75){
+       unsigned bit=1u<<(op-70);if(selectionCtrl())g_channelTypes=bit;else g_channelTypes^=bit;bankBy(-g_bank);
+     }else if(op>=76&&op<=78){
+       g_channelAgent=g_channelAgent==op-75?0:op-75;g_selectedChannelView=false;bankBy(-g_bank);
+     }else if(op==79){
+       for(int i=0,n=apiCountTracks?apiCountTracks(nullptr):0;i<n;++i){auto* tr=apiGetTrack(nullptr,i);if(trackIsSelected(tr)){auto id=channelViewGUID(tr);if(!id.empty()&&std::find(g_channelHidden.begin(),g_channelHidden.end(),id)==g_channelHidden.end())g_channelHidden.push_back(id);}}
+       if(apiGetMasterTrack&&trackIsSelected(apiGetMasterTrack(nullptr))){auto id=channelViewGUID(apiGetMasterTrack(nullptr));if(!id.empty()&&std::find(g_channelHidden.begin(),g_channelHidden.end(),id)==g_channelHidden.end())g_channelHidden.push_back(id);}
+       bankBy(-g_bank);
+     }else if(op==81)g_channelBankMode=!g_channelBankMode;
+     else if(op==80||op==82)bankBy((op==80?-1:1)*(g_channelBankMode&&!isAltHeld()?8:1));
     else if(op>=47&&op<=52){
       const int step=op==47?-8:op==48?-1:op==49?1:op==50?8:op==51?-g_bank:std::max(0,surfaceTrackCount()-16)-g_bank;
       bankBy(step);
@@ -6861,6 +6923,8 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
   apiRepeat=(GetSetRepeat_t)load("GetSetRepeat");
   apiPlayState=(GetPlayState_t)load("GetPlayState");
   apiJogCursor=(decltype(apiJogCursor))load("GetCursorPositionEx");
+  channelViewPlayPos=(decltype(channelViewPlayPos))load("GetPlayPositionEx");
+  channelViewLoop=(decltype(channelViewLoop))load("GetSet_LoopTimeRange2");
   apiJogLocate=(decltype(apiJogLocate))load("SetEditCurPos2");
   apiJogArrange=(decltype(apiJogArrange))load("GetSet_ArrangeView2");
   apiJogZoom=(decltype(apiJogZoom))load("GetHZoomLevel");
