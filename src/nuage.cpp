@@ -404,6 +404,10 @@ static GetMasterTrackVisibility_t apiMasterVisibility{};
 static GetTrackNumSends_t apiSendCount{};
 static GetTrackSendInfo_Value_t apiSendValue{};
 static SetTrackSendInfo_Value_t apiSetSendValue{};
+static bool (*apiSendUIRead)(MediaTrack*,int,double*,double*)=nullptr;
+static bool (*apiSendUIMute)(MediaTrack*,int,bool*)=nullptr;
+static bool (*apiSendUIVol)(MediaTrack*,int,double,int)=nullptr;
+static bool (*apiSendUIPan)(MediaTrack*,int,double,int)=nullptr;
 static GetSetTrackSendInfo_t apiGetSetSendInfo{};
 static ProjectConfigOffset_t apiProjectConfigOffset{};
 static ProjectConfigAddress_t apiProjectConfigAddress{};
@@ -2378,17 +2382,35 @@ static std::string auxDestinationName(MediaTrack* source,int send){
     return std::string(name);
   return "TRACK "+std::to_string(send+1);
 }
+static int sendUIIndex(MediaTrack* tr,int send){
+ return apiSendCount(tr,1)+send;
+}
+static double auxValue(MediaTrack* tr,int index,const char* key,double fallback){
+ if(!auxSendValid(tr,index))return fallback;
+ const int ui=sendUIIndex(tr,index);
+ if(apiSendUIRead&&(!strcmp(key,"D_VOL")||!strcmp(key,"D_PAN"))){
+  double vol=0.,pan=0.;
+  if(apiSendUIRead(tr,ui,&vol,&pan))return !strcmp(key,"D_VOL")?vol:pan;
+ }
+ if(apiSendUIMute&&!strcmp(key,"B_MUTE")){bool mute=false;if(apiSendUIMute(tr,ui,&mute))return mute?1.:0.;}
+ return apiSendValue(tr,0,index,key);
+}
+static bool editSendUI(MediaTrack* tr,int send,bool pan,double value){
+ if(!auxSendValid(tr,send))return false;
+ auto setter=pan?apiSendUIPan:apiSendUIVol;
+ // Each encoder step is an instantaneous UI edit. Do not silently fall
+ // back to raw property writes if the automation-aware API is unavailable.
+ return setter&&setter(tr,sendUIIndex(tr,send),value,-1);
+}
 static std::string auxLevelText(MediaTrack* tr,int send){
   if(!auxSendValid(tr,send))return "-- dB";
-  const double volume=std::max(0.0,apiSendValue(tr,0,send,"D_VOL"));
+  const double volume=std::max(0.0,auxValue(tr,send,"D_VOL",0.));
   if(volume<=0.0)return "-inf dB";
   char text[32]{};
   std::snprintf(text,sizeof(text),"%+.1f dB",20*std::log10(volume));
   return text;
 }
-static double auxValue(MediaTrack* tr,int index,const char* key,double fallback){
-  return auxSendValid(tr,index)?apiSendValue(tr,0,index,key):fallback;
-}
+
 static Param getInlineAux(MediaTrack* tr){
   const int logical=auxSendIndex(),send=nuageRouteSend(tr,logical);
   const std::string title=std::string(g_cueMode?"CUE ":"SEND ")+std::to_string(g_auxPage+1);
@@ -2415,12 +2437,12 @@ static void changeAuxEncoder(MediaTrack* tr,int ticks){
   if(!ticks||!auxSendValid(tr,send)||!apiSetSendValue)return;
   if(isAltHeld()){
     const double pan=auxValue(tr,send,"D_PAN",0.);
-    apiSetSendValue(tr,0,send,"D_PAN",std::clamp(pan+ticks*0.02,-1.0,1.0));
+    editSendUI(tr,send,true,std::clamp(pan+ticks*0.02,-1.0,1.0));
   }else{
     const double vol=std::max(0.0,auxValue(tr,send,"D_VOL",1.0));
     const double db=vol<=0?-90.0:20.0*std::log10(vol);
     const double next=std::clamp(db+ticks*0.5,-90.0,12.0);
-    apiSetSendValue(tr,0,send,"D_VOL",
+    editSendUI(tr,send,false,
       next<=-90.0?0.0:std::pow(10.0,next/20.0));
   }
 }
@@ -2440,7 +2462,7 @@ static void sendSetNormalized(MediaTrack* tr,int logical,bool pan,double v){
   const int send=nuageRouteSend(tr,logical);
   if(!auxSendValid(tr,send)||!apiSetSendValue)return;
   v=clamp01(v);
-  apiSetSendValue(tr,0,send,pan?"D_PAN":"D_VOL",pan?v*2-1:v<=0?0.:std::pow(10.,(-90+102*v)/20.));
+  editSendUI(tr,send,pan,pan?v*2-1:v<=0?0.:std::pow(10.,(-90+102*v)/20.));
 }
 static void toggleSendPre(MediaTrack* tr,int logical){
   const int send=nuageRouteSend(tr,logical);
@@ -6490,6 +6512,10 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
   apiSendCount=(GetTrackNumSends_t)load("GetTrackNumSends");
   apiSendValue=(GetTrackSendInfo_Value_t)load("GetTrackSendInfo_Value");
   apiSetSendValue=(SetTrackSendInfo_Value_t)load("SetTrackSendInfo_Value");
+  apiSendUIRead=(decltype(apiSendUIRead))load("GetTrackSendUIVolPan");
+  apiSendUIMute=(decltype(apiSendUIMute))load("GetTrackSendUIMute");
+  apiSendUIVol=(decltype(apiSendUIVol))load("SetTrackSendUIVol");
+  apiSendUIPan=(decltype(apiSendUIPan))load("SetTrackSendUIPan");
   apiGetSetSendInfo=(GetSetTrackSendInfo_t)load("GetSetTrackSendInfo");
   apiProjectConfigOffset=(ProjectConfigOffset_t)load("projectconfig_var_getoffs");
   apiProjectConfigAddress=(ProjectConfigAddress_t)load("projectconfig_var_addr");
