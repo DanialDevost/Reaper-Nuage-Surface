@@ -4914,8 +4914,25 @@ static const char* pages[]={"CHANNEL","TRACK LIST","AUTOMATION","CTRL ROOM","TRA
 // Dedicated action range for the virtual Nuage Fader controls.
 static constexpr int FaderBase=2000;
 static constexpr int AutomationBase=3000;
-static bool upperPages=false,storeBank=false;
-static std::array<SelectionIdentity,4> bankMemory{};
+static bool upperPages=false;
+ // Use REAPER's project-local Track View screensets, not private bank bookmarks.
+ static int trackViewActions[2][4]{};
+ static bool trackViewsResolved=false;
+ static int trackViewAction(int slot,bool save){
+  if(slot<0||slot>=4||!apiTransportSection||!apiTransportEnumAction)return 0;
+  if(!trackViewsResolved){
+   auto* sec=apiTransportSection(0);if(!sec)return 0;
+   for(int i=0;i<100000;++i){
+    const char* n=nullptr;int id=apiTransportEnumAction(sec,i,&n);if(id<=0)break;if(!n)continue;
+    for(int j=0;j<4;++j)for(int mode=0;mode<2;++mode){
+     std::string expected=std::string("Screenset: ")+(mode?"Save":"Load")+" track view #0"+std::to_string(j+1);
+     if(expected==n)trackViewActions[mode][j]=id;
+    }
+   }
+   trackViewsResolved=true;
+  }
+  return trackViewActions[save?1:0][slot];
+ }
 static bool faderAction(int a){return a>=FaderBase&&a<FaderBase+100;}
 
 static std::string time(double pos,int mode=0){char b[96]{};if(fmt)fmt(pos,b,sizeof(b),mode);else std::snprintf(b,sizeof(b),"%.3f",pos);return b;}
@@ -5406,7 +5423,7 @@ static void model(){
   }else{
    // Original NUAGE control order. No channel list.
     add(211,83,378,23,"CHANNEL VIEW CONTROL");
-    for(int i=0;i<4;++i){auto* mem=bankMemory[i].get();add(235+i*100,112,42,42,std::to_string(i+1),"",ready?FaderBase+40+i:0,mem&&mem==trackAt(g_bank));}
+    for(int i=0;i<4;++i)add(235+i*100,112,42,42,std::to_string(i+1),"",ready&&trackViewAction(i,isShiftHeld())?FaderBase+40+i:0,false);
     const char* types[]={"INPUT","AUDIO","OUTPUT","FX","GROUP","OTHERS"};
     for(int i=0;i<6;++i)add(218+(i%3)*124,160+(i/3)*43,116,38,types[i],"",ready?FaderBase+70+i:0,(g_channelTypes&(1u<<i))!=0);
     const char* agents[]={"EVENT ON TR","EVENT CYCLE","PLAYING CH","SEL CH","EXPAND","ALL CH"};
@@ -5475,12 +5492,18 @@ static void invoke(int a){
   const int op=a-FaderBase;
   if(op>=60&&op<=62)qLinkAction(op==60?0:op==61?3:4);
   else if(op==16||op==17)upperPages=op==17;
-  else if(op==44)storeBank=!storeBank;
   else if(op>=40&&op<44){
-   auto& mem=bankMemory[op-40];
-   if(storeBank||isShiftHeld()){mem.set(trackAt(g_bank));storeBank=false;}
-   else if(MediaTrack* t=mem.get()){int i=mixerSelectionIndex(t);if(i>=0&&g_surfaceControl)g_surfaceControl(g_surfaceControlContext,10000+i);}
-  }else if(g_surfaceControl)g_surfaceControl(g_surfaceControlContext,op);
+    const bool saveView=isShiftHeld();const int cmd=trackViewAction(op-40,saveView);
+    if(cmd&&command){
+     command(cmd,0);
+     if(!saveView){
+      // Native visibility is authoritative on recall. Clear temporary local filters
+      // and rebuild the hardware map, without modifying any track visibility ourselves.
+      g_channelTypes=63;g_channelAgent=0;g_selectedChannelView=false;g_channelHidden.clear();
+      if(g_surfaceControl)g_surfaceControl(g_surfaceControlContext,10000);
+     }
+    }
+   }else if(g_surfaceControl)g_surfaceControl(g_surfaceControlContext,op);
  }
  else if(a==91){ShowWindow(window,IsZoomed(window)?SW_RESTORE:SW_MAXIMIZE);}
  else if(a>=100&&a<111){page=a-100;sub=offset=processingPage=0;}
