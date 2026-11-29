@@ -845,6 +845,65 @@ static DB2VAL_t apiDB2Val{};
 static VAL2DB_t apiVal2DB{};
 static SetOnlyTrackSelected_t apiSetOnlySelected{};
 
+
+// Q-Link is session-only and only follows explicit surface edits, never polling automation.
+static bool g_qLink=false,g_qAbs=false,g_qSus=false;
+struct QLinkAction {const char* id;const char* name;int cmd=0;gaccel_register_t accel{};bool registered=false;};
+static QLinkAction g_qActions[]={
+ {"REANUAGE_QLINK_TOGGLE","ReaNuage: Toggle Q-Link"},
+ {"REANUAGE_QLINK_ENABLE","ReaNuage: Enable Q-Link"},
+ {"REANUAGE_QLINK_DISABLE","ReaNuage: Disable Q-Link"},
+ {"REANUAGE_QLINK_ABS","ReaNuage: Toggle Q-Link Absolute Mode"},
+ {"REANUAGE_QLINK_SUS","ReaNuage: Toggle Q-Link Suspend"}};
+static void qLinkAction(int i){
+ if(i==0)g_qLink=!g_qLink;else if(i==1)g_qLink=true;else if(i==2)g_qLink=false;
+ else if(i==3)g_qAbs=!g_qAbs;else if(i==4)g_qSus=!g_qSus;
+ if(apiJogRefreshToolbar)for(auto& a:g_qActions)if(a.registered)apiJogRefreshToolbar(a.cmd);
+ redrawNuageRacks();
+}
+static bool qLinkActive(MediaTrack* t){
+ return g_qLink&&!g_qSus&&t&&apiGetVal&&apiSetVal&&apiCountTracks&&apiGetTrack&&apiGetVal(t,"I_SELECTED")>.5;
+}
+struct QTarget {MediaTrack* track;double before;};
+static std::vector<QTarget> qTargets(MediaTrack* t,const char* prop){
+ std::vector<QTarget> v;
+ if(!qLinkActive(t))return v;
+ for(int i=0,n=apiCountTracks(nullptr);i<n;++i){
+  auto* x=apiGetTrack(nullptr,i);
+  if(x&&x!=t&&apiGetVal(x,"I_SELECTED")>.5)v.push_back({x,apiGetVal(x,prop)});
+ }
+ return v;
+}
+static void qMixer(MediaTrack* t,const char* prop,double value,int kind){
+ if(!t||!apiGetVal)return;
+ const double old=apiGetVal(t,prop);
+ const auto targets=qTargets(t,prop);
+ if(kind==0&&apiVolumeChange)apiVolumeChange(t,value,false);
+ else if(kind==1&&apiPanChange)apiPanChange(t,value,false);
+ else if(kind==2&&apiMuteChange)apiMuteChange(t,(int)value);
+ else if(kind==3&&apiSoloChange)apiSoloChange(t,(int)value);
+ else if(apiSetVal)apiSetVal(t,prop,value);
+ // Use snapshots taken before the native call so native selected-track
+ // propagation cannot apply the same delta twice.
+ for(const auto& x:targets){
+  double next=value;
+  if(!g_qAbs&&kind==0)next=value<=0?0.:std::clamp(x.before*value/std::max(old,0.0000316228),0.,std::pow(10.,12./20.));
+  else if(!g_qAbs&&kind==1)next=std::clamp(x.before+value-old,-1.,1.);
+  if(kind==3)next=value>0?2.:0.;
+  if(std::abs(apiGetVal(x.track,prop)-next)>1e-9)apiSetVal(x.track,prop,next);
+ }
+}
+static void qVolume(MediaTrack* t,double v,bool){qMixer(t,"D_VOL",v,0);}
+static void qPan(MediaTrack* t,double v,bool){qMixer(t,"D_PAN",v,1);}
+static void qMute(MediaTrack* t,int v){qMixer(t,"B_MUTE",v,2);}
+static void qSolo(MediaTrack* t,int v){qMixer(t,"I_SOLO",v,3);}
+static void qDiscrete(MediaTrack* t,const char* prop,double v){qMixer(t,prop,v,4);}
+static void qAuto(MediaTrack* t,int v){
+ if(!apiSetAutoMode)return;
+ auto targets=qTargets(t,"I_AUTOMODE");apiSetAutoMode(t,v);
+ for(auto& x:targets)apiSetAutoMode(x.track,v);
+}
+
 static int g_midiPorts[6]{-1,-1,-1,-1,-1,-1}; // QCon 1, QCon 2, Artist Transport (in/out)
 static std::string midiSettingsPath(){
   char path[MAX_PATH]{};
@@ -899,6 +958,7 @@ static void readMidiSettings(){
   }
 }
 static bool stationaryCommandHook(int command,int){
+  for(int i=0;i<5;++i)if(g_qActions[i].registered&&g_qActions[i].cmd==command){qLinkAction(i);return true;}
   if(!g_wheelInternal)finishWheelUndo();
   for(const auto& a:g_wheelActions)if(a.registered&&a.command==command){
     if(a.quick)toggleQuickZoom();
@@ -920,6 +980,7 @@ static bool stationaryCommandHook(int command,int){
   return true;
 }
 static int stationaryToggleHook(int command){
+  for(int i=0;i<5;++i)if(g_qActions[i].registered&&g_qActions[i].cmd==command)return i==0?(int)g_qLink:i==3?(int)g_qAbs:i==4?(int)g_qSus:-1;
   for(const auto& a:g_wheelActions)if(a.registered&&a.command==command)
     return a.quick?(quickZoomActive()?1:0):
       a.mode==WheelMode::ObjectSelect?(!g_wheelRangeTool?1:0):
@@ -930,6 +991,7 @@ static int stationaryToggleHook(int command){
 }
 static void unregisterStationaryAction(){
   if(!g_host)return;
+  for(auto& a:g_qActions){if(a.registered)g_host->Register("-gaccel",&a.accel);a.registered=false;}
   finishWheelUndo();finishWheelRange();
   if(g_stationaryToggleHook)g_host->Register("-toggleaction",(void*)stationaryToggleHook);
   if(g_stationaryHook)g_host->Register("-hookcommand",(void*)stationaryCommandHook);
@@ -951,6 +1013,7 @@ static void registerStationaryAction(){
   g_stationaryHook=g_host->Register("hookcommand",(void*)stationaryCommandHook)!=0;
   g_stationaryToggleHook=g_host->Register("toggleaction",(void*)stationaryToggleHook)!=0;
   if(!g_stationaryAccel||!g_stationaryHook||!g_stationaryToggleHook){unregisterStationaryAction();return;}
+  for(auto& a:g_qActions){a.cmd=g_host->Register("command_id",(void*)a.id);if(a.cmd){a.accel.accel.cmd=(WORD)a.cmd;a.accel.desc=a.name;a.registered=g_host->Register("gaccel",&a.accel)!=0;}}
   for(auto& a:g_wheelActions){
     a.command=g_host->Register("command_id",(void*)a.id);
     if(!a.command)continue;
@@ -4171,8 +4234,8 @@ static void write(const Binding& b,double n){
  if(b.steps>1)n=std::round(n*(b.steps-1))/(b.steps-1);
  if(b.kind==BFX)apiFXSetNormalized(b.track,b.fx,b.param,n);
  else if(b.kind==BSend)sendSetNormalized(b.track,b.logical,b.pan,n);
- else if(b.kind==BVolume&&apiVolumeChange)apiVolumeChange(b.track,n<=0?0.:std::pow(10.,(-90.+102.*n)/20.),false);
- else if(b.kind==BPan&&apiPanChange)apiPanChange(b.track,n*2.-1.,false);
+ else if(b.kind==BVolume&&apiVolumeChange)qVolume(b.track,n<=0?0.:std::pow(10.,(-90.+102.*n)/20.),false);
+ else if(b.kind==BPan&&apiPanChange)qPan(b.track,n*2.-1.,false);
  redrawNuageRacks();
 }
 static void clickBinding(const Binding& b){
@@ -4590,10 +4653,13 @@ static void model(){
   }else{
    for(int i=0;i<4;++i){MediaTrack* mem=bankMemory[i].get();add(10+i*196,84,192,53,"MEMORY "+std::to_string(i+1),mem?trackName(mem,0):"Empty",ready?FaderBase+40+i:0,mem&&mem==trackAt(g_bank));}
    add(10,142,190,40,"STORE","",FaderBase+44,storeBank);
-   add(204,142,190,40,"SELECTED CH","",ready?FaderBase+45:0,g_selectedChannelView);
+   add(204,142,190,40,"SEL CH","",ready?FaderBase+45:0,g_selectedChannelView);
    add(398,142,190,40,"ALL CH","",ready?FaderBase+46:0,!g_selectedChannelView);
    add(592,142,198,40,"EDIT","",ready?FaderBase+31:0,g_channelSettings);
-   add(10,190,780,36,"CHANNEL BANK",count?std::to_string(g_bank+1)+" - "+std::to_string(std::min(count,g_bank+16))+" / "+std::to_string(count):"No channels");
+   add(10,190,390,36,"CHANNEL VIEW",count?std::to_string(g_bank+1)+" - "+std::to_string(std::min(count,g_bank+16))+" / "+std::to_string(count):"No channels");
+   add(404,190,126,36,"Q-LINK","",FaderBase+60,g_qLink);
+   add(534,190,126,36,"ABS","",FaderBase+61,g_qAbs);
+   add(664,190,126,36,"SUS","",FaderBase+62,g_qSus);
    for(int i=0;i<16;++i){
     MediaTrack* t=trackAt(g_bank+i);
     add(10+(i%8)*98,231+(i/8)*46,94,43,t?trackName(t,g_bank+i):"--","",0,t&&trackIsSelected(t),t?channelTextColor(t):rgb(52,57,63));
@@ -4653,7 +4719,8 @@ static void invoke(int a){
  if(page==4&&a>=2100&&a<2100+ExtraCount)toggleExtraTransport(a-2100);
  else if(page==10&&faderAction(a)){
   const int op=a-FaderBase;
-  if(op==16||op==17)upperPages=op==17;
+  if(op>=60&&op<=62)qLinkAction(op==60?0:op==61?3:4);
+  else if(op==16||op==17)upperPages=op==17;
   else if(op==44)storeBank=!storeBank;
   else if(op>=40&&op<44){
    auto& mem=bankMemory[op-40];
@@ -4685,18 +4752,18 @@ static void invoke(int a){
    if(trackIsSelected(t)){g_primarySelection.set(t);g_selectionAnchor.set(t);}
    reconcileChannelSettings();
   }
-  else if(sub==1&&apiMuteChange)apiMuteChange(t,apiGetVal(t,"B_MUTE")>.5?0:1);
-  else if(sub==2&&apiSoloChange)apiSoloChange(t,apiGetVal(t,"I_SOLO")>.5?0:1);
-  else if(sub==3&&apiSetVal)apiSetVal(t,"I_RECARM",apiGetVal(t,"I_RECARM")>.5?0.:1.);
+  else if(sub==1&&apiMuteChange)qMute(t,apiGetVal(t,"B_MUTE")>.5?0:1);
+  else if(sub==2&&apiSoloChange)qSolo(t,apiGetVal(t,"I_SOLO")>.5?0:1);
+  else if(sub==3&&apiSetVal)qDiscrete(t,"I_RECARM",apiGetVal(t,"I_RECARM")>.5?0.:1.);
   else if(sub==4&&apiSetVal){apiSetVal(t,"B_SHOWINMIXER",apiGetVal(t,"B_SHOWINMIXER")>.5?0.:1.);g_lastMixerMapScan=0;}
  }}
  else if(MediaTrack* tr=selected()){
-  if(a==41&&apiMuteChange)apiMuteChange(tr,apiGetVal(tr,"B_MUTE")>.5?0:1);
-  else if(a==42&&apiSoloChange)apiSoloChange(tr,apiGetVal(tr,"I_SOLO")>.5?0:1);
+  if(a==41&&apiMuteChange)qMute(tr,apiGetVal(tr,"B_MUTE")>.5?0:1);
+  else if(a==42&&apiSoloChange)qSolo(tr,apiGetVal(tr,"I_SOLO")>.5?0:1);
   else if(a==43)toggleChannelFocus();
-  else if(a==44&&apiSetVal)apiSetVal(tr,"I_RECARM",apiGetVal(tr,"I_RECARM")>.5?0.:1.);
-  else if(a==45&&apiSetVal)apiSetVal(tr,"I_RECMON",apiGetVal(tr,"I_RECMON")>.5?0.:1.);
-  else if(a>=60&&a<66&&apiSetAutoMode)apiSetAutoMode(tr,a-60);
+  else if(a==44&&apiSetVal)qDiscrete(tr,"I_RECARM",apiGetVal(tr,"I_RECARM")>.5?0.:1.);
+  else if(a==45&&apiSetVal)qDiscrete(tr,"I_RECMON",apiGetVal(tr,"I_RECMON")>.5?0.:1.);
+  else if(a>=60&&a<66&&apiSetAutoMode)qAuto(tr,a-60);
   else if(a>=500&&a<508)openInsertEditor(tr,a-500);
  }
  redrawNuageRacks();refresh(true);
@@ -5399,7 +5466,7 @@ class ILP2Surface final:public IReaperControlSurface{
       if(tr&&apiGetVal&&apiVolumeChange){
         const double vol=apiGetVal(tr,"D_VOL"),db=vol<=0?-90.:ampDB(vol);
         const double next=std::clamp(db+ticks*(isShiftHeld()?.1:.5),-90.,12.);
-        apiVolumeChange(tr,next<=-90.?0.:std::pow(10.,next/20.),false);
+        qVolume(tr,next<=-90.?0.:std::pow(10.,next/20.),false);
         redrawNuageRacks();
       }
       return;
@@ -5690,7 +5757,7 @@ class ILP2Surface final:public IReaperControlSurface{
       }else{
         u.lastFader[strip]=value;
         MediaTrack* t=trackAt(g_bank+unit*8+strip);
-        if(t&&apiVolumeChange)apiVolumeChange(t,fromFader(value),false);
+        if(t&&apiVolumeChange)qVolume(t,fromFader(value),false);
       }
       return;
     }
@@ -5737,12 +5804,12 @@ class ILP2Surface final:public IReaperControlSurface{
         int old=apiGetAutoMode?apiGetAutoMode(t):0;
         int next=0;
         for(int k=0;k<6;++k)if(cycle[k]==old){next=cycle[(k+1)%6];break;}
-        apiSetAutoMode(t,next);
+        qAuto(t,next);
       }
     }else if(group==8){
-      if(apiSoloChange)apiSoloChange(t,apiGetVal&&apiGetVal(t,"I_SOLO")>0.5?0:1);
+      if(apiSoloChange)qSolo(t,apiGetVal&&apiGetVal(t,"I_SOLO")>0.5?0:1);
     }else if(group==16){
-      if(apiMuteChange)apiMuteChange(t,apiGetVal&&apiGetVal(t,"B_MUTE")>0.5?0:1);
+      if(apiMuteChange)qMute(t,apiGetVal&&apiGetVal(t,"B_MUTE")>0.5?0:1);
     }
   }
 public:
