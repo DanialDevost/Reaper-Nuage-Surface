@@ -190,12 +190,14 @@ static void releaseFrameBuffer(int panel){
   g_lastFullPaint[panel]=0;g_livePaintPending[panel]=false;
 }
 static int g_bank = 0;  // zero-based first strip in common 16-channel bank
-static bool g_selectedChannelView=false;
-static unsigned g_channelTypes=63;
-static int g_channelAgent=0;
 static bool g_channelBankMode=true;
-static std::vector<std::string> g_channelHidden;
+static unsigned g_channelTypes=0;
+static bool g_channelAllVisible=false;
+static int g_channelAgent=0;
 static ReaProject* g_channelViewProject=nullptr;
+static std::vector<std::pair<std::string,bool>> g_agentVisibility;
+static int (*channelViewSetMaster)(int)=nullptr;
+static void (*channelViewAdjustWindows)(bool)=nullptr;
 static double (*channelViewPlayPos)(ReaProject*)=nullptr;
 static void (*channelViewLoop)(ReaProject*,bool,bool,double*,double*,bool)=nullptr;
 static void* g_surfaceControlContext=nullptr;
@@ -1853,7 +1855,7 @@ static bool mixerFolderCollapsed(MediaTrack* tr){
   return cached.collapsed;
 }
 static DWORD g_lastMixerMapScan=0;
-// Surface-only view filters, preserving REAPER mixer visibility.
+// Native MCP visibility commands. The surface map never applies private filters.
 static std::string channelViewGUID(MediaTrack* t){char buf[128]{};return t&&apiTrackString&&apiTrackString(t,"GUID",buf,false)?buf:"";}
 static unsigned channelType(MediaTrack* t){
  if(!apiGetVal)return 32;
@@ -1874,14 +1876,68 @@ static bool channelEvent(MediaTrack* t,int mode,double l,double r){
   if(mode==3&&p<=l&&e>l&&wheelItemValue(item,"B_MUTE")<.5)return true;
  }return false;
 }
+static bool channelNativeVisible(MediaTrack* tr,bool master){
+ return master?masterShownInMixer():apiGetVal&&apiGetVal(tr,"B_SHOWINMIXER")>.5;
+}
+static std::vector<std::pair<std::string,bool>> channelVisibilitySnapshot(){
+ std::vector<std::pair<std::string,bool>> out;
+ if(apiGetMasterTrack)if(auto* t=apiGetMasterTrack(nullptr))out.emplace_back(channelViewGUID(t),masterShownInMixer());
+ for(int i=0,n=apiCountTracks?apiCountTracks(nullptr):0;i<n;++i)if(auto* t=apiGetTrack(nullptr,i))out.emplace_back(channelViewGUID(t),channelNativeVisible(t,false));
+ return out;
+}
+static void channelViewFeedback(){
+ auto* project=wheelProject();
+ if(project!=g_channelViewProject){g_channelViewProject=project;g_channelAgent=0;g_agentVisibility.clear();}
+ if(g_channelAgent&&channelVisibilitySnapshot()!=g_agentVisibility){g_channelAgent=0;g_agentVisibility.clear();}
+ unsigned any=0;bool all=true;
+ if(apiGetMasterTrack&&apiMasterVisibility){if(masterShownInMixer())any|=4;else all=false;}
+ for(int i=0,n=apiCountTracks?apiCountTracks(nullptr):0;i<n;++i)if(auto* t=apiGetTrack(nullptr,i)){
+  if(channelNativeVisible(t,false))any|=channelType(t);else all=false;
+ }
+ g_channelTypes=any;g_channelAllVisible=all;
+}
+// Apply a visibility agent once, as a normal native mixer visibility edit.
+// No deferred filter will overwrite manual visibility changes or screensets.
+static void channelViewApply(int op){
+ if(!apiGetVal||!apiSetVal||!apiGetTrack||!apiCountTracks)return;
+ channelViewFeedback();
+ bool category=op>=70&&op<=75;unsigned bit=category?1u<<(op-70):0;
+ bool isolate=category&&selectionCtrl();
+ bool showCategory=category&&!(g_channelTypes&bit);
+ int agent=op>=76&&op<=78?op-75:op==45?4:0;
+ double l=0,r=0;
+ if(agent==2&&channelViewLoop){channelViewLoop(nullptr,false,true,&l,&r,false);if(r<=l)return;}
+ if(agent==3){if(!apiPlayState||!(apiPlayState()&1)||!channelViewPlayPos)return;l=channelViewPlayPos(nullptr);}
+ if(agent&&g_channelAgent==agent)op=46,agent=0;
+ if(apiUndoBegin&&apiUndoEnd)apiUndoBegin(nullptr);
+ {
+  JogRefreshScope guard;
+  auto apply=[&](MediaTrack* t,bool master){
+   if(!t)return;bool old=channelNativeVisible(t,master),show=old;
+   unsigned type=master?4:channelType(t);bool selected=apiGetVal(t,"I_SELECTED")>.5;
+   if(category){if(isolate)show=(type&bit)!=0;else if(type&bit)show=showCategory;}
+   else if(op==46)show=true;
+   else if(op==79){if(selected)show=false;}
+   else if(agent==4)show=selected;
+   else if(agent>=1&&agent<=3)show=!master&&channelEvent(t,agent,l,r);
+   if(old==show)return;
+   if(master){if(channelViewSetMaster&&apiMasterVisibility){int f=apiMasterVisibility();channelViewSetMaster(show?(f&~2):(f|2));}}
+   else apiSetVal(t,"B_SHOWINMIXER",show?1.:0.);
+  };
+  if(apiGetMasterTrack)apply(apiGetMasterTrack(nullptr),true);
+  for(int i=0,n=apiCountTracks(nullptr);i<n;++i)apply(apiGetTrack(nullptr,i),false);
+ }
+ if(channelViewAdjustWindows)channelViewAdjustWindows(false);
+ if(apiJogUpdateArrange)apiJogUpdateArrange();
+ if(apiUndoBegin&&apiUndoEnd)apiUndoEnd(nullptr,"ReaNuage: Change mixer channel visibility",-1);
+ g_channelAgent=agent;g_agentVisibility=agent?channelVisibilitySnapshot():std::vector<std::pair<std::string,bool>>{};
+ channelViewFeedback();
+}
 static bool refreshMixerTracks(bool force=false){
   const DWORD now=GetTickCount();
   if(!force&&(!g_perfMap||now-g_lastMixerMapScan<500))return false;
   PerfScope perf(PerfMixer);g_lastMixerMapScan=now;
-  auto* current=wheelProject();if(current!=g_channelViewProject){g_channelViewProject=current;g_channelHidden.clear();g_channelTypes=63;g_channelAgent=0;g_selectedChannelView=false;}
-  double agentLeft=0,agentRight=0;
-  if(g_channelAgent==2&&channelViewLoop)channelViewLoop(nullptr,false,true,&agentLeft,&agentRight,false);
-  if(g_channelAgent==3){if(!apiPlayState||!(apiPlayState()&1))g_channelAgent=0;else if(channelViewPlayPos)agentLeft=channelViewPlayPos(nullptr);}
+  channelViewFeedback();
   if(g_folderCollapse.size()>2048)g_folderCollapse.clear();
   const int flags=readMixerInt("mixeruiflag",1|2|8);
   const bool showTop=(flags&1)!=0,showFolders=(flags&2)!=0;
@@ -1911,10 +1967,6 @@ static bool refreshMixerTracks(bool force=false){
          (!folder&&!inside&&showTop)||
          (inside&&showInside)||
          (receives&&showReceives)))continue;
-    if(g_selectedChannelView&&apiGetVal(tr,"I_SELECTED")<.5)continue;
-    if(g_channelTypes!=63&&!(g_channelTypes&channelType(tr)))continue;
-    if(!g_channelHidden.empty()&&std::find(g_channelHidden.begin(),g_channelHidden.end(),channelViewGUID(tr))!=g_channelHidden.end())continue;
-    if(g_channelAgent&&!channelEvent(tr,g_channelAgent,agentLeft,agentRight))continue;
     int category=2;
     if(folder&&(flags&4))category=0;
     else if(receives&&(flags&16))category=1;
@@ -1925,7 +1977,7 @@ static bool refreshMixerTracks(bool force=false){
     [](const Candidate& a,const Candidate& b){return a.category<b.category;});
   std::vector<MediaTrack*> ordered;
   ordered.reserve(candidates.size()+1);
-  const bool master=masterShownInMixer()&&(g_channelTypes&4)&&g_channelAgent==0&&(!g_selectedChannelView||(apiGetVal&&apiGetMasterTrack&&apiGetVal(apiGetMasterTrack(nullptr),"I_SELECTED")>.5))&&std::find(g_channelHidden.begin(),g_channelHidden.end(),channelViewGUID(apiGetMasterTrack(nullptr)))==g_channelHidden.end();
+  const bool master=masterShownInMixer();
   const bool right=master&&masterOnRight();
   if(master&&!right)ordered.push_back(apiGetMasterTrack(nullptr));
   for(const auto& item:candidates)ordered.push_back(item.track);
@@ -5429,13 +5481,13 @@ static void model(){
     const char* agents[]={"EVENT ON TR","EVENT CYCLE","PLAYING CH","SEL CH","EXPAND","ALL CH"};
     const int ops[]={76,77,78,45,0,46};
     for(int i=0;i<6;++i){
-     bool on=i<3?g_channelAgent==i+1:i==3?g_selectedChannelView:i==5?g_channelTypes==63&&!g_channelAgent&&!g_selectedChannelView&&g_channelHidden.empty():false;
+     bool on=i<3?g_channelAgent==i+1:i==3?g_channelAgent==4:i==5?g_channelAllVisible:false;
      bool enabled=ready&&ops[i]&&(i!=2||(apiPlayState&&(apiPlayState()&1)));
      add(218+(i%3)*124,253+(i/3)*43,116,38,agents[i],"",enabled?FaderBase+ops[i]:0,on);
     }
     add(218,345,190,18,"< LOCK >");add(421,345,70,18,"LINK");add(519,345,70,18,"HIDE");
     add(235,364,42,42,"","",0);add(335,364,42,42,"","",0);add(435,364,42,42,"","",0);
-    add(535,364,42,42,"","",ready?FaderBase+79:0,!g_channelHidden.empty());
+    add(535,364,42,42,"","",ready?FaderBase+79:0,false);
     add(218,420,116,48,"<","",ready&&g_bank>0?FaderBase+80:0);
     add(342,420,116,48,"BANK","",ready?FaderBase+81:0,g_channelBankMode);
     add(466,420,116,48,">","",ready&&g_bank+1<count?FaderBase+82:0);
@@ -5497,9 +5549,9 @@ static void invoke(int a){
     if(cmd&&command){
      command(cmd,0);
      if(!saveView){
-      // Native visibility is authoritative on recall. Clear temporary local filters
-      // and rebuild the hardware map, without modifying any track visibility ourselves.
-      g_channelTypes=63;g_channelAgent=0;g_selectedChannelView=false;g_channelHidden.clear();
+      // Native visibility is authoritative on recall. Clear stale button feedback
+      // and rebuild the hardware map.
+      g_channelAgent=0;g_agentVisibility.clear();
       if(g_surfaceControl)g_surfaceControl(g_surfaceControlContext,10000);
      }
     }
@@ -6425,19 +6477,8 @@ class ILP2Surface final:public IReaperControlSurface{
       g_flip=!g_flip;
       for(auto& u:units)for(int i=0;i<8;++i){u.lastFader[i]=-1;u.altTouchUnity[i]=false;u.blockedTouch[i]=u.touched[i];u.flipTouch[i]=FlipBinding{};}
     }else if(op==33)g_altLatched=!g_altLatched;
-    else if(op==45||op==46){
-       if(op==45){g_selectedChannelView=!g_selectedChannelView;g_channelAgent=0;}
-       else{g_selectedChannelView=false;g_channelTypes=63;g_channelAgent=0;g_channelHidden.clear();}
-       bankBy(-g_bank);
-     }else if(op>=70&&op<=75){
-       unsigned bit=1u<<(op-70);if(selectionCtrl())g_channelTypes=bit;else g_channelTypes^=bit;bankBy(-g_bank);
-     }else if(op>=76&&op<=78){
-       g_channelAgent=g_channelAgent==op-75?0:op-75;g_selectedChannelView=false;bankBy(-g_bank);
-     }else if(op==79){
-       for(int i=0,n=apiCountTracks?apiCountTracks(nullptr):0;i<n;++i){auto* tr=apiGetTrack(nullptr,i);if(trackIsSelected(tr)){auto id=channelViewGUID(tr);if(!id.empty()&&std::find(g_channelHidden.begin(),g_channelHidden.end(),id)==g_channelHidden.end())g_channelHidden.push_back(id);}}
-       if(apiGetMasterTrack&&trackIsSelected(apiGetMasterTrack(nullptr))){auto id=channelViewGUID(apiGetMasterTrack(nullptr));if(!id.empty()&&std::find(g_channelHidden.begin(),g_channelHidden.end(),id)==g_channelHidden.end())g_channelHidden.push_back(id);}
-       bankBy(-g_bank);
-     }else if(op==81)g_channelBankMode=!g_channelBankMode;
+    else if(op==45||op==46||(op>=70&&op<=79)){channelViewApply(op);bankBy(-g_bank);}
+     else if(op==81)g_channelBankMode=!g_channelBankMode;
      else if(op==80||op==82)bankBy((op==80?-1:1)*(g_channelBankMode&&!isAltHeld()?8:1));
     else if(op>=47&&op<=52){
       const int step=op==47?-8:op==48?-1:op==49?1:op==50?8:op==51?-g_bank:std::max(0,surfaceTrackCount()-16)-g_bank;
@@ -6688,7 +6729,7 @@ public:
   }
   ~ILP2Surface() override{
     finishWheelUndo();finishWheelRange();
-    g_surfaceControl=nullptr;g_surfaceControlContext=nullptr;g_selectedChannelView=false;
+    g_surfaceControl=nullptr;g_surfaceControlContext=nullptr;g_channelAgent=0;g_agentVisibility.clear();
     reportPerf(true);g_folderCollapse.clear();
     g_flip=false;g_altLatched=false;closeChannelSettings();g_primarySelection.set(nullptr);g_selectionAnchor.set(nullptr);g_surfaceSelectionBusy=false;
     g_keyboardMods=KeyboardModifiers{};
@@ -6948,6 +6989,8 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
   apiJogCursor=(decltype(apiJogCursor))load("GetCursorPositionEx");
   channelViewPlayPos=(decltype(channelViewPlayPos))load("GetPlayPositionEx");
   channelViewLoop=(decltype(channelViewLoop))load("GetSet_LoopTimeRange2");
+  channelViewSetMaster=(decltype(channelViewSetMaster))load("SetMasterTrackVisibility");
+  channelViewAdjustWindows=(decltype(channelViewAdjustWindows))load("TrackList_AdjustWindows");
   apiJogLocate=(decltype(apiJogLocate))load("SetEditCurPos2");
   apiJogArrange=(decltype(apiJogArrange))load("GetSet_ArrangeView2");
   apiJogZoom=(decltype(apiJogZoom))load("GetHZoomLevel");
