@@ -210,6 +210,7 @@ static void (*g_surfaceControl)(void*,int)=nullptr;
 enum NuageRack {RackRouting,RackPre,RackInserts,RackEQ,RackStrip,RackSends,RackCues,RackVCA,RackCount};
 struct UnitFocus {bool active=false;int rack=-1,page=0;MediaTrack* track=nullptr;std::string guid;};
 static UnitFocus g_unitFocus[2];
+namespace PluginEdit { static bool active(int);static int count(int);static int current(int);static void setPage(int,int);static void close(int,bool); }
 static bool unitFocused(int unit){return unit>=0&&unit<2&&g_unitFocus[unit].active;}
 static int g_focusOwner=-1;
 static bool g_channelSettings=false;
@@ -342,6 +343,14 @@ static bool stepKnobsetPage(int delta){
   return handled;
 }
 static int knobsetLED(int note,int unit){
+  if(PluginEdit::active(unit)){
+    const int page=PluginEdit::current(unit),count=PluginEdit::count(unit);
+    if(note==0x33||note==0x2B)return 127;
+    if(note==0x30)return page>0?127:0;
+    if(note==0x31)return page+1<count?127:0;
+    if(note>=0x36&&note<=0x3D)return page%8==note-0x36?127:0;
+    return 0;
+  }
   if(note==0x32)return g_flip?127:0;
   if(note==0x33)return unitFocused(unit)?127:0;
   const auto k=activeKnobset(unit);
@@ -3200,9 +3209,12 @@ static void toggleInsert(MediaTrack* tr,int slot){
   if(apiUndoBegin&&apiUndoEnd)apiUndoEnd(nullptr,"ReaNuage insert bypass",-1);
   redrawNuageRacks();
 }
-static void openInsertEditor(MediaTrack* tr,int slot){
+#include "plugin_edit.h"
+static void openInsertEditor(MediaTrack* tr,int slot,int unit=-1){
   const int fx=insertFX(tr,slot);
-  if(fx>=0&&apiFXShow)apiFXShow(tr,fx,apiFXGetOpen&&apiFXGetOpen(tr,fx)?2:3);
+  if(fx<0)return;
+  if(unit>=0){g_flip=false;PluginEdit::open(unit,tr,fx);}
+  else if(apiFXShow)apiFXShow(tr,fx,apiFXGetOpen&&apiFXGetOpen(tr,fx)?2:3);
   redrawNuageRacks();
 }
 static Param getInlineInsert(MediaTrack* tr){
@@ -3712,7 +3724,7 @@ static bool beginExtraRack(HWND hwnd,int panel,int px,int py,int width,int heigh
   if(rack==RackInserts){
     const int logical=(g_insertPage/8)*8+slot,fx=insertFX(tr,logical);
     if(px<x+24&&fx>=0)toggleInsert(tr,logical);
-    else if(px>=x+w-24&&fx>=0)openInsertEditor(tr,logical);
+    else if(px>=x+w-24&&fx>=0)openInsertEditor(tr,logical,panel);
     else openInsertMenu(panel,strip,logical);
     return true;
   }
@@ -3999,7 +4011,7 @@ static void pressFocus(int panel,int strip){
     else toggleRouteMute(tr,c.slot+7);
   }else if(c.kind==FocusInsert){
     if(isShiftHeld()||insertFX(tr,c.slot)<0)openInsertMenu(panel,strip,c.slot);
-    else if(isAltHeld())openInsertEditor(tr,c.slot);else toggleInsert(tr,c.slot);
+    else if(isAltHeld())openInsertEditor(tr,c.slot,panel);else toggleInsert(tr,c.slot);
   }else if(c.kind==FocusGroup){
     if(c.slot==0)openVCAMenu(panel,strip);else toggleVCA(tr,c.slot-1);
   }
@@ -4013,6 +4025,7 @@ static const char* focusModeName(int unit){
 // N8 UserPreferences.xml mixer-racks.* palette. Use actual assignment
 // rather than the currently expanded rack, including pre/post send state.
 static COLORREF encoderAccent(int unit,int strip){
+  if(PluginEdit::active(unit))return rgb(47,191,191);
   const bool focus=unitFocused(unit);
   MediaTrack* tr=focus?unitFocusTrack(unit):trackAt(g_bank+unit*8+strip);
   const int r=focus?g_unitFocus[unit].rack:currentInlineRack();
@@ -4583,7 +4596,8 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
     } // Normal multi-channel rack, panner and meter layer.
     rect(dc,x+2,encoder,w-4,height-encoder-Y(3),header);
     Param p{"","--",0.0};
-    if(focused)p=focusRead(focus,focusCell(focus,panel,i));
+    if(PluginEdit::active(panel))p=PluginEdit::read(panel,i);
+    else if(focused)p=focusRead(focus,focusCell(focus,panel,i));
     else if(tr){
       if(g_routingMode)p=getInlineRouting(tr);
       else if(g_vcaMode)p=getInlineVCA(tr);
@@ -4596,14 +4610,14 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
       else p=getInlinePan(tr);
     }
     const COLORREF accent=encoderAccent(panel,i);
-    if(tr||focused){
-      if(g_flip){
+    if(tr||focused||PluginEdit::active(panel)){
+      if(g_flip&&!PluginEdit::active(panel)){
         const auto b=flipBinding(panel,i);
         if(b.valid())p={std::string("F: ")+b.title,flipValue(b),flipNorm(b)};
         else p={"F: --","--",0.};
       }
       rect(dc,x+5,encoder+Y(4),w-10,std::max(2,Y(4)),accent);
-      const auto sw=focused?focusSwitch(focus,focusCell(focus,panel,i),panel,i):encoderSwitch(tr,panel,i);
+      const auto sw=PluginEdit::active(panel)?EncoderSwitch{"ON",PluginEdit::isToggle(panel,i),p.norm>=.5}:focused?focusSwitch(focus,focusCell(focus,panel,i),panel,i):encoderSwitch(tr,panel,i);
       const int swW=sw.available?std::min(w/3,std::max(32,Y(48))):0;
       label(dc,p.title,x+5,encoder+Y(10),std::max(1,w-10-swW-(swW?3:0)),Y(20),font(12),ink,true,true);
       if(swW){
@@ -4698,7 +4712,12 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
   line(dc,0,encoder,width,encoder,edge);
   // The small unused footer below the encoder values disambiguates
   // F1..F8 when the upper eight pages are active.
-  if(!focused){
+  if(PluginEdit::active(panel)){
+    const int fy=encoder+Y(65),fh=std::max(1,height-fy-1),fx=PluginEdit::resolve(panel);
+    rect(dc,0,fy,width,fh,recess);
+    const auto title=(fx>=0?insertName(PluginEdit::units[panel].track,fx):std::string("PLUG-IN"))+"   |   PAGE "+std::to_string(PluginEdit::current(panel)+1)+" / "+std::to_string(PluginEdit::count(panel))+"   |   CLICK TO EDIT MAP";
+    label(dc,title,0,fy,width,fh,font(10),ink,true);
+  }else if(!focused){
     const auto pages=activeKnobset(panel);
     if(pages.page&&pages.count>1){
       const int fy=encoder+Y(65),fh=std::max(1,height-fy-1);
@@ -4834,6 +4853,7 @@ static LRESULT CALLBACK winProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
       RECT b{};GetClientRect(hwnd,&b);
       const int panel=(int)GetWindowLongPtr(hwnd,GWLP_USERDATA);
       const int px=(short)LOWORD(lp),py=(short)HIWORD(lp);
+      if(PluginEdit::active(panel)&&py>=(int)std::lround(755*b.bottom/768.0)){PluginEdit::editor(panel);return 0;}
       if(routeMenuClick(panel,px,py,(int)b.right,(int)b.bottom))return 0;
       if(unitFocused(panel))return 0; // focus canvas is display-only; do not hit hidden bank racks
       if(beginEQSlider(hwnd,panel,px,py,(int)b.right,(int)b.bottom))return 0;
@@ -5901,6 +5921,8 @@ class ILP2Surface final:public IReaperControlSurface{
     int lastFader[8]{-1,-1,-1,-1,-1,-1,-1,-1};
     int lastAlt=-1,lastShift=-1,lastCtrl=-1;
     int lastKnobsetLED[18]{};
+    int pluginRing[8]{-1,-1,-1,-1,-1,-1,-1,-1};
+    std::string pluginLCD[2][8];bool pluginFeedback=false;
     int extraTransportLED[ExtraCount]{-1,-1,-1,-1,-1,-1};
     FlipBinding flipTouch[8]{};
     bool blockedTouch[8]{};
@@ -6127,6 +6149,29 @@ class ILP2Surface final:public IReaperControlSurface{
     std::memcpy(event->midi_message,data,15);
     u.output->SendMsg(event,-1);
   }
+  void sendPluginLCD(int unit,int row,int strip,const std::string& wanted){
+    auto& u=units[unit];if(!u.output)return;
+    const auto value=field(wanted);
+    if(u.pluginLCD[row][strip]==value)return;
+    u.pluginLCD[row][strip]=value;
+    unsigned char data[15]{0xF0,0x00,0x00,0x66,0x14,0x12,(unsigned char)(row*56+strip*7)};
+    std::memcpy(data+7,value.data(),7);data[14]=0xF7;
+    const size_t bytes=offsetof(MIDI_event_t,midi_message)+15;
+    std::vector<unsigned int> storage((bytes+sizeof(unsigned int)-1)/sizeof(unsigned int));
+    auto* event=reinterpret_cast<MIDI_event_t*>(storage.data());event->frame_offset=0;event->size=15;
+    std::memcpy(event->midi_message,data,15);u.output->SendMsg(event,-1);
+  }
+  void syncPluginFeedback(int unit){
+    auto& u=units[unit];if(!u.output)return;const bool active=PluginEdit::active(unit);
+    if(!active&&!u.pluginFeedback)return;
+    for(int i=0;i<8;++i){
+      auto p=active?PluginEdit::read(unit,i):Param{"","--",0};
+      sendPluginLCD(unit,0,i,p.title);sendPluginLCD(unit,1,i,p.title.empty()?"":p.value);
+      const int ring=p.title.empty()?0:1+(int)std::lround(clamp01(p.norm)*10);
+      if(u.pluginRing[i]!=ring){u.pluginRing[i]=ring;u.output->Send(0xB0,(unsigned char)(0x30+i),(unsigned char)ring,-1);}
+    }
+    u.pluginFeedback=active;
+  }
   void light(int unit,int strip,int column,int note,bool on){
     Unit &u=units[unit];
     if(!u.output)return;
@@ -6138,6 +6183,7 @@ class ILP2Surface final:public IReaperControlSurface{
   void resetUnit(int unit){
     Unit &u=units[unit];
     if(!u.output)return;
+    for(int row=0;row<2;++row)for(int strip=0;strip<8;++strip){u.pluginLCD[row][strip].clear();sendPluginLCD(unit,row,strip,"");}
     // Clear both lines of the QCon-specific lower LCD. Bypass the value
     // cache: shutdown should blank hardware even if its state differs.
     for(int row=0;row<2;++row)for(int strip=0;strip<8;++strip){
@@ -6220,6 +6266,7 @@ class ILP2Surface final:public IReaperControlSurface{
     for(int unit=0;unit<2;++unit){
       Unit &u=units[unit];
       syncKnobsetLEDs(u.output,u.lastKnobsetLED,unit);
+      syncPluginFeedback(unit);
       if(!u.output){u.lastAlt=u.lastShift=u.lastCtrl=-1;for(auto& v:u.extraTransportLED)v=-1;continue;}
       for(int i=0;i<ExtraCount;++i){const int v=extraTransportOn(i)?127:0;if(u.extraTransportLED[i]!=v){u.output->Send(0x90,(unsigned char)extraTransportNotes[i],(unsigned char)v,-1);u.extraTransportLED[i]=v;}}
       const int alt=isAltHeld()?127:0;
@@ -6373,6 +6420,7 @@ class ILP2Surface final:public IReaperControlSurface{
   void changeEncoder(int unit,int strip,int ticks){
     if(!ticks)return;
     markAltUsed();
+    if(PluginEdit::active(unit)){PluginEdit::turn(unit,strip,ticks);return;}
     if(g_routeMenu.open){
       if(g_routeMenu.panel==unit&&g_routeMenu.strip==strip)moveRouteMenu(ticks);
       return;
@@ -6460,8 +6508,15 @@ class ILP2Surface final:public IReaperControlSurface{
       return true;
     }
     if(down)markAltUsed();
+    if(PluginEdit::active(source)){
+      if(note==0x33){if(down){if(isShiftHeld())PluginEdit::editor(source);else PluginEdit::close(source,true);}return true;}
+      if(note>=0x36&&note<=0x3D){if(down)PluginEdit::setPage(source,note-0x36+(isShiftHeld()?8:0));return true;}
+      if(note==0x30||note==0x31){if(down)PluginEdit::setPage(source,PluginEdit::current(source)+(note==0x30?-1:1));return true;}
+      if(down&&note>=0x28&&note<=0x2D)PluginEdit::close(source,true);
+    }
     if(note==0x32){ // Standard MCU FLIP
       if(down){
+        for(int u=0;u<2;++u)PluginEdit::close(u,true);
         finishEQDrag();closeRouteMenu();g_flip=!g_flip;
         for(auto& u:units)for(int i=0;i<8;++i){
           u.lastFader[i]=-1;u.altTouchUnity[i]=false;
@@ -6603,6 +6658,7 @@ class ILP2Surface final:public IReaperControlSurface{
     // Inline switch is associated with the current Fairlight page/layer.
     if((status==0x90||status==0x80)&&m[1]>=0x20&&m[1]<=0x27){
       const int strip=m[1]-0x20;
+      if(PluginEdit::active(unit)){if(status==0x90&&m[2]!=0)PluginEdit::turn(unit,strip,0,true);return;}
       if(g_routeMenu.open){
         if(status==0x90&&m[2]!=0&&g_routeMenu.panel==unit&&g_routeMenu.strip==strip)confirmRouteMenu();
         return;
@@ -6623,7 +6679,7 @@ class ILP2Surface final:public IReaperControlSurface{
             else toggleVCA(tr,g_vcaPage-1);
           }else if(isShiftHeld()||insertFX(tr,g_insertPage)<0){
             openNuageRack(RackInserts);openInsertMenu(unit,strip,g_insertPage);
-          }else if(isAltHeld())openInsertEditor(tr,g_insertPage);
+          }else if(isAltHeld())openInsertEditor(tr,g_insertPage,unit);
           else toggleInsert(tr,g_insertPage);
           redrawNuageRacks();
         }
@@ -6766,6 +6822,7 @@ public:
     MasterMFD::open();
   }
   ~ILP2Surface() override{
+    for(int u=0;u<2;++u)PluginEdit::close(u,true);
     finishWheelUndo();finishWheelRange();
     g_surfaceControl=nullptr;g_surfaceControlContext=nullptr;g_channelAgent=0;g_agentVisibility.clear();
     reportPerf(true);g_folderCollapse.clear();
@@ -6820,6 +6877,7 @@ public:
   }
   void Run() override{
     reportPerf();PerfScope total(PerfRun);
+    PluginEdit::service();
     AutomationPanel::servicePreview();
     AutomationPanel::watchJoin();
     if(g_wheelUndoProject&&(wheelProject()!=g_wheelUndoProject||!stoppedForJog()||
@@ -7075,6 +7133,10 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
   apiFXSetEnabled=(decltype(apiFXSetEnabled))load("TrackFX_SetEnabled");
   apiFXGetOpen=(decltype(apiFXGetOpen))load("TrackFX_GetOpen");
   apiFXShow=(decltype(apiFXShow))load("TrackFX_Show");
+  PluginEdit::floating=(decltype(PluginEdit::floating))load("TrackFX_GetFloatingWindow");
+  PluginEdit::endEdit=(decltype(PluginEdit::endEdit))load("TrackFX_EndParamEdit");
+  PluginEdit::getIdent=(decltype(PluginEdit::getIdent))load("TrackFX_GetParamIdent");
+  PluginEdit::fromIdent=(decltype(PluginEdit::fromIdent))load("TrackFX_GetParamFromIdent");
   apiFXSetConfig=(decltype(apiFXSetConfig))load("TrackFX_SetNamedConfigParm");
   apiEnumFX=(decltype(apiEnumFX))load("EnumInstalledFX");
   apiFXAdd=(decltype(apiFXAdd))load("TrackFX_AddByName");
