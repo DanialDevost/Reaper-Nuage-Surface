@@ -2437,6 +2437,17 @@ static bool setPanConfig(MediaTrack* tr,int fx,bool output,int value){
   const std::string code=output?panLayouts[value].code:std::to_string(value);
   return apiFXSetConfig(tr,fx,output?"NUMSPEAKERS":"NUMCHANNELS",code.c_str());
 }
+static bool resetPanInputs(MediaTrack* tr,int fx){
+  if(!routeValid(tr)||fx<0||fx!=surroundPanFX(tr)||!apiFXSetConfig)return false;
+  // Native ReaSurroundPan input Reset. Do not change channel count,
+  // output speaker layout, FX identity or track routing.
+  if(apiUndoBegin&&apiUndoEnd)apiUndoBegin(nullptr);
+  const bool ok=apiFXSetConfig(tr,fx,"RESETCHANNELS","1");
+  if(apiUndoBegin&&apiUndoEnd)apiUndoEnd(nullptr,"ReaNuage: Reset panner input layout",-1);
+  g_renderParams.erase({tr,fx});
+  redrawNuageRacks();
+  return ok;
+}
 static void stepPanInput(MediaTrack* tr,int fx,int ticks){
   const int n=nuagePanInputCount(tr,fx);if(n<1||!ticks)return;
   const int idx=n==1?0:(n+1)/2;
@@ -3560,7 +3571,7 @@ static void confirmRouteMenu(){
   if(rack==RackVCA){selectVCAGroup(tr,choice.input);redrawNuageRacks();return;}
   if(rack==RackInserts){
     const int fx=insertFX(tr,slot);
-    if(choice.input==-2){if(fx>=0&&apiFXShow)apiFXShow(tr,fx,3);}
+    if(choice.input==-2){openInsertEditor(tr,slot,panel);}
     else if(choice.input==-3){if(fx>=0&&apiFXShow)apiFXShow(tr,fx,1);}
     else if(choice.input==-4)toggleInsert(tr,slot);
     else if(choice.input==-5)addInsert(tr,slot,choice.fxName);
@@ -3916,7 +3927,7 @@ static EncoderSwitch encoderSwitch(MediaTrack* tr,int panel,int strip){
   }
   if(g_panMode){
     const int fx=surroundPanFX(tr),p=inlinePanSwitchParam(tr,fx);
-    if(g_panPage==1&&isAltHeld())return {"SELECT",fx>=0&&apiFXSetConfig,menu};
+    if(g_panPage==1)return {isAltHeld()?"SELECT":"RESET",fx>=0&&apiFXSetConfig,isAltHeld()&&menu};
     if(g_panPage==8&&isAltHeld())return {"SHAPE",panShapeSteps(tr,fx)>1,false};
     return {"DEFEAT",p>=0,p>=0&&apiFXNormalized&&apiFXNormalized(tr,fx,p)>=.5};
   }
@@ -4031,6 +4042,7 @@ static EncoderSwitch focusSwitch(MediaTrack* tr,const FocusCell& c,int panel,int
     const int active=(int)std::lround(apiFXNormalized(tr,fx,p)*(steps-1));
     return {std::to_string(shape+1),true,shape==active};
   }
+  if(c.kind==FocusPan&&c.slot==2)return {"RESET",c.fx>=0&&apiFXSetConfig,false};
   if(c.kind==FocusPan&&c.slot==3)return {"SELECT",c.fx>=0&&apiFXSetConfig,menu};
   if(c.kind==FocusFX||c.kind==FocusPan)return {c.button,c.toggle>=0,c.toggle>=0&&apiFXNormalized&&apiFXNormalized(tr,c.fx,c.toggle)>=.5};
   if(c.kind==FocusSend){
@@ -4140,7 +4152,8 @@ static void pressFocus(int panel,int strip){
   if(shape>=0){
     const int fx=surroundPanFX(tr),steps=panShapeSteps(tr,fx),p=panParameter(tr,fx,8,1);
     if(p>=0&&steps>1&&apiFXSetNormalized)apiFXSetNormalized(tr,fx,p,shape/(double)(steps-1));
-  }else if(c.kind==FocusPan&&c.slot==3)openPanOutputMenu(panel,strip);
+  }else if(c.kind==FocusPan&&c.slot==2)resetPanInputs(tr,c.fx);
+  else if(c.kind==FocusPan&&c.slot==3)openPanOutputMenu(panel,strip);
   else if(c.kind==FocusPan&&c.slot==17)stepPanParameter(tr,c.fx,8,1,1);
   else if((c.kind==FocusFX||c.kind==FocusPan)&&c.toggle>=0&&apiFXNormalized&&apiFXSetNormalized)
     apiFXSetNormalized(tr,c.fx,c.toggle,apiFXNormalized(tr,c.fx,c.toggle)>=.5?0.:1.);
@@ -5203,7 +5216,7 @@ static void card(int i,const std::string& n,const std::string& v,int a=0,bool on
 }
 
 // Independent Master assignments; do not change the QCon knobset or focus owner.
-enum BindKind {BNone,BFX,BSend,BVolume,BPan,BInsert,BCR,BPanInput,BPanLFE};
+enum BindKind {BNone,BFX,BSend,BVolume,BPan,BInsert,BCR,BPanInput,BPanLFE,BPanReset};
 struct Binding {
  BindKind kind=BNone; MediaTrack* track=nullptr; std::string trackGuid,destGuid;
  int fx=-1,param=-1,logical=-1,steps=0,dir=1; bool pan=false,sw=false,preSwitch=false,hasFXGuid=false; GUID fxGuid{};
@@ -5235,7 +5248,7 @@ static Binding insertBind(MediaTrack* tr,int slot,bool sw){
  return b;
 }
 static bool valid(const Binding& b){
- if(b.kind==BPanInput||b.kind==BPanLFE){
+ if(b.kind==BPanInput||b.kind==BPanLFE||b.kind==BPanReset){
   if(!routeValid(b.track)||selected()!=b.track||focusGuid(b.track)!=b.trackGuid||!apiFXGUID||!b.hasFXGuid||surroundPanFX(b.track)!=b.fx)return false;
   const GUID* id=apiFXGUID(b.track,b.fx);return id&&!std::memcmp(id,&b.fxGuid,sizeof(GUID));
  }
@@ -5279,7 +5292,8 @@ static void write(const Binding& b,double n){
 }
 static void clickBinding(const Binding& b){
  if(!valid(b))return;
- if(b.kind==BFX&&b.sw)write(b,active(b)?0.:1.);
+ if(b.kind==BPanReset)resetPanInputs(b.track,b.fx);
+ else if(b.kind==BFX&&b.sw)write(b,active(b)?0.:1.);
  else if(b.kind==BSend&&b.sw){if(b.preSwitch||isShiftHeld()||(GetKeyState(VK_SHIFT)&0x8000))toggleSendPre(b.track,b.logical);else toggleRouteMute(b.track,b.logical);}
  else if(b.kind==BInsert){if(b.sw)toggleInsert(b.track,b.logical);else openInsertEditor(b.track,b.logical);}
 }
@@ -5584,7 +5598,7 @@ static void model(){
      p=panRead(tr,pf,pg,layer);col=rgb(170,55,55);
      if(pg==1&&layer){bottom(i,p.title,p.value,pf>=0&&apiFXSetConfig?29000:0,false,col);continue;}
      if(pg==1&&!layer&&pf>=0&&apiFXGUID&&apiFXSetConfig){
-       if(const GUID* g=apiFXGUID(tr,pf)){b=base(tr,BPanInput);b.fx=pf;b.fxGuid=*g;b.hasFXGuid=true;b.steps=65;}
+       if(const GUID* g=apiFXGUID(tr,pf)){b=base(tr,BPanInput);b.fx=pf;b.fxGuid=*g;b.hasFXGuid=true;b.steps=65;sw=b;sw.kind=BPanReset;sw.sw=true;switchLabel="RESET";}
      }else if(pg==3&&layer&&pf>=0&&apiFXGUID&&!panLFEParams(tr,pf).empty()){
        if(const GUID* g=apiFXGUID(tr,pf)){b=base(tr,BPanLFE);b.fx=pf;b.fxGuid=*g;b.hasFXGuid=true;}
      }else b=fxBind(tr,pf,k,pg==8&&layer?panShapeSteps(tr,pf):0,spec.direction);
@@ -6896,7 +6910,7 @@ class ILP2Surface final:public IReaperControlSurface{
         MediaTrack* track=trackAt(g_bank+unit*8+(m[1]-0x20));
         const int fx=surroundPanFX(track);
         const int param=inlinePanSwitchParam(track,fx);
-        if(g_panPage==1&&isAltHeld())openPanOutputMenu(unit,strip);
+        if(g_panPage==1){if(isAltHeld())openPanOutputMenu(unit,strip);else resetPanInputs(track,fx);}
         else if(g_panPage==8&&isAltHeld())stepPanParameter(track,fx,8,1,1);
         else if(track&&fx>=0&&param>=0&&apiFXNormalized&&apiFXSetNormalized){
           const double now=apiFXNormalized(track,fx,param);
