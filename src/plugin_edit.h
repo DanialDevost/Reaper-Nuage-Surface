@@ -125,8 +125,8 @@ static Param read(int u,int k){
   auto t=units[u].track;auto d=describe(t,fx,p);return inlinePanParam(t,fx,p,d.name.c_str());
 }
 static bool steps(int u,int fx,int p,double& step,bool& toggle){
-  double small=0,large=0;step=0;toggle=false;
-  return apiFXSteps&&apiFXSteps(units[u].track,fx,p,&step,&small,&large,&toggle);
+  double smallStep=0,largeStep=0;step=0;toggle=false;
+  return apiFXSteps&&apiFXSteps(units[u].track,fx,p,&step,&smallStep,&largeStep,&toggle);
 }
 static bool isToggle(int u,int k){
   int fx=resolve(u);if(fx<0)return false;int p=index(u,k,fx);double step;bool toggle;
