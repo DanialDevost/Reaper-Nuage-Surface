@@ -6687,6 +6687,8 @@ public:
         auto flushJog=[&](){if(!jog.empty()){applyJogBatch(jog);jog.clear();}};
         for(MIDI_event_t *event=items->EnumItems(&pos);event;event=items->EnumItems(&pos)){
           midiActivity=true;
+          // Channel 2 never enters the MCU or jog undo paths.
+          if(event->size>=3&&(event->midi_message[0]&0x0F)==1&&event->midi_message[0]<0xF0){CRRemote::midi(event);continue;}
           const int delta=decodeJog(event);
           if(delta){
             if(!jog.empty()&&((delta>0)!=(jog.back().delta>0)))flushJog();
