@@ -1295,41 +1295,38 @@ static void refreshPresets(){
  presetScroll=std::clamp(presetScroll,0,std::max(0,(int)occupiedPresets.size()-8));
 }
 static bool previewReady(){return getMode&&getMode()==6;}
+static void refreshAutoActions(){for(auto& a:actions)if(a.cmd&&apiJogRefreshToolbar)apiJogRefreshToolbar(a.cmd);if(window)InvalidateRect(window,nullptr,FALSE);}
 static bool punchPreview(){
- if(!previewReady()||previewSuspended){fillStatus="Enable Preview and resume before punching";return false;}
- if(activeWriters()==0){fillStatus="No previewed parameters to punch";return false;}
- // An explicitly armed Fill is a range commit of the previewed values.
- // No Fill: transfer the collected native latches into a live Latch pass.
- if(pendingFill>=0&&fillProject!=currentFillProject())cancelFill();
- if(pendingFill>=0){
-  int j=pendingFill;
-  if(!fillCmd[j]||!apiJogCommand){fillStatus="Native Fill action not resolved";return false;}
-  if(j==3){double a=0.,b=0.;if(timeRange)timeRange(nullptr,false,false,&a,&b,false);if(b<=a){fillStatus="Fill Loop requires a time selection";return false;}}
-  runFill(j);return true;
- }
- if(!apiPlayState||!(apiPlayState()&1)){fillStatus="Start playback, or arm a Fill before Punch";return false;}
- if(!saveClearCmd||!restoreCmd||!apiJogCommand||!setMode){fillStatus="Native latch transfer actions unavailable";return false;}
- apiJogCommand(saveClearCmd,0);
- setMode(4);
- apiJogCommand(restoreCmd,0);
- fillStatus="Punch: transferred preview to live Auto-Latch";
- for(auto& a:actions)if(a.cmd&&apiJogRefreshToolbar)apiJogRefreshToolbar(a.cmd);
- return true;
+ if(!previewReady()||previewSuspended||!setMode){fillStatus="Enable Preview and resume before punching";return false;}
+ setMode(4);punchOnPlay=false;
+ fillStatus="Punch: Auto-Latch";refreshAutoActions();return true;
 }
 static void previewCommand(int i){
- if(!previewReady()){fillStatus="Enable Preview first";return;}
- if(i==36&&suspendCmd&&apiJogCommand){
-  if(!previewSuspended&&activeWriters()==0){fillStatus="No previewed parameters to suspend";return;}
-  apiJogCommand(suspendCmd,0);previewSuspended=!previewSuspended;previewProject=currentFillProject();
-  fillStatus=previewSuspended?"Preview suspended":"Preview restored";
- }else if(i==37){punchPreview();}
+ if(i==36){
+  if(!setMode||!apiJogCommand||!presetSave[63]||!presetLoad[63]||!clearLatchCmd){fillStatus="Suspend: native preset 64 or clear-latches action unavailable";return;}
+  if(previewSuspended){
+   if(previewProject!=currentFillProject()||!getMode||getMode()!=1){previewSuspended=false;fillStatus="Suspended preview no longer belongs to this project/mode";return;}
+   setMode(6);apiJogCommand(presetLoad[63],0);previewSuspended=false;
+   fillStatus="Preview restored from preset 64";
+  }else{
+   if(!previewReady()){fillStatus="Enable Preview first";return;}
+   apiJogCommand(presetSave[63],0);apiJogCommand(clearLatchCmd,0);setMode(1);
+   previewSuspended=true;punchOnPlay=false;previewProject=currentFillProject();
+   fillStatus="Preview suspended: Read (preset 64)";
+  }
+  refreshAutoActions();return;
+ }
+ if(!previewReady()||previewSuspended){fillStatus="Enable Preview first";return;}
+ if(i==37)punchPreview();
  else if(i==38){punchOnPlay=!punchOnPlay;previewProject=currentFillProject();wasPlaying=apiPlayState&&(apiPlayState()&1);fillStatus=punchOnPlay?"Punch armed for next Play":"Punch on Play cancelled";}
- else if(i==39&&clearLatchCmd&&apiJogCommand&&!previewSuspended){apiJogCommand(clearLatchCmd,0);fillStatus="Preview latches cleared";}
+ else if(i==39&&clearLatchCmd&&apiJogCommand){apiJogCommand(clearLatchCmd,0);fillStatus="Preview latches cleared";}
+ refreshAutoActions();
 }
 static void servicePreview(){
  bool playing=apiPlayState&&(apiPlayState()&1);
- if(!previewReady()||previewProject!=currentFillProject()){previewSuspended=false;punchOnPlay=false;}
- if(punchOnPlay&&playing&&!wasPlaying){punchOnPlay=false;punchPreview();}
+ if(previewSuspended&&(previewProject!=currentFillProject()||!getMode||getMode()!=1))previewSuspended=false;
+ if(punchOnPlay&&(!previewReady()||previewProject!=currentFillProject()))punchOnPlay=false;
+ if(punchOnPlay&&playing&&!wasPlaying)punchPreview();
  wasPlaying=playing;
 }
 static void resolveFill(){
@@ -1342,9 +1339,15 @@ static void resolveFill(){
  if(!strcmp(name,"Automation: Restore all saved track envelope latches"))restoreCmd=id;
  if(!strcmp(name,"Automation: Clear all track envelope latches"))clearLatchCmd=id;
  int slot=0,n=0;
+ const char* savePrefixes[]={"Automation: Save latch preset %d for all tracks%n","Automation: Save latch preset %d%n","Automation: Save current latch state to preset %d%n"};
+ const char* loadPrefixes[]={"Automation: Load latch preset %d for all tracks%n","Automation: Load latch preset %d%n","Automation: Restore latch preset %d%n"};
+ for(auto fmt:savePrefixes){n=0;if(sscanf(name,fmt,&slot,&n)==1&&n>0&&name[n]==0&&slot>=1&&slot<=64)presetSave[slot-1]=id;}
+ for(auto fmt:loadPrefixes){n=0;if(sscanf(name,fmt,&slot,&n)==1&&n>0&&name[n]==0&&slot>=1&&slot<=64)presetLoad[slot-1]=id;}
+ n=0;
  if(sscanf(name,"Automation: Save latch preset %d for all tracks%n",&slot,&n)==1&&n>0&&name[n]==0&&slot>=1&&slot<=64)presetSave[slot-1]=id;
  n=0;if(sscanf(name,"Automation: Load latch preset %d for all tracks%n",&slot,&n)==1&&n>0&&name[n]==0&&slot>=1&&slot<=64)presetLoad[slot-1]=id;
  n=0;if(sscanf(name,"Automation: Clear latch preset %d%n",&slot,&n)==1&&n>0&&name[n]==0&&slot>=1&&slot<=64)presetClear[slot-1]=id;}
+ {char msg[160];snprintf(msg,sizeof(msg),"[ReaNuage] Preview native commands: save64=%d load64=%d clear=%d\n",presetSave[63],presetLoad[63],clearLatchCmd);OutputDebugStringA(msg);}
  for(int j=0;j<4;++j){char msg[128];std::snprintf(msg,sizeof(msg),"[ReaNuage] Fill %s native command=%d\n",actions[8+j].label,fillCmd[j]);OutputDebugStringA(msg);}
 }
 static void close(){if(window){if(docked&&dockRemove)dockRemove(window);docked=false;DestroyWindow(window);window=nullptr;}}
@@ -1359,7 +1362,7 @@ static void execute(int i){
   else if(pendingFill==j){continuousFill=true;fillStatus=std::string(actions[i].label)+": continuous Fill";}
   else {pendingFill=j;continuousFill=false;fillProject=currentFillProject();fillMode=getMode?getMode():-999;fillStatus=std::string(actions[i].label)+": one-shot Fill armed";}
  }
- else if(getMode&&setMode){int mode=actions[i].mode;setMode(getMode()==mode?-1:mode);
+ else if(getMode&&setMode){int mode=actions[i].mode;previewSuspended=false;punchOnPlay=false;setMode(i==5?6:getMode()==mode?-1:mode);
  for(auto& a:actions)if(a.cmd&&apiJogRefreshToolbar)apiJogRefreshToolbar(a.cmd);}
  if(window)InvalidateRect(window,nullptr,FALSE);
 }
@@ -1459,8 +1462,8 @@ static LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM w,LPARAM l){
  rowButton(dc,logicalRect(16,94,123,22,width),"Auto Join",false,false);
  for(int i=8;i<12;++i){std::string label=actions[i].label;if(pendingFill==i-8&&continuousFill)label+=" [L]";rowButton(dc,buttonRect(i,width),label.c_str(),pendingFill==i-8,fillCmd[i-8]!=0);}
  rowButton(dc,logicalRect(142,160,122,22,width),"Gaps",false,false);
- rowButton(dc,buttonRect(5,width),"Preview",mode==6,true);
- rowButton(dc,buttonRect(36,width),"Suspend",previewSuspended,mode==6&&suspendCmd);
+ rowButton(dc,buttonRect(5,width),"Preview",mode==6||previewSuspended,true);
+ rowButton(dc,buttonRect(36,width),"Suspend",previewSuspended,(mode==6||(previewSuspended&&mode==1))&&presetSave[63]&&presetLoad[63]&&clearLatchCmd);
  rowButton(dc,buttonRect(37,width),"Punch",false,mode==6&&!previewSuspended);
  rowButton(dc,buttonRect(38,width),"Punch on Play",punchOnPlay,mode==6);
  rounded(dc,logicalRect(267,230,123,45,width),RGB(65,72,79),RGB(45,51,58),8);
