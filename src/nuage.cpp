@@ -258,6 +258,10 @@ static bool isAltHeld(){return g_altLatched||isAltMomentary();}
 static void markAltUsed(){for(int i=0;i<3;++i)if(g_altHeld[i])g_altUsed[i]=true;}
 // One canonical page/selector description drives direct access and MIDI LEDs.
 struct KnobsetInfo {int* page;int count,selector;};
+// Remember the physical selector used to enter the current assignment.
+// PRE and DYN have two possible entry chords; do not force their LEDs
+// onto a different button when ALT is released.
+static int g_assignmentSelector=0x2A;
 static int currentInlineRack(){
   return g_routingMode?RackRouting:g_vcaMode?RackVCA:g_insertMode?RackInserts:g_stripMode?RackStrip:g_auxMode?(g_cueMode?RackCues:RackSends):g_filterMode?RackPre:g_eqMode?RackEQ:-1;
 }
@@ -306,15 +310,26 @@ static int knobsetLED(int note,int unit){
   if(note==0x33)return unitFocused(unit)?127:0;
   const auto k=activeKnobset(unit);
   if(note>=0x28&&note<=0x2D){
-    if(note!=k.selector)return 0;
-    // Alternate assignments blink on their shared MCU selector.
+    if(!k.page)return 0;
     const int rack=unitFocused(unit)?g_unitFocus[unit].rack:currentInlineRack();
-    return rack==RackPre||rack==RackVCA||rack==RackCues?1:127;
+    // Full-brightness note velocity works on hardware which does not
+    // implement the MCU velocity-1 flashing convention.
+    const int selector=(rack==currentInlineRack())?g_assignmentSelector:k.selector;
+    return note==selector?127:0;
+  }
+  if(note==0x30||note==0x31){
+    const auto canStep=[&](KnobsetInfo info){
+      return info.page&&(note==0x30?*info.page>0:*info.page+1<info.count);
+    };
+    // Each QCon shows its own page bounds. Transport controls the shared
+    // paging commands, so advertise a step if either active map can move.
+    if(unit<0)return (canStep(k)||(unitFocused(g_focusOwner)&&canStep(activeKnobset(g_focusOwner))))?127:0;
+    return canStep(k)?127:0;
   }
   if(note>=0x36&&note<=0x3D&&k.page){
-    const int p=note-0x36;
-    if(*k.page==p)return 127;
-    if(*k.page==p+8)return 1; // upper bank; MCU blinking LED
+    // F1..F8 represent pages 1..8 and Shift+F1..F8 represent 9..16.
+    // Always light the corresponding physical button at full brightness.
+    return (*k.page%8)==note-0x36?127:0;
   }
   return 0;
 }
@@ -3423,7 +3438,9 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
     const int top=Y(362),bottom=encoder-Y(8),body=top+Y(23),h=std::max(1,bottom-body);
     rect(dc,contentX,top,contentW,bottom-top,shade(base,-12));
     rect(dc,contentX,top,contentW,Y(21),header);
-    label(dc,focusModeName(panel),contentX+6,top,contentW-12,Y(21),font(13),ink,true,true);
+    const auto pages=activeKnobset(panel);
+    const std::string focusTitle=std::string(focusModeName(panel))+(pages.page?"   |   PAGE "+std::to_string(*pages.page+1)+" / "+std::to_string(pages.count):"");
+    label(dc,focusTitle,contentX+6,top,contentW-12,Y(21),font(13),ink,true,true);
     if(rack==RackStrip){
       paintFocusStrip(dc,focus,panel,g_unitFocus[panel].page,contentX+3,body,contentW-6,h,base,ink);
     }else if(rack==RackEQ){
@@ -3462,6 +3479,17 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
   }
   if(!focused){line(dc,0,names,width,names,edge);line(dc,0,meters,width,meters,edge);}
   line(dc,0,encoder,width,encoder,edge);
+  // The small unused footer below the encoder values disambiguates
+  // F1..F8 when the upper eight pages are active.
+  if(!focused){
+    const auto pages=activeKnobset(panel);
+    if(pages.page&&pages.count>1){
+      const int fy=encoder+Y(65),fh=std::max(1,height-fy-1);
+      const std::string pageText="PAGE "+std::to_string(*pages.page+1)+" / "+std::to_string(pages.count);
+      rect(dc,0,fy,width,fh,recess);
+      label(dc,pageText,0,fy,width,fh,font(9),ink,true);
+    }
+  }
   if(g_routeMenu.open&&g_routeMenu.panel==panel&&routeMenuValid()){
     const auto l=routeMenuLayout(width,height);
     rect(dc,l.x-1,l.y-1,l.w+2,l.count*l.row+2,edge);
@@ -4520,7 +4548,7 @@ class ILP2Surface final:public IReaperControlSurface{
     bool altTouchUnity[8]{}; // one unity action per physical fader contact
     int lastFader[8]{-1,-1,-1,-1,-1,-1,-1,-1};
     int lastAlt=-1,lastShift=-1,lastCtrl=-1;
-    int lastKnobsetLED[16]{};
+    int lastKnobsetLED[18]{};
     FlipBinding flipTouch[8]{};
     bool blockedTouch[8]{};
     int lastLights[8][4]{};
@@ -4531,7 +4559,7 @@ class ILP2Surface final:public IReaperControlSurface{
   midi_Input* transportInput=nullptr;
   midi_Output* transportOutput=nullptr;
   int transportLEDs[5]{-1,-1,-1,-1,-1};
-  int transportKnobsetLED[16]{-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
+  int transportKnobsetLED[18]{-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
   DWORD lastFeedbackTick=0;
   SelectionIdentity lastSelectPress;
   int lastSelectUnit=-1,lastSelectStrip=-1;
@@ -4801,10 +4829,10 @@ class ILP2Surface final:public IReaperControlSurface{
     transportOutput->SendMsg(message,-1);
     for(int &led:transportLEDs)led=-1;
   }
-  static void syncKnobsetLEDs(midi_Output* output,int (&cache)[16],int unit){
+  static void syncKnobsetLEDs(midi_Output* output,int (&cache)[18],int unit){
     if(!output){for(int& v:cache)v=-1;return;}
-    for(int i=0;i<16;++i){
-      const int note=i==15?0x32:i==14?0x33:i<6?0x28+i:0x36+i-6;
+    for(int i=0;i<18;++i){
+      const int note=i==17?0x31:i==16?0x30:i==15?0x32:i==14?0x33:i<6?0x28+i:0x36+i-6;
       const int value=knobsetLED(note,unit);
       if(cache[i]!=value){output->Send(0x90,(unsigned char)note,(unsigned char)value,-1);cache[i]=value;}
     }
@@ -5096,12 +5124,14 @@ class ILP2Surface final:public IReaperControlSurface{
     }else if(note==0x2E||note==0x2F){ // Bank 16 tracks
       if(down)bankBy(note==0x2E?-16:16);
     }else return false;
-    // Assignment buttons are global, even in Channel Settings. The focused
-    // unit uses its own expanded layout and valid page range for the same knobset.
-    if(down&&note>=0x28&&note<=0x2D&&unitFocused(g_focusOwner)){
-      auto& focus=g_unitFocus[g_focusOwner];
-      focus.rack=currentInlineRack();
-      focus.page=0;
+    // Assignment buttons are global, including their ALT choices.
+    if(down&&note>=0x28&&note<=0x2D){
+      g_assignmentSelector=note;
+      if(unitFocused(g_focusOwner)){
+        auto& focus=g_unitFocus[g_focusOwner];
+        focus.rack=currentInlineRack();
+        focus.page=0;
+      }
     }
     if(down)for(HWND w:g_windows)if(w)InvalidateRect(w,nullptr,FALSE);
     return true;
@@ -5160,11 +5190,11 @@ class ILP2Surface final:public IReaperControlSurface{
       // Prefer a remaining selected channel in either currently banked unit.
       for(int i=0;i<16;++i){MediaTrack* t=trackAt(g_bank+i);if(trackIsSelected(t)){g_primarySelection.set(t);break;}}
     }
-    // Enter, never toggle: another double press while editing leaves
-    // Channel Settings open, following the newly selected track.
+    // Double-press is an explicit toggle, after exclusive selection.
+    // The first press continues to select immediately as before.
     if(doublePress&&trackIsSelected(track)){
       finishEQDrag();
-      g_channelSettings=true;
+      toggleChannelFocus();
     }
     if(g_channelSettings)reconcileChannelSettings();
     redrawNuageRacks();
