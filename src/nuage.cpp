@@ -1080,8 +1080,8 @@ static Action actions[]={
  {"REANUAGE_AUTO_WRITE","Write All",3},
  {"REANUAGE_AUTO_TOUCH","Touch",2},
  {"REANUAGE_AUTO_LATCH","Auto-Latch",4},
- {"REANUAGE_AUTO_PREVIEW","Preview",5},
- {"REANUAGE_AUTO_BYPASS","Suspend All",6},
+ {"REANUAGE_AUTO_PREVIEW","Preview",6},
+ {"REANUAGE_AUTO_BYPASS","Suspend All",5},
  {"REANUAGE_AUTO_NORMAL","Use track modes",-1}
 };
 static std::string names[8];
@@ -5485,6 +5485,9 @@ class ILP2Surface final:public IReaperControlSurface{
     if(!g_perfFeedback)return;
     PerfScope perf(PerfFeedback);
     std::unique_ptr<RenderCacheScope> flipCache;if(g_flip)flipCache=std::make_unique<RenderCacheScope>();
+    // Read the global override once for both QCon banks. Global mode 5 is bypass,
+    // unlike per-track mode 5 (Latch Preview).
+    const int globalAuto=AutomationPanel::getMode?AutomationPanel::getMode():-1;
     // Shared ALT indicator, cached to avoid MIDI floods.
     for(int unit=0;unit<2;++unit){
       Unit &u=units[unit];
@@ -5514,11 +5517,13 @@ class ILP2Surface final:public IReaperControlSurface{
           }
           continue;
         }
-        const int mode=apiGetAutoMode?apiGetAutoMode(t):0;
+        const int trackMode=apiGetAutoMode?apiGetAutoMode(t):0;
+        const bool bypass=globalAuto==5;
+        const int mode=globalAuto<0?trackMode:globalAuto==6?5:globalAuto;
         const double vol=apiGetVal?apiGetVal(t,"D_VOL"):1.;
-        sendLCD(unit,0,strip,g_flip?"FLIP":modeText(mode));
+        sendLCD(unit,0,strip,g_flip?"FLIP":bypass?"Bypass":modeText(mode));
         sendLCD(unit,1,strip,g_flip?(u.touched[strip]?flipValue(binding):binding.valid()?binding.title:"--"):u.touched[strip]?levelText(vol):trackName(t,g_bank+unit*8+strip));
-        light(unit,strip,0,strip,mode==2||mode==3||mode==4||mode==5);
+        light(unit,strip,0,strip,!bypass&&(mode==2||mode==3||mode==4||mode==5));
         light(unit,strip,1,8+strip,apiGetVal&&apiGetVal(t,"I_SOLO")>0.5);
         light(unit,strip,2,16+strip,apiGetVal&&apiGetVal(t,"B_MUTE")>0.5);
         light(unit,strip,3,24+strip,apiGetVal&&apiGetVal(t,"I_SELECTED")>0.5);
