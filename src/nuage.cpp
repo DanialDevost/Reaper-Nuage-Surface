@@ -2347,11 +2347,35 @@ using TrackFX_GetParameterStepSizes_t=bool (*)(MediaTrack*,int,int,double*,doubl
 static TrackFX_GetParameterStepSizes_t apiFXSteps{};
 static bool (*apiPanFormatNormalized)(MediaTrack*,int,int,double,char*,int)=nullptr;
 static int panShapeSteps(MediaTrack* tr,int fx){
-  const int p=panParameter(tr,fx,8,1);if(p<0||!apiFXSteps)return 0;
+  const int p=panParameter(tr,fx,8,1);if(p<0)return 0;
+  // ReaSurroundPan's native formatted values provide an independent
+  // enumeration check even if step metadata is missing or ambiguous.
+  struct ShapeCache{GUID guid{};int p=-1,count=0,steps=0;};
+  static std::map<std::pair<MediaTrack*,int>,ShapeCache> cache;
+  if(cache.size()>128)cache.clear();
+  const GUID* id=apiFXGUID?apiFXGUID(tr,fx):nullptr;
+  const int count=apiFXNumParams?apiFXNumParams(tr,fx):0;
+  auto& c=cache[{tr,fx}];
+  if(id&&c.p==p&&c.count==count&&!std::memcmp(id,&c.guid,sizeof(GUID)))return c.steps;
+  c={};if(id)c.guid=*id;c.p=p;c.count=count;
   double step=0,minor=0,major=0;bool toggle=false;
-  if(!apiFXSteps(tr,fx,p,&step,&minor,&major,&toggle)||toggle||step<=0.||step>1.)return 0;
-  const int n=1+(int)std::lround(1./step);
-  return n>=2&&n<=32?n:0;
+  if(apiFXSteps&&apiFXSteps(tr,fx,p,&step,&minor,&major,&toggle)&&!toggle&&step>0.&&step<=1.){
+    const int n=1+(int)std::lround(1./step);if(n>=2&&n<=32)c.steps=n;
+  }
+  if(apiPanFormatNormalized){
+    std::vector<std::string> names;bool reliable=true;
+    for(int i=0;i<=128;++i){char v[128]{};
+      if(!apiPanFormatNormalized(tr,fx,p,i/128.,v,sizeof(v))||!v[0]){reliable=false;break;}
+      if(names.empty()||names.back()!=v){if(std::find(names.begin(),names.end(),v)!=names.end()){reliable=false;break;}names.emplace_back(v);}
+      if(names.size()>32){reliable=false;break;}
+    }
+    if(reliable&&names.size()>=2){
+      const int n=(int)names.size();
+      for(int i=0;i<n;++i){char v[128]{};if(!apiPanFormatNormalized(tr,fx,p,i/(double)(n-1),v,sizeof(v))||names[i]!=v){reliable=false;break;}}
+      if(reliable)c.steps=n;
+    }
+  }
+  return c.steps;
 }
 struct PanLayout {const char* label;const char* code;int channels;};
 static const PanLayout panLayouts[]={{"Stereo","2",2},{"5.1","6",6},{"7.1","8",8},{"7.1.2","10",10},{"7.1.4","12",12},{"9.1.6","16",16}};
@@ -3973,8 +3997,21 @@ static Param focusRead(MediaTrack* tr,const FocusCell& c){
   }
   return {"","--",0};
 }
+static int focusShapeChoice(MediaTrack* tr,int panel,int strip){
+  if(!unitFocused(panel)||g_unitFocus[panel].rack>=0||g_unitFocus[panel].page!=2||strip<0||strip>=8)return -1;
+  const int fx=surroundPanFX(tr),steps=panShapeSteps(tr,fx),p=panParameter(tr,fx,8,1);
+  if(steps<2||p<0||!apiFXNormalized)return -1;
+  const int active=std::clamp((int)std::lround(apiFXNormalized(tr,fx,p)*(steps-1)),0,steps-1);
+  const int choice=(active/8)*8+strip;return choice<steps?choice:-1;
+}
 static EncoderSwitch focusSwitch(MediaTrack* tr,const FocusCell& c,int panel,int strip){
   const bool menu=g_routeMenu.open&&g_routeMenu.panel==panel&&g_routeMenu.strip==strip;
+  const int shape=focusShapeChoice(tr,panel,strip);
+  if(shape>=0){
+    const int fx=surroundPanFX(tr),steps=panShapeSteps(tr,fx),p=panParameter(tr,fx,8,1);
+    const int active=(int)std::lround(apiFXNormalized(tr,fx,p)*(steps-1));
+    return {std::to_string(shape+1),true,shape==active};
+  }
   if(c.kind==FocusPan&&c.slot==3)return {"SELECT",c.fx>=0&&apiFXSetConfig,menu};
   if(c.kind==FocusFX||c.kind==FocusPan)return {c.button,c.toggle>=0,c.toggle>=0&&apiFXNormalized&&apiFXNormalized(tr,c.fx,c.toggle)>=.5};
   if(c.kind==FocusSend){
@@ -4080,7 +4117,11 @@ static void turnFocus(int panel,int strip,int ticks){
 static void pressFocus(int panel,int strip){
   MediaTrack* tr=unitFocusTrack(panel);if(!routeValid(tr))return;
   const auto c=focusCell(tr,panel,strip);
-  if(c.kind==FocusPan&&c.slot==3)openPanOutputMenu(panel,strip);
+  const int shape=focusShapeChoice(tr,panel,strip);
+  if(shape>=0){
+    const int fx=surroundPanFX(tr),steps=panShapeSteps(tr,fx),p=panParameter(tr,fx,8,1);
+    if(p>=0&&steps>1&&apiFXSetNormalized)apiFXSetNormalized(tr,fx,p,shape/(double)(steps-1));
+  }else if(c.kind==FocusPan&&c.slot==3)openPanOutputMenu(panel,strip);
   else if(c.kind==FocusPan&&c.slot==17)stepPanParameter(tr,c.fx,8,1,1);
   else if((c.kind==FocusFX||c.kind==FocusPan)&&c.toggle>=0&&apiFXNormalized&&apiFXSetNormalized)
     apiFXSetNormalized(tr,c.fx,c.toggle,apiFXNormalized(tr,c.fx,c.toggle)>=.5?0.:1.);
@@ -4703,12 +4744,15 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
       label(dc,p.title,x+5,encoder+Y(10),std::max(1,w-10-swW-(swW?3:0)),Y(20),font(12),ink,true,true);
       if(swW){
         const int sx=right-5-swW,sy=encoder+Y(10),sh=Y(20);
-        const COLORREF sbg=sw.on?accent:recess;
+        const bool shapeButton=focused&&focusShapeChoice(focus,panel,i)>=0;
+        const COLORREF sbg=shapeButton?(sw.on?rgb(81,174,65):rgb(32,65,39)):(sw.on?accent:recess);
         rect(dc,sx,sy,swW,sh,sbg);
         label(dc,sw.label,sx+1,sy,swW-2,sh,font(10),contrastInk(sbg),true,true);
       }
       const int bx=x+5,bw=w-10,by=encoder+Y(32),bh=Y(32);
       rect(dc,bx,by,bw,bh,recess);
+      const int shapeChoice=focused?focusShapeChoice(focus,panel,i):-1;
+      if(shapeChoice>=0&&i>=2){const int pf=surroundPanFX(focus);p={"Z SHAPE",panShapeLabel(focus,pf,shapeChoice,panShapeSteps(focus,pf)),0.};}
       if(p.value!="--"){
         const int fill=(int)std::lround(bw*clamp01(p.norm));
         if(fill>0)rect(dc,bx,by,fill,bh,accent);
