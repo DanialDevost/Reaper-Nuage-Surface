@@ -2140,12 +2140,6 @@ static void moveRouteMenu(int ticks){
   g_routeMenu.selected=std::clamp(g_routeMenu.selected+ticks,0,(int)g_routeMenu.options.size()-1);
   redrawNuageRacks();
 }
-static bool routeHasEnvelope(MediaTrack* tr,int send){
-  if(!apiGetSetSendInfo||send<0)return false;
-  for(const char* key:{"P_ENV:<VOLENV","P_ENV:<PANENV","P_ENV:<MUTEENV"})
-    if(apiGetSetSendInfo(tr,0,send,key,nullptr))return true;
-  return false;
-}
 static bool setRouteDestination(MediaTrack* tr,int slot,MediaTrack* dest){
   if(!apiCreateSend||!apiRemoveSend||!apiSetSendValue||!apiSendCount||
      apiSendCount(tr,0x10000001)!=0x10000000){
@@ -2155,7 +2149,6 @@ static bool setRouteDestination(MediaTrack* tr,int slot,MediaTrack* dest){
   const auto it=slots.find(slot);const int old=it==slots.end()?-1:it->second;
   if(nuageSendDest(tr,old)==dest)return true;
   if(dest&&(!routeValid(dest)||routeWouldLoop(tr,dest))){routeNotice("Feedback route blocked");return false;}
-  if(routeHasEnvelope(tr,old)){routeNotice("Route has automation; edit in REAPER");return false;}
   // Pin every current send to its logical slot before removing anything.
   // This preserves holes and existing neighbours after native indices shift.
   for(const auto& kv:slots)
