@@ -1066,6 +1066,8 @@ static void readMidiSettings(){
   }
 }
 
+static int channelStripFX(MediaTrack* tr);
+static int surroundPanFX(MediaTrack* tr);
 namespace AutomationPanel {
 static HWND window=nullptr;
 static int (*getMode)()=nullptr;
@@ -1082,40 +1084,107 @@ static Action actions[]={
  {"REANUAGE_AUTO_LATCH","Auto-Latch",4},
  {"REANUAGE_AUTO_PREVIEW","Preview",6},
  {"REANUAGE_AUTO_BYPASS","Suspend All",5},
- {"REANUAGE_AUTO_NORMAL","Use track modes",-1}
+ {"REANUAGE_AUTO_NORMAL","Use track modes",-1},
+ {"REANUAGE_FILL_PUNCH","To Punch",100},
+ {"REANUAGE_FILL_START","To Start",101},
+ {"REANUAGE_FILL_END","To End",102},
+ {"REANUAGE_FILL_LOOP","Loop",103},
+ {"REANUAGE_SUSP_VOL","Volume",200},
+ {"REANUAGE_SUSP_PAN","Pan",201},
+ {"REANUAGE_SUSP_MUTE","Mute",202},
+ {"REANUAGE_SUSP_EQ","EQ",203},
+ {"REANUAGE_SUSP_STRIP","Strip",204},
+ {"REANUAGE_SUSP_SEND","Sends",205},
+ {"REANUAGE_SUSP_INSERT","Inserts",206},
+ {"REANUAGE_SUSP_ALL","All",207}
 };
-static std::string names[8];
+static constexpr int count=sizeof(actions)/sizeof(actions[0]);
+static std::string names[count];
+static int fillCmd[4]{};
+static int (*envCount)(MediaTrack*)=nullptr;
+static TrackEnvelope* (*envAt)(MediaTrack*,int)=nullptr;
+static TrackEnvelope* (*fxEnv)(MediaTrack*,int,int,bool)=nullptr;
+static TrackEnvelope* (*builtinEnv)(MediaTrack*,const char*)=nullptr;
+static double (*envInfo)(TrackEnvelope*,const char*)=nullptr;
+static bool (*envString)(TrackEnvelope*,const char*,char*,bool)=nullptr;
+static void (*adjustWindows)(bool)=nullptr;
+static bool hidden[8]{}, available[8]{};
+static std::vector<std::pair<TrackEnvelope*,int>> collect(){
+ std::vector<std::pair<TrackEnvelope*,int>> result;
+ if(!envCount||!envAt||!envString||!builtinEnv||!envInfo||!fxEnv)return result;
+ for(int t=-1;t<apiCountTracks(nullptr);++t){
+  MediaTrack* tr=t<0?(apiGetMasterTrack?apiGetMasterTrack(nullptr):nullptr):apiGetTrack(nullptr,t);if(!tr)continue;
+  std::map<TrackEnvelope*,int> categories;
+  const char* keys[]={"<VOLENV","<VOLENV2","<PANENV","<PANENV2","<WIDTHENV","<WIDTHENV2","<MUTEENV"};
+  const int cats[]={0,0,1,1,1,1,2};
+  for(int k=0;k<7;++k)if(auto* e=builtinEnv(tr,keys[k]))categories[e]=cats[k];
+  int strip=channelStripFX(tr),pan=surroundPanFX(tr);
+  if(apiFXCount&&apiFXNumParams&&apiFXName)for(int fx=0;fx<apiFXCount(tr);++fx)for(int p=0;p<apiFXNumParams(tr,fx);++p){
+   auto* e=fxEnv(tr,fx,p,false);if(!e)continue;
+   int c=6;if(fx==pan)c=1;else if(fx==strip){char name[256]{};apiFXName(tr,fx,p,name,sizeof(name));std::string n=name;
+    c=(n.rfind("Low ",0)==0||n.rfind("Low Mid ",0)==0||n.rfind("High Mid ",0)==0||n.rfind("High ",0)==0||n.rfind("EQ ",0)==0)?3:4;}
+   categories[e]=c;
+  }
+  for(int k=0;k<envCount(tr);++k){auto* e=envAt(tr,k);if(!e)continue;auto it=categories.find(e);
+   int c=it!=categories.end()?it->second:(envInfo(e,"I_SEND_IDX")>0||envInfo(e,"I_HWOUT_IDX")>0||envInfo(e,"I_RECV_IDX")>0)?5:-1;
+   if(c>=0)result.emplace_back(e,c);
+  }
+ }
+ return result;
+}
+static void refreshVisibility(){for(int i=0;i<8;++i){hidden[i]=true;available[i]=false;}
+ for(auto& p:collect()){char v[16]{};if(!envString(p.first,"VISIBLE",v,false))continue;
+  available[p.second]=available[7]=true;if(v[0]=='1')hidden[p.second]=hidden[7]=false;}
+ for(int i=0;i<8;++i)if(!available[i])hidden[i]=false;
+}
+static void visibility(int cat){
+ refreshVisibility();if(!available[cat])return;
+ bool show=hidden[cat];if(apiUndoBegin)apiUndoBegin(nullptr);
+ for(auto& p:collect())if(cat==7||p.second==cat){char v[2]={show?'1':'0',0};envString(p.first,"VISIBLE",v,true);}
+ if(adjustWindows)adjustWindows(false);if(apiJogUpdateArrange)apiJogUpdateArrange();
+ if(apiUndoEnd)apiUndoEnd(nullptr,"ReaNuage: Change automation envelope visibility",-1);
+ refreshVisibility();
+}
+static void resolveFill(){
+ const char* labels[]={"Automation: Write current values for actively-writing envelopes from cursor to first touch position","Automation: Write current values for actively-writing envelopes from cursor to start of project","Automation: Write current values for actively-writing envelopes from cursor to end of project","Automation: Write current values for actively-writing envelopes to time selection"};
+ if(!apiTransportSection||!apiTransportEnumAction)return;
+ auto* section=apiTransportSection(0);if(!section)return;
+ for(int i=0;i<50000;++i){const char* name=nullptr;int id=apiTransportEnumAction(section,i,&name);if(id<=0)break;if(name)for(int j=0;j<4;++j)if(!strcmp(name,labels[j]))fillCmd[j]=id;}
+}
 static void close(){if(window){if(docked&&dockRemove)dockRemove(window);docked=false;DestroyWindow(window);window=nullptr;}}
 static void execute(int i){
  if(i==0)return;
- if(getMode&&setMode){int mode=actions[i].mode;setMode(getMode()==mode?-1:mode);
+ if(i>=12){visibility(i-12);}
+ else if(i>=8){if(fillCmd[i-8]&&apiJogCommand)apiJogCommand(fillCmd[i-8],0);}
+ else if(getMode&&setMode){int mode=actions[i].mode;setMode(getMode()==mode?-1:mode);
  for(auto& a:actions)if(a.cmd&&apiJogRefreshToolbar)apiJogRefreshToolbar(a.cmd);}
  if(window)InvalidateRect(window,nullptr,FALSE);
 }
-static RECT buttonRect(int i,int width){int col=(i-1)%3,row=(i-1)/3;int w=(width-32)/3;return RECT{8+col*(w+8),34+row*38,8+col*(w+8)+w,66+row*38};}
+static RECT buttonRect(int i,int width){int cols=i<8?3:4;int n=i<8?i-1:i<12?i-8:i-12;int col=n%cols,row=n/cols;int w=(std::max(width,160)-8*(cols+1))/cols;int y=(i<8?34:i<12?216:294)+row*38;return RECT{8+col*(w+8),y,8+col*(w+8)+w,y+32};}
 static void fill(HDC dc,RECT r,COLORREF c){HBRUSH b=CreateSolidBrush(c);FillRect(dc,&r,b);DeleteObject(b);}
 static LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM w,LPARAM l){
  switch(msg){
  case WM_ERASEBKGND:return 1;
- case WM_TIMER:InvalidateRect(h,nullptr,FALSE);return 0;
+ case WM_TIMER:{static int last=-1;static ReaProject* project=nullptr;auto* now=apiWheelProject?apiWheelProject(-1,nullptr,0):nullptr;int change=apiProjectChangeCount?apiProjectChangeCount(now):-1;if(now!=project||change!=last){project=now;last=change;refreshVisibility();}InvalidateRect(h,nullptr,FALSE);return 0;}
  case WM_CLOSE:close();return 0;
  case WM_DESTROY:KillTimer(h,1);return 0;
- case WM_LBUTTONUP:{RECT r;GetClientRect(h,&r);POINT pt{(short)LOWORD(l),(short)HIWORD(l)};for(int i=1;i<8;++i){RECT b=buttonRect(i,r.right);if(PtInRect(&b,pt)){execute(i);break;}}return 0;}
+ case WM_LBUTTONUP:{RECT r;GetClientRect(h,&r);POINT pt{(short)LOWORD(l),(short)HIWORD(l)};for(int i=1;i<count;++i){RECT b=buttonRect(i,r.right);if(PtInRect(&b,pt)){execute(i);break;}}return 0;}
  case WM_PAINT:{PAINTSTRUCT ps;HDC dc=BeginPaint(h,&ps);RECT r;GetClientRect(h,&r);fill(dc,r,RGB(52,57,63));SetBkMode(dc,TRANSPARENT);SetTextColor(dc,RGB(230,233,236));SelectObject(dc,GetStockObject(DEFAULT_GUI_FONT));RECT title{8,4,r.right-8,29};DrawTextA(dc,"GLOBAL AUTOMATION",-1,&title,DT_LEFT|DT_VCENTER|DT_SINGLELINE);
  int mode=getMode?getMode():-999;
- for(int i=1;i<8;++i){RECT b=buttonRect(i,r.right);bool on=mode==actions[i].mode;COLORREF c=on?(i==1?RGB(55,121,75):i==2?RGB(161,62,66):RGB(66,123,155)):RGB(69,75,82);fill(dc,b,c);DrawTextA(dc,actions[i].label,-1,&b,DT_CENTER|DT_VCENTER|DT_SINGLELINE);}
- RECT status{8,154,r.right-8,180};DrawTextA(dc,mode==-1?"Individual track automation modes":"Global override active",-1,&status,DT_LEFT|DT_SINGLELINE|DT_VCENTER);EndPaint(h,&ps);return 0;}
+ for(int i=1;i<count;++i){RECT b=buttonRect(i,r.right);bool on=i>=12?hidden[i-12]:i>=8?false:mode==actions[i].mode;COLORREF c=on?(i==1?RGB(55,121,75):i==2?RGB(161,62,66):RGB(66,123,155)):RGB(69,75,82);fill(dc,b,c);SetTextColor(dc,(i>=12&&!available[i-12])||(i>=8&&i<12&&!fillCmd[i-8])?RGB(130,135,140):RGB(230,233,236));DrawTextA(dc,actions[i].label,-1,&b,DT_CENTER|DT_VCENTER|DT_SINGLELINE);}
+ SetTextColor(dc,RGB(230,233,236));RECT f{8,188,r.right-8,214},v{8,266,r.right-8,292};DrawTextA(dc,"FILL - IMMEDIATE",-1,&f,DT_LEFT|DT_VCENTER|DT_SINGLELINE);DrawTextA(dc,"SUSPEND WRITE / ENVELOPE VISIBILITY",-1,&v,DT_LEFT|DT_VCENTER|DT_SINGLELINE);RECT status{8,154,r.right-8,180};DrawTextA(dc,mode==-1?"Individual track automation modes":"Global override active",-1,&status,DT_LEFT|DT_SINGLELINE|DT_VCENTER);EndPaint(h,&ps);return 0;}
  }
  return DefWindowProcA(h,msg,w,l);
 }
 static void show(){if(window){close();return;}WNDCLASSA wc{};wc.lpfnWndProc=proc;wc.hInstance=g_dll;wc.lpszClassName="ReaNuageAutomationPanel";wc.hCursor=LoadCursor(nullptr,IDC_ARROW);RegisterClassA(&wc);
- window=CreateWindowExA(WS_EX_TOOLWINDOW,wc.lpszClassName,"ReaNuage Automation Panel",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_THICKFRAME, CW_USEDEFAULT,CW_USEDEFAULT,390,230,g_host->hwnd_main,nullptr,g_dll,nullptr);
- if(window){if(dockAdd&&dockRemove){dockAdd(window,"Automation Panel",-1,true);docked=true;}ShowWindow(window,SW_SHOW);SetTimer(window,1,150,nullptr);}
+ window=CreateWindowExA(WS_EX_TOOLWINDOW,wc.lpszClassName,"ReaNuage Automation Panel",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_THICKFRAME, CW_USEDEFAULT,CW_USEDEFAULT,440,430,g_host->hwnd_main,nullptr,g_dll,nullptr);
+ if(window){refreshVisibility();if(dockAdd&&dockRemove){dockAdd(window,"Automation Panel",-1,true);docked=true;}ShowWindow(window,SW_SHOW);SetTimer(window,1,150,nullptr);}
 }
-static bool command(int cmd){for(int i=0;i<8;++i)if(actions[i].registered&&actions[i].cmd==cmd){if(i==0)show();else execute(i);return true;}return false;}
-static int state(int cmd){for(int i=0;i<8;++i)if(actions[i].registered&&actions[i].cmd==cmd)return i==0?(window!=nullptr):(getMode&&getMode()==actions[i].mode);return -1;}
+static bool command(int cmd){for(int i=0;i<count;++i)if(actions[i].registered&&actions[i].cmd==cmd){if(i==0)show();else execute(i);return true;}return false;}
+static int state(int cmd){for(int i=0;i<count;++i)if(actions[i].registered&&actions[i].cmd==cmd)return i==0?(window!=nullptr):i>=12?(int)hidden[i-12]:i>=8?-1:(getMode&&getMode()==actions[i].mode);return -1;}
 static void init(){getMode=(decltype(getMode))g_host->GetFunc("GetGlobalAutomationOverride");setMode=(decltype(setMode))g_host->GetFunc("SetGlobalAutomationOverride");dockAdd=(decltype(dockAdd))g_host->GetFunc("DockWindowAdd");dockRemove=(decltype(dockRemove))g_host->GetFunc("DockWindowRemove");if(!getMode||!setMode)return;
- for(int i=0;i<8;++i){auto& a=actions[i];names[i]=std::string("ReaNuage: ")+a.label;a.cmd=g_host->Register("command_id",(void*)a.id);if(a.cmd){a.accel.accel.cmd=(WORD)a.cmd;a.accel.desc=names[i].c_str();a.registered=g_host->Register("gaccel",&a.accel)!=0;}}
+ envCount=(decltype(envCount))g_host->GetFunc("CountTrackEnvelopes");envAt=(decltype(envAt))g_host->GetFunc("GetTrackEnvelope");fxEnv=(decltype(fxEnv))g_host->GetFunc("GetFXEnvelope");builtinEnv=(decltype(builtinEnv))g_host->GetFunc("GetTrackEnvelopeByChunkName");envInfo=(decltype(envInfo))g_host->GetFunc("GetEnvelopeInfo_Value");envString=(decltype(envString))g_host->GetFunc("GetSetEnvelopeInfo_String");adjustWindows=(decltype(adjustWindows))g_host->GetFunc("TrackList_AdjustWindows");resolveFill();
+ for(int i=0;i<count;++i){auto& a=actions[i];names[i]=std::string("ReaNuage: ")+a.label;a.cmd=g_host->Register("command_id",(void*)a.id);if(a.cmd){a.accel.accel.cmd=(WORD)a.cmd;a.accel.desc=names[i].c_str();a.registered=g_host->Register("gaccel",&a.accel)!=0;}}
 }
 static void shutdown(){close();for(auto& a:actions)if(a.registered){g_host->Register("-gaccel",&a.accel);a.registered=false;} }
 }
