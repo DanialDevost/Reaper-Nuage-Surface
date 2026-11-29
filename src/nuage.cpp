@@ -5528,20 +5528,21 @@ class ILP2Surface final:public IReaperControlSurface{
     transportLight(3,0x5F,(state&4)!=0);
     transportLight(4,MCUZoomNote,g_wheelMode==WheelMode::Zoom);
     for(int i=0;i<ExtraCount;++i)transportLight(5+i,extraTransportNotes[i],extraTransportOn(i));
-    transportLight(5+ExtraCount,MCUScrubNote,g_wheelMode==WheelMode::Jog);
+    transportLight(5+ExtraCount,MCUScrubNote,g_wheelMode==WheelMode::Select);
   }
   void processTransport(const MIDI_event_t* event){
     if(!event||event->size<3)return;
     const unsigned char* msg=event->midi_message;
     const int status=msg[0]&0xF0;
     if((status==0x90||status==0x80)&&msg[1]==MCUScrubNote){
-      // SCRUB is a direct return to Jog from any wheel editing mode.
+      // SCRUB invokes the same Select toggle as the native keyboard action.
       if(status==0x90&&msg[2]!=0){
         markAltUsed();
-        setWheelMode(WheelMode::Jog);
+        finishWheelUndo();
+        activateWheelSelect();
         resetJogAcceleration();
-        transportLight(4,MCUZoomNote,false);
-        transportLight(5+ExtraCount,MCUScrubNote,true);
+        transportLight(4,MCUZoomNote,g_wheelMode==WheelMode::Zoom);
+        transportLight(5+ExtraCount,MCUScrubNote,g_wheelMode==WheelMode::Select);
       }
       return;
     }
