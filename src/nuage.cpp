@@ -485,6 +485,53 @@ static void (*apiJogArrange)(ReaProject*,bool,int,int,double*,double*)=nullptr;
 static double (*apiJogZoom)()=nullptr;
 static int (*apiJogToggle)(int)=nullptr;
 static void (*apiJogCommand)(int,int)=nullptr;
+static KbdSectionInfo* (*apiTransportSection)(int)=nullptr;
+static int (*apiTransportEnumAction)(KbdSectionInfo*,int,const char**)=nullptr;
+enum TransportExtra {ExtraPre,ExtraPost,ExtraPunchIn,ExtraPunchOut,ExtraSync,ExtraClick,ExtraCount};
+static const int extraTransportNotes[ExtraCount]={0x54,0x55,0x57,0x58,0x5A,0x59};
+static int g_preRollRecord=41819,g_postRoll=0,g_autoPunch=0,g_normalRecord=0,g_externalSync=0;
+static void resolveExtraTransportActions(){
+  g_autoPunch=g_normalRecord=g_externalSync=g_postRoll=0;
+  if(!apiTransportSection||!apiTransportEnumAction)return;
+  auto* section=apiTransportSection(0);if(!section)return;
+  for(int i=0;i<50000;++i){
+    const char* name=nullptr;const int id=apiTransportEnumAction(section,i,&name);
+    if(id<=0)break;if(!name)continue;
+    if(!std::strcmp(name,"Record: Set record mode to time selection auto-punch"))g_autoPunch=id;
+    else if(!std::strcmp(name,"Record: Set record mode to normal"))g_normalRecord=id;
+    else if(!std::strcmp(name,"Toggle external timecode synchronization"))g_externalSync=id;
+    else if(!std::strcmp(name,"Pre-roll: Toggle pre-roll on record"))g_preRollRecord=id;
+    else if(!std::strcmp(name,"Post-roll: Toggle post-roll on record")||!std::strcmp(name,"Post-roll: Toggle post-roll on recording"))g_postRoll=id;
+  }
+}
+static int extraTransportAction(int extra){
+  switch(extra){
+    case ExtraPre:return g_preRollRecord;
+    case ExtraPost:return g_postRoll;
+    case ExtraPunchIn:case ExtraPunchOut:return g_autoPunch;
+    case ExtraSync:return g_externalSync;
+    case ExtraClick:return 40364;
+    default:return 0;
+  }
+}
+static bool extraTransportAvailable(int extra){
+  const int id=extraTransportAction(extra);
+  return apiJogCommand&&apiJogToggle&&id>0&&apiJogToggle(id)>=0&&
+    ((extra!=ExtraPunchIn&&extra!=ExtraPunchOut)||g_normalRecord>0);
+}
+static bool extraTransportOn(int extra){return extraTransportAvailable(extra)&&apiJogToggle(extraTransportAction(extra))==1;}
+static void toggleExtraTransport(int extra){
+  if(!extraTransportAvailable(extra))return;
+  // Changing recording modes during a pass is not a punch gesture.
+  if((extra==ExtraPunchIn||extra==ExtraPunchOut)){
+    if(apiPlayState&&(apiPlayState()&4))return;
+    apiJogCommand(extraTransportOn(extra)?g_normalRecord:g_autoPunch,0);
+  }else apiJogCommand(extraTransportAction(extra),0);
+}
+static bool handleExtraTransportNote(int note,bool down){
+  for(int i=0;i<ExtraCount;++i)if(extraTransportNotes[i]==note){if(down)toggleExtraTransport(i);return true;}
+  return false;
+}
 static void (*apiJogRefresh)(int)=nullptr;
 static void (*apiJogUpdateArrange)()=nullptr;
 static void (*apiJogRefreshToolbar)(int)=nullptr;
@@ -4083,13 +4130,14 @@ static void model(){
   add(8,40,420,28,"Transport");add(438,40,116,28,"MAIN","",200,sub==0);add(557,40,116,28,"MARKER","",201,sub==1);add(676,40,116,28,"OVER VIEW","",203,sub==3);
   if(sub==0){
    add(20,100,222,60,"LEFT LOCATOR",time(l,5),31);add(250,100,222,60,"RIGHT LOCATOR",time(rr,5),32);
-   add(20,164,108,35,"PRE ROLL","--");add(134,164,108,35,"PUNCH IN","--");add(250,164,108,35,"POST ROLL","--");add(364,164,108,35,"PUNCH OUT","--");
-   add(505,100,274,32,"CLICK","",33,toggle&&toggle(40364)>0);add(505,136,274,31,"TEMPO",tempo?num(tempo())+" BPM":"--");add(505,171,274,28,"SYNC","--");
+   auto extraButton=[&](int x,int y,int w,int h,const char* name,int extra){add(x,y,w,h,name,extraTransportAvailable(extra)?"":"Unavailable",extraTransportAvailable(extra)?2100+extra:0,extraTransportOn(extra));};
+   extraButton(20,164,108,35,"PRE ROLL",ExtraPre);extraButton(134,164,108,35,"PUNCH IN",ExtraPunchIn);extraButton(250,164,108,35,"POST ROLL",ExtraPost);extraButton(364,164,108,35,"PUNCH OUT",ExtraPunchOut);
+   add(505,100,274,32,"CLICK","",33,toggle&&toggle(40364)>0);add(505,136,274,31,"TEMPO",tempo?num(tempo())+" BPM":"--");extraButton(505,171,274,28,"SYNC",ExtraSync);
    add(20,211,759,97,"",time((state&1)&&playpos?playpos(nullptr):cur,5));
    const char* n[]={"|<",">|","<<",">>","STOP","PLAY","REC","CYCLE"};int ids[]={31,32,5,6,1,2,3,4};
    bool on[]={false,false,false,false,(state&1)==0,(state&1)!=0,(state&4)!=0,apiRepeat&&apiRepeat(-1)};
    for(int i=0;i<8;++i)add(20+i*95,321,92,55,n[i],"",ids[i],on[i],i==6?rgb(158,44,40):rgb(47,119,191));
-   bottom(0,"Left Locator",time(l,5),31);bottom(1,"Right Locator",time(rr,5),32);bottom(2,"Pre-roll","--");bottom(3,"Post-roll","--");bottom(4,"Tempo",tempo?num(tempo()):"--");bottom(5,"Click",toggle&&toggle(40364)>0?"ON":"OFF",33,toggle&&toggle(40364)>0);bottom(6,"Position",time(cur,5));bottom(7,"Cycle",apiRepeat&&apiRepeat(-1)?"ON":"OFF",4,apiRepeat&&apiRepeat(-1));
+   bottom(0,"Left Locator",time(l,5),31);bottom(1,"Right Locator",time(rr,5),32);bottom(2,"Pre-roll",extraTransportAvailable(ExtraPre)?(extraTransportOn(ExtraPre)?"ON":"OFF"):"Unavailable",extraTransportAvailable(ExtraPre)?2100+ExtraPre:0,extraTransportOn(ExtraPre));bottom(3,"Post-roll",extraTransportAvailable(ExtraPost)?(extraTransportOn(ExtraPost)?"ON":"OFF"):"Unavailable",extraTransportAvailable(ExtraPost)?2100+ExtraPost:0,extraTransportOn(ExtraPost));bottom(4,"Tempo",tempo?num(tempo()):"--");bottom(5,"Click",toggle&&toggle(40364)>0?"ON":"OFF",33,toggle&&toggle(40364)>0);bottom(6,"Position",time(cur,5));bottom(7,"Cycle",apiRepeat&&apiRepeat(-1)?"ON":"OFF",4,apiRepeat&&apiRepeat(-1));
   }else if(sub==1){
    add(12,76,240,28,"Marker Track");add(256,76,160,28,"All Markers");add(420,76,180,28,"Position");
    add(604,76,90,28,"<","",offset>0?21:0);add(698,76,90,28,">","",22);
@@ -4383,7 +4431,8 @@ static void refresh(bool force=false){
  if(force||sig!=fingerprint){fingerprint=std::move(sig);InvalidateRect(window,nullptr,FALSE);}
 }
 static void invoke(int a){
- if(page==10&&faderAction(a)){
+ if(page==4&&a>=2100&&a<2100+ExtraCount)toggleExtraTransport(a-2100);
+ else if(page==10&&faderAction(a)){
   const int op=a-FaderBase;
   if(op==16||op==17)upperPages=op==17;
   else if(op==44)storeBank=!storeBank;
@@ -4633,6 +4682,7 @@ class ILP2Surface final:public IReaperControlSurface{
     int lastFader[8]{-1,-1,-1,-1,-1,-1,-1,-1};
     int lastAlt=-1,lastShift=-1,lastCtrl=-1;
     int lastKnobsetLED[18]{};
+    int extraTransportLED[ExtraCount]{-1,-1,-1,-1,-1,-1};
     FlipBinding flipTouch[8]{};
     bool blockedTouch[8]{};
     int lastLights[8][4]{};
@@ -4642,7 +4692,7 @@ class ILP2Surface final:public IReaperControlSurface{
   Unit units[2];
   midi_Input* transportInput=nullptr;
   midi_Output* transportOutput=nullptr;
-  int transportLEDs[5]{-1,-1,-1,-1,-1};
+  int transportLEDs[5+ExtraCount]{-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
   int transportKnobsetLED[18]{-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
   DWORD lastFeedbackTick=0;
   SelectionIdentity lastSelectPress;
@@ -4929,7 +4979,8 @@ class ILP2Surface final:public IReaperControlSurface{
     for(int unit=0;unit<2;++unit){
       Unit &u=units[unit];
       syncKnobsetLEDs(u.output,u.lastKnobsetLED,unit);
-      if(!u.output){u.lastAlt=u.lastShift=u.lastCtrl=-1;continue;}
+      if(!u.output){u.lastAlt=u.lastShift=u.lastCtrl=-1;for(auto& v:u.extraTransportLED)v=-1;continue;}
+      for(int i=0;i<ExtraCount;++i){const int v=extraTransportOn(i)?127:0;if(u.extraTransportLED[i]!=v){u.output->Send(0x90,(unsigned char)extraTransportNotes[i],(unsigned char)v,-1);u.extraTransportLED[i]=v;}}
       const int alt=isAltHeld()?127:0;
       if(u.lastAlt!=alt){u.output->Send(0x90,0x49,(unsigned char)alt,-1);u.lastAlt=alt;}
       const int shift=isShiftHeld()?127:0;
@@ -5022,6 +5073,7 @@ class ILP2Surface final:public IReaperControlSurface{
     transportLight(2,0x5E,(state&1)!=0);
     transportLight(3,0x5F,(state&4)!=0);
     transportLight(4,MCUZoomNote,g_wheelMode==WheelMode::Zoom);
+    for(int i=0;i<ExtraCount;++i)transportLight(5+i,extraTransportNotes[i],extraTransportOn(i));
   }
   void processTransport(const MIDI_event_t* event){
     if(!event||event->size<3)return;
@@ -5120,6 +5172,7 @@ class ILP2Surface final:public IReaperControlSurface{
     if(kind!=0x90&&kind!=0x80)return false;
     const bool down=kind==0x90&&m[2]!=0;
     const int note=m[1];
+    if(handleExtraTransportNote(note,down)){if(down)markAltUsed();return true;}
     if(note==0x46){ // Standard MCU SHIFT, shared momentary modifier.
       if(source>=0&&source<3)g_shiftHeld[source]=down;
       if(down)markAltUsed();
@@ -5426,6 +5479,7 @@ public:
     g_keyboardMods=KeyboardModifiers{};updateKeyboardModifiers();
     for(int i=0;i<3;++i)g_ctrlHeld[i]=false;
     readMidiSettings();startPerfLog();g_folderCollapse.clear();
+    resolveExtraTransportActions();
     for(int i=0;i<2;++i){
       // Input and output are distinct MIDI devices, selected independently.
       if(g_midiPorts[i*2]>=0 && apiCreateMIDIInput){
@@ -5700,6 +5754,8 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
   apiJogZoom=(decltype(apiJogZoom))load("GetHZoomLevel");
   apiJogToggle=(decltype(apiJogToggle))load("GetToggleCommandState");
   apiJogCommand=(decltype(apiJogCommand))load("Main_OnCommand");
+  apiTransportSection=(decltype(apiTransportSection))load("SectionFromUniqueID");
+  apiTransportEnumAction=(decltype(apiTransportEnumAction))load("kbd_enumerateActions");
   apiJogRefresh=(decltype(apiJogRefresh))load("PreventUIRefresh");
   apiJogUpdateArrange=(decltype(apiJogUpdateArrange))load("UpdateArrange");
   apiJogRefreshToolbar=(decltype(apiJogRefreshToolbar))load("RefreshToolbar");
