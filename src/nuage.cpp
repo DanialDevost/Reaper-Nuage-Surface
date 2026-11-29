@@ -3950,12 +3950,6 @@ static LRESULT CALLBACK winProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         toggleILP2Maximize(hwnd);
       return 0;
     }
-    case WM_SYSKEYDOWN:
-      if(wp==VK_RETURN&&(GetKeyState(VK_MENU)&0x8000)){
-        toggleILP2Maximize(hwnd);
-        return 0;
-      }
-      break;
     case WM_PAINT:{PAINTSTRUCT ps{};HDC dc=BeginPaint(hwnd,&ps);RECT r{};GetClientRect(hwnd,&r);
       int w=std::max(1,static_cast<int>(r.right)),h=std::max(1,static_cast<int>(r.bottom));
       const int panel=(int)GetWindowLongPtr(hwnd,GWLP_USERDATA);
@@ -3981,34 +3975,19 @@ static LRESULT CALLBACK winProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
       }
       EndPaint(hwnd,&ps);return 0;}
     case WM_KEYDOWN:{
-      if((GetKeyState(VK_CONTROL)&0x8000)&&wp>=VK_F9&&wp<=VK_F11){
-        if(lp&(1LL<<30))return 0;
-        reportPerf(true);
-        if(wp==VK_F9)g_perfDisplay=!g_perfDisplay;
-        else if(wp==VK_F10)g_perfMap=!g_perfMap;
-        else g_perfFeedback=!g_perfFeedback;
-        const std::string status=std::string("ReaNuage diagnostics: Display ")+(g_perfDisplay?"ON":"OFF")+" | Mixer scans "+(g_perfMap?"ON":"OFF")+" | MIDI feedback "+(g_perfFeedback?"ON":"OFF");
-        OutputDebugStringA((status+"\n").c_str());
-        // Freeze mode deliberately keeps the last bitmap visible.
-        if(g_perfDisplay)redrawNuageRacks();
-        return 0;
+      // Only explicit navigation inside this panel's open routing menu
+      // belongs to the display. All ordinary keys go to REAPER's main
+      // accelerator table through the registered host keyboard hook.
+      const int panel=(int)GetWindowLongPtr(hwnd,GWLP_USERDATA);
+      if(g_routeMenu.open&&g_routeMenu.panel==panel&&
+         !(GetKeyState(VK_CONTROL)&0x8000)&&!(GetKeyState(VK_SHIFT)&0x8000)&&!(GetKeyState(VK_MENU)&0x8000)){
+        if(wp==VK_ESCAPE){closeRouteMenu();return 0;}
+        if(wp==VK_RETURN){confirmRouteMenu();return 0;}
+        if(wp==VK_UP||wp==VK_DOWN){moveRouteMenu(wp==VK_UP?-1:1);return 0;}
       }
-      if(g_routeMenu.open){
-        if(wp==VK_ESCAPE)closeRouteMenu();
-        else if(wp==VK_RETURN)confirmRouteMenu();
-        else if(wp==VK_UP||wp==VK_DOWN)moveRouteMenu(wp==VK_UP?-1:1);
-        return 0;
-      }
-      int count=apiCountTracks?apiCountTracks(nullptr):0;
-      if(wp==VK_RIGHT)g_bank=std::min(std::max(0,count-1),g_bank+16);
-      else if(wp==VK_LEFT)g_bank=std::max(0,g_bank-16);
-      else if(wp==VK_UP)g_bank=std::max(0,g_bank-1);
-      else if(wp==VK_DOWN)g_bank=std::min(std::max(0,count-1),g_bank+1);
-      else if(wp=='F'){finishEQDrag();closeRouteMenu();toggleChannelFocus();}
-      else if(wp==VK_NEXT||wp==VK_PRIOR){stepKnobsetPage(wp==VK_NEXT?1:-1);}
-      else return DefWindowProc(hwnd,msg,wp,lp);
-      for(auto w:g_windows)if(w)InvalidateRect(w,nullptr,FALSE);
       return 0;}
+    case WM_KEYUP:case WM_SYSKEYDOWN:case WM_SYSKEYUP:
+    case WM_CHAR:case WM_SYSCHAR:return 0;
     case WM_CLOSE:if(g_eqDrag.hwnd==hwnd)finishEQDrag();closeRouteMenu();ShowWindow(hwnd,SW_HIDE);return 0;
     case WM_DESTROY:KillTimer(hwnd,1);releaseFrameBuffer((int)GetWindowLongPtr(hwnd,GWLP_USERDATA));return 0;
   }
@@ -4878,15 +4857,15 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
   POINT p{(short)LOWORD(lp),(short)HIWORD(lp)};ScreenToClient(hwnd,&p);RECT r{};GetClientRect(hwnd,&r);if(r.right<=0||r.bottom<=0)return 0;int x=p.x*800/r.right,y=p.y*480/r.bottom;
   for(auto it=cells.rbegin();it!=cells.rend();++it)if(it->action&&x>=it->x&&x<it->x+it->w&&y>=it->y&&y<it->y+it->h){
    auto b=bindings.find(it->action);if(b!=bindings.end()&&valid(b->second)&&!b->second.sw&&b->second.kind!=BInsert){const auto& v=b->second;double ticks=(short)HIWORD(wp)/120.;if(ticks!=0)write(v,norm(v)+ticks*v.dir*(v.steps>1?1./(v.steps-1):(isShiftHeld()||(GetKeyState(VK_SHIFT)&0x8000))?.001:.01));refresh(true);}break;}return 0;}
- case WM_KEYDOWN:if(pickerOpen()){if(wp==VK_ESCAPE)closePicker();else if(wp==VK_PRIOR)pickerScroll(-PickerRows);else if(wp==VK_NEXT)pickerScroll(PickerRows);else if(wp==VK_UP)pickerScroll(-1);else if(wp==VK_DOWN)pickerScroll(1);return 0;}break;
- case WM_CHAR:if(pickerOpen()){if(wp==8){if(!picker.query.empty())picker.query.pop_back();filterPicker();}else if(wp>=32&&wp<127&&picker.query.size()<128){picker.query+=(char)wp;filterPicker();}return 0;}break;
+ case WM_KEYDOWN:if(pickerOpen()){if(wp==VK_ESCAPE)closePicker();else if(wp==VK_PRIOR)pickerScroll(-PickerRows);else if(wp==VK_NEXT)pickerScroll(PickerRows);else if(wp==VK_UP)pickerScroll(-1);else if(wp==VK_DOWN)pickerScroll(1);}return 0;
+ case WM_CHAR:if(pickerOpen()){if(wp==8){if(!picker.query.empty())picker.query.pop_back();filterPicker();}else if(wp>=32&&wp<127&&picker.query.size()<128){picker.query+=(char)wp;filterPicker();}}return 0;
+ case WM_KEYUP:case WM_SYSKEYDOWN:case WM_SYSKEYUP:case WM_SYSCHAR:return 0;
  case WM_RBUTTONDOWN:case WM_NCRBUTTONDOWN:{
   if(pickerOpen()){closePicker();return 0;}
   if(IsZoomed(hwnd))ShowWindow(hwnd,SW_RESTORE);GetCursorPos(&moveOrigin);GetWindowRect(hwnd,&moveBounds);moving=true;SetCapture(hwnd);return 0;}
  case WM_RBUTTONUP:if(moving){moving=false;if(GetCapture()==hwnd)ReleaseCapture();save();}return 0;
  case WM_RBUTTONDBLCLK:case WM_NCRBUTTONDBLCLK:moving=false;if(GetCapture()==hwnd)ReleaseCapture();ShowWindow(hwnd,IsZoomed(hwnd)?SW_RESTORE:SW_MAXIMIZE);save();return 0;
  case WM_CAPTURECHANGED:moving=editing=false;pressedAction=dragAction=0;return 0;
- case WM_SYSKEYDOWN:if(wp==VK_RETURN){ShowWindow(hwnd,IsZoomed(hwnd)?SW_RESTORE:SW_MAXIMIZE);save();return 0;}break;
  case WM_CLOSE:save();ShowWindow(hwnd,SW_MINIMIZE);return 0;
  case WM_DESTROY:KillTimer(hwnd,1);freeBuffer();return 0;
  }return DefWindowProc(hwnd,msg,wp,lp);
@@ -4911,6 +4890,47 @@ static void open(){
 static void close(){closePicker();if(window){save();DestroyWindow(window);window=nullptr;}cells.clear();bindings.clear();fingerprint.clear();moving=editing=false;pressedAction=0;}
 }
 
+// REAPER's accelerator callback is called before its normal keyboard
+// dispatch. -667 routes to the main accelerator table even when a
+// floating extension window owns focus. No posted/synthetic keys or
+// focus stealing: the host resolves the user's existing action bindings.
+static int surfaceKeyboardAccelerator(MSG* msg,accelerator_register_t*){
+  if(!msg||!msg->hwnd)return 0;
+  switch(msg->message){
+    case WM_KEYDOWN:case WM_KEYUP:case WM_SYSKEYDOWN:case WM_SYSKEYUP:
+    case WM_CHAR:case WM_SYSCHAR:break;
+    default:return 0;
+  }
+  const HWND target=msg->hwnd;
+  auto belongs=[&](HWND w){return w&&(target==w||IsChild(w,target));};
+  if(belongs(MasterMFD::window)){
+    // The custom search picker must receive text and navigation normally,
+    // not trigger project edits for each character entered.
+    if(MasterMFD::pickerOpen())return -1;
+    return -667;
+  }
+  for(int panel=0;panel<2;++panel)if(belongs(g_windows[panel])){
+    if(g_routeMenu.open&&g_routeMenu.panel==panel&&
+       !(GetKeyState(VK_CONTROL)&0x8000)&&!(GetKeyState(VK_SHIFT)&0x8000)&&!(GetKeyState(VK_MENU)&0x8000)){
+      if(msg->wParam==VK_ESCAPE||msg->wParam==VK_RETURN||msg->wParam==VK_UP||msg->wParam==VK_DOWN)return -1;
+    }
+    return -667;
+  }
+  return 0; // Other REAPER windows and native config dialogs are unaffected.
+}
+static accelerator_register_t g_surfaceKeyboardRegistration{surfaceKeyboardAccelerator,true,nullptr};
+static bool g_surfaceKeyboardRegistered=false;
+static void registerSurfaceKeyboard(){
+  if(!g_host||g_surfaceKeyboardRegistered)return;
+  g_surfaceKeyboardRegistered=g_host->Register("<accelerator",&g_surfaceKeyboardRegistration)!=0;
+  if(!g_surfaceKeyboardRegistered)
+    g_surfaceKeyboardRegistered=g_host->Register("accelerator",&g_surfaceKeyboardRegistration)!=0;
+  if(!g_surfaceKeyboardRegistered)OutputDebugStringA("[ReaNuage] Keyboard accelerator registration failed.\n");
+}
+static void unregisterSurfaceKeyboard(){
+  if(g_host&&g_surfaceKeyboardRegistered)g_host->Register("-accelerator",&g_surfaceKeyboardRegistration);
+  g_surfaceKeyboardRegistered=false;
+}
 static void closeWindows(){MasterMFD::close();finishEQDrag();closeRouteMenu();for(HWND &w:g_windows){if(w){DestroyWindow(w);w=nullptr;}}for(int i=0;i<2;++i)releaseFrameBuffer(i);clearArtCache();releaseDrawObjects();}
 // Hardware bank: two individually connected MCU-compliant eight-fader QCons.
 class ILP2Surface final:public IReaperControlSurface{
@@ -5947,7 +5967,7 @@ static HWND showSurfaceConfig(const char*,HWND parent,const char*){
 }
 static reaper_csurf_reg_t g_registration={"REANUAGE","ReaNuage - Dual QCon + Artist Transport",createSurface,showSurfaceConfig};
 extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_HINSTANCE h,reaper_plugin_info_t* rec){
-  if(!rec){unregisterStationaryAction();closeWindows();g_panStrip.reset();g_meterBackground.reset();g_blueKnob.reset();g_panGraphBackground.reset();g_panDot.reset();if(g_gdiplusToken){Gdiplus::GdiplusShutdown(g_gdiplusToken);g_gdiplusToken=0;}g_host=nullptr;return 0;}
+  if(!rec){unregisterSurfaceKeyboard();unregisterStationaryAction();closeWindows();g_panStrip.reset();g_meterBackground.reset();g_blueKnob.reset();g_panGraphBackground.reset();g_panDot.reset();if(g_gdiplusToken){Gdiplus::GdiplusShutdown(g_gdiplusToken);g_gdiplusToken=0;}g_host=nullptr;return 0;}
   if(rec->caller_version!=REAPER_PLUGIN_VERSION)return 0;
   g_dll=(HINSTANCE)h;g_host=rec;
   Gdiplus::GdiplusStartupInput gdiplusInput;
@@ -6060,5 +6080,6 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
   if(!apiCountTracks||!apiGetTrack||!apiGetVal||!apiGetTrackName) return 0;
   if(!rec->Register("csurf",&g_registration))return 0;
   registerStationaryAction();
+  registerSurfaceKeyboard();
   return 1;
 }
