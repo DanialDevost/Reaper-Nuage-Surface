@@ -9,11 +9,16 @@ struct State {
   std::map<int,DWORD> gestures;
 };
 static State units[2];
+static int sharedOwner=-1;
 static HWND (*floating)(MediaTrack*,int)=nullptr;
 static bool (*endEdit)(MediaTrack*,int,int)=nullptr;
 static bool (*getIdent)(MediaTrack*,int,int,char*,int)=nullptr;
 static int (*fromIdent)(MediaTrack*,int,const char*)=nullptr;
 static bool active(int u){return u>=0&&u<2&&units[u].track;}
+// Hardware belonging to an active editor controls that editor. Shared
+// Master/Transport buttons (and an idle fader bank) target the last used editor.
+static int target(int source){if(active(source))return source;if(active(sharedOwner))return sharedOwner;return active(0)?0:active(1)?1:-1;}
+static void choose(int u){if(active(u)){sharedOwner=u;redrawNuageRacks();}}
 static int resolve(int u){
   if(!active(u))return -1;
   auto& s=units[u];
@@ -84,7 +89,7 @@ static void close(int u,bool hide=true){
   if(mapWindow&&mapUnit==u)DestroyWindow(mapWindow);
   finish(u);int fx=resolve(u);
   if(hide&&fx>=0&&apiFXShow)apiFXShow(units[u].track,fx,2);
-  units[u]=State{};redrawNuageRacks();
+  units[u]=State{};if(sharedOwner==u)sharedOwner=target(-1);redrawNuageRacks();
 }
 static void open(int u,MediaTrack* t,int fx){
   if(u<0||u>=2||!routeValid(t)||fx<0||!apiFXGUID||!apiFXShow||!floating||!apiFXNumParams)return;
@@ -93,7 +98,7 @@ static void open(int u,MediaTrack* t,int fx){
   int other=1-u;if(resolve(other)==fx&&units[other].track==t)close(other,false);
   close(u);
   auto& s=units[u];s.track=t;s.project=wheelProject();s.trackGuid=focusGuid(t);s.guid=guid;s.key=identity(t,fx);
-  loadMap(u,fx);s.opened=GetTickCount();apiFXShow(t,fx,3);redrawNuageRacks();
+  loadMap(u,fx);sharedOwner=u;s.opened=GetTickCount();apiFXShow(t,fx,3);redrawNuageRacks();
 }
 static void service(){
   DWORD now=GetTickCount();
@@ -117,7 +122,7 @@ static void service(){
 }
 static int count(int u){return active(u)?(int)units[u].pages.size():0;}
 static int current(int u){return active(u)?units[u].page:0;}
-static void setPage(int u,int p){if(!active(u)||p<0||p>=count(u))return;finish(u);units[u].page=p;redrawNuageRacks();}
+static void setPage(int u,int p){if(!active(u)||p<0||p>=count(u))return;sharedOwner=u;finish(u);units[u].page=p;redrawNuageRacks();}
 static int index(int u,int k,int fx){auto& s=units[u];return k>=0&&k<8&&s.page>=0&&s.page<count(u)?param(u,fx,s.pages[s.page][k]):-1;}
 static Param read(int u,int k){
   int fx=resolve(u);if(fx<0)return {"","--",0};
@@ -134,6 +139,7 @@ static bool isToggle(int u,int k){
 }
 static void turn(int u,int k,int ticks,bool press=false){
   int fx=resolve(u);if(fx<0||!apiFXSetNormalized||!apiFXNormalized)return;
+  sharedOwner=u;
   auto& s=units[u];int p=index(u,k,fx);if(p<0)return;
   double step;bool toggle;steps(u,fx,p,step,toggle);
   const double old=apiFXNormalized(s.track,fx,p);double next=old;
@@ -198,6 +204,7 @@ static LRESULT CALLBACK editorProc(HWND w,UINT msg,WPARAM wp,LPARAM lp){
 }
 static void editor(int u){
   if(resolve(u)<0)return;
+  sharedOwner=u;
   if(mapWindow)DestroyWindow(mapWindow);
   mapUnit=u;draft=units[u].pages;mapPage=current(u);
   WNDCLASSA wc{};wc.hInstance=g_dll;wc.lpfnWndProc=editorProc;wc.lpszClassName="ReaNuagePluginMap";wc.hCursor=LoadCursor(nullptr,IDC_ARROW);wc.hbrBackground=(HBRUSH)(COLOR_BTNFACE+1);RegisterClassA(&wc);
