@@ -445,8 +445,56 @@ static TrackFX_GetNamedConfigParm_t apiFXNamedConfig{};
 static TrackFX_GetIOSize_t apiFXIOSize{};
 static SetTrackSelected_t apiSetTrackSelected{};
 static TrackFX_GetParamName_t apiFXName{};
+static TrackFX_GetParamNormalized_t nativeFXNormalized{};
+static TrackFX_GetFormattedParamValue_t nativeFXFormatted{};
 static TrackFX_GetParamNormalized_t apiFXNormalized{};
 static TrackFX_GetFormattedParamValue_t apiFXFormatted{};
+static TrackEnvelope* (*fxReadEnvelope)(MediaTrack*,int,int,bool)=nullptr;
+static int (*fxEnvelopeUIState)(TrackEnvelope*)=nullptr;
+static int (*fxEnvelopeEvaluate)(TrackEnvelope*,double,double,int,double*,double*,double*,double*)=nullptr;
+static double (*fxPlayPosition)()=nullptr;
+static double (*fxCursorPosition)()=nullptr;
+static int (*fxPlayState)()=nullptr;
+static bool (*fxFormatNormalized)(MediaTrack*,int,int,double,char*,int)=nullptr;
+static int (*fxEnvelopeScale)(TrackEnvelope*)=nullptr;
+static double (*fxScaleFromEnvelope)(int,double)=nullptr;
+static bool (*fxEnvelopeString)(TrackEnvelope*,const char*,char*,bool)=nullptr;
+static int (*fxGlobalMode)()=nullptr;
+static double (*fxNativeRaw)(MediaTrack*,int,int,double*,double*)=nullptr;
+static bool fxAutomationValue(MediaTrack* tr,int fx,int param,double& value){
+ if(!tr||fx<0||param<0||!fxReadEnvelope||!fxEnvelopeUIState||!fxEnvelopeEvaluate||!fxPlayState)return false;
+ if(fxGlobalMode&&fxGlobalMode()==5)return false;
+ TrackEnvelope* env=fxReadEnvelope(tr,fx,param,false);if(!env)return false;
+ const int state=fxEnvelopeUIState(env);
+ // Live write/preview and modulation are better represented by the actual
+ // plugin parameter. Evaluate only when REAPER reports envelope readback.
+ if(!(state&1)||(state&2))return false;
+ if(fxEnvelopeString){char active[16]{};if(fxEnvelopeString(env,"ACTIVE",active,false)&&active[0]=='0')return false;}
+ const int playing=fxPlayState();double time=0.;
+ if(playing&1){if(!fxPlayPosition)return false;time=fxPlayPosition();}
+ else {if(!fxCursorPosition)return false;time=fxCursorPosition();}
+ double raw=0.;fxEnvelopeEvaluate(env,time,0.,0,&raw,nullptr,nullptr,nullptr);
+ if(fxEnvelopeScale&&fxScaleFromEnvelope)raw=fxScaleFromEnvelope(fxEnvelopeScale(env),raw);
+ // VST parameters use normalized bounds. For native parameters with
+ // non-unit ranges, convert their envelope-domain value to normalized.
+ double lo=0.,hi=1.;if(fxNativeRaw)fxNativeRaw(tr,fx,param,&lo,&hi);
+ if(!std::isfinite(raw)||!std::isfinite(lo)||!std::isfinite(hi)||hi<=lo)return false;
+ value=std::clamp((raw-lo)/(hi-lo),0.,1.);return true;
+}
+static double effectiveFXNormalized(MediaTrack* tr,int fx,int p){
+ double v=0.;if(fxAutomationValue(tr,fx,p,v))return v;
+ return nativeFXNormalized?nativeFXNormalized(tr,fx,p):0.;
+}
+static bool effectiveFXFormatted(MediaTrack* tr,int fx,int p,char* buf,int size){
+ double v=0.;if(fxFormatNormalized&&fxAutomationValue(tr,fx,p,v)&&fxFormatNormalized(tr,fx,p,v,buf,size))return true;
+ return nativeFXFormatted&&nativeFXFormatted(tr,fx,p,buf,size);
+}
+static double effectiveFXRaw(MediaTrack* tr,int fx,int p,double* lo,double* hi){
+ double mn=0.,mx=1.;double raw=fxNativeRaw?fxNativeRaw(tr,fx,p,&mn,&mx):0.;
+ if(lo)*lo=mn;if(hi)*hi=mx;
+ double v=0.;if(fxAutomationValue(tr,fx,p,v))return mn+v*(mx-mn);
+ return raw;
+}
 
 // Each QCon has an independent MCU MIDI input and output port.
 using GetNumMIDIInputs_t = int (*)();
@@ -6543,7 +6591,8 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
   apiSetVal=(SetMediaTrackInfo_Value_t)load("SetMediaTrackInfo_Value");
   apiFXSetNormalized=(TrackFX_SetParamNormalized_t)load("TrackFX_SetParamNormalized");
   apiAudioDeviceInfo=(GetAudioDeviceInfo_t)load("GetAudioDeviceInfo");
-  apiFXParam=(TrackFX_GetParam_t)load("TrackFX_GetParam");
+  fxNativeRaw=(decltype(fxNativeRaw))load("TrackFX_GetParam");
+  apiFXParam=fxNativeRaw?effectiveFXRaw:nullptr;
   apiFXSteps=(TrackFX_GetParameterStepSizes_t)load("TrackFX_GetParameterStepSizes");
   apiPlay=(CSurf_OnPlay_t)load("CSurf_OnPlay");
   apiStop=(CSurf_OnStop_t)load("CSurf_OnStop");
@@ -6603,8 +6652,21 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
   apiSetTrackSelected=(SetTrackSelected_t)load("SetTrackSelected");
   apiFXGUID=(GUID*(*)(MediaTrack*,int))load("TrackFX_GetFXGUID");
   apiFXName=(TrackFX_GetParamName_t)load("TrackFX_GetParamName");
-  apiFXNormalized=(TrackFX_GetParamNormalized_t)load("TrackFX_GetParamNormalized");
-  apiFXFormatted=(TrackFX_GetFormattedParamValue_t)load("TrackFX_GetFormattedParamValue");
+  nativeFXNormalized=(decltype(nativeFXNormalized))load("TrackFX_GetParamNormalized");
+  nativeFXFormatted=(decltype(nativeFXFormatted))load("TrackFX_GetFormattedParamValue");
+  fxReadEnvelope=(decltype(fxReadEnvelope))load("GetFXEnvelope");
+  fxEnvelopeUIState=(decltype(fxEnvelopeUIState))load("GetEnvelopeUIState");
+  fxEnvelopeEvaluate=(decltype(fxEnvelopeEvaluate))load("Envelope_Evaluate");
+  fxPlayPosition=(decltype(fxPlayPosition))load("GetPlayPosition");
+  fxCursorPosition=(decltype(fxCursorPosition))load("GetCursorPosition");
+  fxPlayState=(decltype(fxPlayState))load("GetPlayState");
+  fxFormatNormalized=(decltype(fxFormatNormalized))load("TrackFX_FormatParamValueNormalized");
+  fxEnvelopeScale=(decltype(fxEnvelopeScale))load("GetEnvelopeScalingMode");
+  fxScaleFromEnvelope=(decltype(fxScaleFromEnvelope))load("ScaleFromEnvelopeMode");
+  fxEnvelopeString=(decltype(fxEnvelopeString))load("GetSetEnvelopeInfo_String");
+  fxGlobalMode=(decltype(fxGlobalMode))load("GetGlobalAutomationOverride");
+  apiFXNormalized=nativeFXNormalized?effectiveFXNormalized:nullptr;
+  apiFXFormatted=nativeFXFormatted?effectiveFXFormatted:nullptr;
   if(!apiCountTracks||!apiGetTrack||!apiGetVal||!apiGetTrackName) return 0;
   if(!rec->Register("csurf",&g_registration))return 0;
   registerStationaryAction();
