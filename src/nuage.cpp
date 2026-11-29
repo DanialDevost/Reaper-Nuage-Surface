@@ -5127,7 +5127,7 @@ class ILP2Surface final:public IReaperControlSurface{
   Unit units[2];
   midi_Input* transportInput=nullptr;
   midi_Output* transportOutput=nullptr;
-  int transportLEDs[5+ExtraCount]{-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
+  int transportLEDs[6+ExtraCount]{-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
   int transportKnobsetLED[18]{-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
   DWORD lastFeedbackTick=0;
   SelectionIdentity lastSelectPress;
@@ -5143,7 +5143,7 @@ class ILP2Surface final:public IReaperControlSurface{
   unsigned jogZoomPressRevision=0,jogSeenRevision=0;
   DWORD jogZoomDownAt=0;
   static constexpr DWORD JogZoomHoldMs=300;
-  static constexpr int MCUZoomNote=0x64;
+  static constexpr int MCUZoomNote=0x64,MCUScrubNote=0x65;
   // The Artist Transport supplies direction but not acceleration in MCU mode.
   struct JogTick {int delta;int offset;};
   double lastJogTime=-1.0,jogInterval=80.0,lastJogBatch=-1.0;
@@ -5528,11 +5528,23 @@ class ILP2Surface final:public IReaperControlSurface{
     transportLight(3,0x5F,(state&4)!=0);
     transportLight(4,MCUZoomNote,g_wheelMode==WheelMode::Zoom);
     for(int i=0;i<ExtraCount;++i)transportLight(5+i,extraTransportNotes[i],extraTransportOn(i));
+    transportLight(5+ExtraCount,MCUScrubNote,g_wheelMode==WheelMode::Jog);
   }
   void processTransport(const MIDI_event_t* event){
     if(!event||event->size<3)return;
     const unsigned char* msg=event->midi_message;
     const int status=msg[0]&0xF0;
+    if((status==0x90||status==0x80)&&msg[1]==MCUScrubNote){
+      // SCRUB is a direct return to Jog from any wheel editing mode.
+      if(status==0x90&&msg[2]!=0){
+        markAltUsed();
+        setWheelMode(WheelMode::Jog);
+        resetJogAcceleration();
+        transportLight(4,MCUZoomNote,false);
+        transportLight(5+ExtraCount,MCUScrubNote,true);
+      }
+      return;
+    }
     if((status==0x90||status==0x80)&&msg[1]==MCUZoomNote){
       const bool down=status==0x90&&msg[2]!=0;
       if(down&&!jogZoomHeld){
