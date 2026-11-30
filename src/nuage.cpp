@@ -2858,17 +2858,18 @@ static bool nuageEQGlobalOn(MediaTrack* tr,int fx){
 static Param getInlineEQ(MediaTrack* tr){
   return nuageEQRead(tr,channelStripFX(tr),g_eqPage,isAltHeld());
 }
+static bool qFXWrite(MediaTrack* tr,int fx,int p,double value,bool absolute=false);
 static void changeInlineEQ(MediaTrack* tr,int ticks){
   const int fx=channelStripFX(tr);const bool freq=isAltHeld();
   const int p=nuageEQParam(tr,fx,g_eqPage,freq?"Frequency":"Gain");
   if(p<0||!apiFXNormalized||!apiFXSetNormalized)return;
   const double v=clamp01(apiFXNormalized(tr,fx,p));
-  apiFXSetNormalized(tr,fx,p,clamp01(v+ticks*(freq?.005:0.5/48.0)));
+  qFXWrite(tr,fx,p,clamp01(v+ticks*(freq?.005:0.5/48.0)));
 }
 static void pressInlineEQ(MediaTrack* tr){
   const int fx=channelStripFX(tr),p=nuageEQParam(tr,fx,g_eqPage,"Enabled");
   if(p<0||!apiFXNormalized||!apiFXSetNormalized)return;
-  apiFXSetNormalized(tr,fx,p,nuageEQBandOn(tr,fx,g_eqPage)?0.:1.);
+  qFXWrite(tr,fx,p,nuageEQBandOn(tr,fx,g_eqPage)?0.:1.,true);
 }
 static Param preRead(MediaTrack* tr,int fx,int index){
   const auto& spec=preSpecs[index];
@@ -2906,16 +2907,16 @@ static void changeInlinePre(MediaTrack* tr,int ticks){
   const double v=clamp01(apiFXNormalized(tr,fx,p));
   if(index==2||index==3){
     const int next=std::clamp((int)std::lround(v*4)+ticks,0,4);
-    apiFXSetNormalized(tr,fx,p,next/4.0);
-  }else if(index==4)apiFXSetNormalized(tr,fx,p,clamp01(v+ticks*(0.5/48.0)));
-  else apiFXSetNormalized(tr,fx,p,clamp01(v+ticks*.005));
+    qFXWrite(tr,fx,p,next/4.0);
+  }else if(index==4)qFXWrite(tr,fx,p,clamp01(v+ticks*(0.5/48.0)));
+  else qFXWrite(tr,fx,p,clamp01(v+ticks*.005));
 }
 static void pressInlineFilter(MediaTrack* tr){
   const int fx=channelStripFX(tr),index=preIndex();
   if(fx<0||!apiFXNormalized||!apiFXSetNormalized)return;
-  if(index==4){const int p=preParam(tr,fx,"Pre Gain");if(p>=0)apiFXSetNormalized(tr,fx,p,.5);return;}
+  if(index==4){const int p=preParam(tr,fx,"Pre Gain");if(p>=0)qFXWrite(tr,fx,p,.5,true);return;}
   const int p=preParam(tr,fx,preSpecs[index].press);
-  if(p>=0)apiFXSetNormalized(tr,fx,p,apiFXNormalized(tr,fx,p)>=.5?0.:1.);
+  if(p>=0)qFXWrite(tr,fx,p,apiFXNormalized(tr,fx,p)>=.5?0.:1.,true);
 }
 // MCU SEND (0x29): six inline pages for 12 native REAPER sends.
 // Pages 1/2 select Aux 1/2, ALT selects Aux 3/4; repeat for 5..12.
@@ -2955,12 +2956,41 @@ static double auxValue(MediaTrack* tr,int index,const char* key,double fallback)
  if(apiSendUIMute&&!strcmp(key,"B_MUTE")){bool mute=false;if(apiSendUIMute(tr,ui,&mute))return mute?1.:0.;}
  return apiSendValue(tr,0,index,key);
 }
-static bool editSendUI(MediaTrack* tr,int send,bool pan,double value){
+static MediaTrack* nuageSendDest(MediaTrack* tr,int send);
+struct QSendPeer{MediaTrack* track;int send;double before;};
+static std::vector<QSendPeer> qSendPeers(MediaTrack* tr,int logical,int send,const char* key){
+  std::vector<QSendPeer> out;
+  if(!qLinkActive(tr))return out;
+  auto* dest=nuageSendDest(tr,send);
+  if(!routeValid(dest))return out;
+  for(auto* t:qStructuralTargets(tr)){
+    if(!routeValid(t))continue;
+    const int s=nuageRouteSend(t,logical);
+    if(auxSendValid(t,s)&&nuageSendDest(t,s)==dest)out.push_back({t,s,auxValue(t,s,key,0.)});
+  }
+  return out;
+}
+static bool editSendUI(MediaTrack* tr,int logical,int send,bool pan,double value){
  if(!auxSendValid(tr,send))return false;
  auto setter=pan?apiSendUIPan:apiSendUIVol;
- // Each encoder step is an instantaneous UI edit. Do not silently fall
- // back to raw property writes if the automation-aware API is unavailable.
- return setter&&setter(tr,sendUIIndex(tr,send),value,-1);
+ if(!setter)return false;
+ const char* key=pan?"D_PAN":"D_VOL";
+ const double before=auxValue(tr,send,key,0.);
+ const auto peers=qSendPeers(tr,logical,send,key);
+ // Preserve the automation-aware setter for both source and targets.
+ if(!setter(tr,sendUIIndex(tr,send),value,-1))return false;
+ auto db=[](double v){return v<=0.?-90.:std::clamp(20.*std::log10(v),-90.,12.);};
+ for(const auto& x:peers){
+   double next=value;
+   if(!g_qAbs){
+     if(pan)next=std::clamp(x.before+value-before,-1.,1.);
+     else{const double d=std::clamp(db(x.before)+db(value)-db(before),-90.,12.);
+       next=d<=-90.?0.:std::pow(10.,d/20.);}
+   }
+   if(std::abs(auxValue(x.track,x.send,key,0.)-next)>1e-9)
+     setter(x.track,sendUIIndex(x.track,x.send),next,-1);
+ }
+ return true;
 }
 static std::string auxLevelText(MediaTrack* tr,int send){
   if(!auxSendValid(tr,send))return "-- dB";
@@ -2997,12 +3027,12 @@ static void changeAuxEncoder(MediaTrack* tr,int ticks){
   if(!ticks||!auxSendValid(tr,send)||!apiSetSendValue)return;
   if(isAltHeld()){
     const double pan=auxValue(tr,send,"D_PAN",0.);
-    editSendUI(tr,send,true,std::clamp(pan+ticks*0.02,-1.0,1.0));
+    editSendUI(tr,auxSendIndex(),send,true,std::clamp(pan+ticks*0.02,-1.0,1.0));
   }else{
     const double vol=std::max(0.0,auxValue(tr,send,"D_VOL",1.0));
     const double db=vol<=0?-90.0:20.0*std::log10(vol);
     const double next=std::clamp(db+ticks*0.5,-90.0,12.0);
-    editSendUI(tr,send,false,
+    editSendUI(tr,auxSendIndex(),send,false,
       next<=-90.0?0.0:std::pow(10.0,next/20.0));
   }
 }
@@ -3022,13 +3052,17 @@ static void sendSetNormalized(MediaTrack* tr,int logical,bool pan,double v){
   const int send=nuageRouteSend(tr,logical);
   if(!auxSendValid(tr,send)||!apiSetSendValue)return;
   v=clamp01(v);
-  editSendUI(tr,send,pan,pan?v*2-1:v<=0?0.:std::pow(10.,(-90+102*v)/20.));
+  editSendUI(tr,logical,send,pan,pan?v*2-1:v<=0?0.:std::pow(10.,(-90+102*v)/20.));
 }
 static void toggleSendPre(MediaTrack* tr,int logical){
   const int send=nuageRouteSend(tr,logical);
   if(!auxSendValid(tr,send)||!apiSetSendValue)return;
   if(apiUndoBegin&&apiUndoEnd)apiUndoBegin(nullptr);
-  apiSetSendValue(tr,0,send,"I_SENDMODE",auxValue(tr,send,"I_SENDMODE",0)==0?2:0);
+  const auto peers=qSendPeers(tr,logical,send,"I_SENDMODE");
+  const double next=auxValue(tr,send,"I_SENDMODE",0)==0?2:0;
+  if(apiSetSendValue(tr,0,send,"I_SENDMODE",next))
+    for(const auto& x:peers)if(auxValue(x.track,x.send,"I_SENDMODE",0)!=next)
+      apiSetSendValue(x.track,0,x.send,"I_SENDMODE",next);
   if(apiUndoBegin&&apiUndoEnd)apiUndoEnd(nullptr,"ReaNuage send mode",-1);
   redrawNuageRacks();
 }
@@ -3060,11 +3094,11 @@ static Param stripRead(MediaTrack* tr,int fx,int page,bool alt){
 static Param getInlineStrip(MediaTrack* tr){return stripRead(tr,channelStripFX(tr),g_stripPage,isAltHeld());}
 static void changeInlineStrip(MediaTrack* tr,int ticks){
   const int fx=channelStripFX(tr),p=preParam(tr,fx,stripSpecs[g_stripPage].names[isAltHeld()?1:0]);
-  if(p>=0&&apiFXNormalized&&apiFXSetNormalized)apiFXSetNormalized(tr,fx,p,clamp01(apiFXNormalized(tr,fx,p)+ticks*.005));
+  if(p>=0&&apiFXNormalized&&apiFXSetNormalized)qFXWrite(tr,fx,p,clamp01(apiFXNormalized(tr,fx,p)+ticks*.005));
 }
 static void toggleStrip(MediaTrack* tr,int page){
   const int fx=channelStripFX(tr),p=preParam(tr,fx,stripSpecs[page].enabled);
-  if(p>=0&&apiFXNormalized&&apiFXSetNormalized)apiFXSetNormalized(tr,fx,p,stripOn(tr,fx,page)?0.:1.);
+  if(p>=0&&apiFXNormalized&&apiFXSetNormalized)qFXWrite(tr,fx,p,stripOn(tr,fx,page)?0.:1.,true);
 }
 // Nuage v0.1: theme-driven GDI renderer, no external artwork.
 static COLORREF themeColor(const char* key,COLORREF fallback){
@@ -3337,11 +3371,12 @@ static std::string insertName(MediaTrack* tr,int fx){
   const auto colon=name.find(": ");if(colon!=std::string::npos&&colon<8)name.erase(0,colon+2);
   return name;
 }
+static void qFXEnable(MediaTrack* tr,int fx,bool enabled);
 static void toggleInsert(MediaTrack* tr,int slot){
   const int fx=insertFX(tr,slot);
   if(fx<0||!apiFXGetEnabled||!apiFXSetEnabled)return;
   if(apiUndoBegin&&apiUndoEnd)apiUndoBegin(nullptr);
-  apiFXSetEnabled(tr,fx,!apiFXGetEnabled(tr,fx));
+  qFXEnable(tr,fx,!apiFXGetEnabled(tr,fx));
   if(apiUndoBegin&&apiUndoEnd)apiUndoEnd(nullptr,"ReaNuage insert bypass",-1);
   redrawNuageRacks();
 }
@@ -3444,6 +3479,94 @@ static std::string insertIdentity(MediaTrack* tr,int fx){
   if(apiFXNamedConfig&&apiFXNamedConfig(tr,fx,"fx_ident",b,sizeof(b))&&b[0])return std::string("id:")+b;
   b[0]=0;
   return apiFXGetName&&apiFXGetName(tr,fx,b,sizeof(b))&&b[0]?std::string("name:")+b:std::string{};
+}
+// Never link surround panners, including edits via the universal FX editor.
+static bool qExcludedFX(MediaTrack* tr,int fx){
+  if(fx<0||fx==surroundPanFX(tr))return true;
+  return lowerParam(insertIdentity(tr,fx)).find("reasurroundpan")!=std::string::npos||
+         lowerParam(insertName(tr,fx)).find("reasurroundpan")!=std::string::npos;
+}
+static int qMatchingFX(MediaTrack* source,int fx,MediaTrack* target,const std::string& identity){
+  if(identity.empty()||!routeValid(target))return -1;
+  const int peer=fx==channelStripFX(source)?channelStripFX(target):insertFX(target,insertSlot(source,fx));
+  return peer>=0&&!qExcludedFX(target,peer)&&insertIdentity(target,peer)==identity?peer:-1;
+}
+static int qMatchingParam(MediaTrack* tr,int fx,const PluginEdit::Slot& slot){
+  if(!apiFXNumParams)return -1;
+  const int n=apiFXNumParams(tr,fx);
+  if(!slot.ident.empty()&&PluginEdit::fromIdent){
+    const int p=PluginEdit::fromIdent(tr,fx,slot.ident.c_str());
+    if(p>=0&&p<n)return p;
+  }
+  if(slot.name.empty())return -1;
+  if(slot.index>=0&&slot.index<n&&PluginEdit::describe(tr,fx,slot.index).name==slot.name)return slot.index;
+  int match=-1;
+  for(int p=0;p<n;++p)if(PluginEdit::describe(tr,fx,p).name==slot.name){if(match>=0)return -1;match=p;}
+  return match;
+}
+struct QFXGesture {SelectionIdentity track;GUID fx{};int param=-1;DWORD touched=0;ReaProject* project=nullptr;};
+static std::vector<QFXGesture> g_qFXGestures;
+static void qFXGestureTouch(MediaTrack* tr,int fx,int p){
+  if(!PluginEdit::endEdit||!apiFXGUID)return;
+  const GUID* id=apiFXGUID(tr,fx);if(!id)return;
+  for(auto& g:g_qFXGestures)if(g.track.track==tr&&g.param==p&&!std::memcmp(&g.fx,id,sizeof(GUID))&&g.project==wheelProject()){
+    g.touched=GetTickCount();return;
+  }
+  QFXGesture g;g.track.set(tr);g.fx=*id;g.param=p;g.touched=GetTickCount();g.project=wheelProject();g_qFXGestures.push_back(std::move(g));
+}
+static void qFXGestureService(bool all=false){
+  const DWORD now=GetTickCount();
+  for(auto it=g_qFXGestures.begin();it!=g_qFXGestures.end();){
+    if(it->project!=wheelProject()||all||now-it->touched>=250){
+      if(it->project==wheelProject()&&PluginEdit::endEdit&&apiFXGUID&&apiFXCount){
+        if(auto* t=it->track.get())for(int fx=0;fx<apiFXCount(t);++fx){
+          const GUID* id=apiFXGUID(t,fx);
+          if(id&&!std::memcmp(id,&it->fx,sizeof(GUID))){
+            if(apiFXNumParams&&it->param<apiFXNumParams(t,fx))PluginEdit::endEdit(t,fx,it->param);
+            break;
+          }
+        }
+      }
+      it=g_qFXGestures.erase(it);
+    }else ++it;
+  }
+}
+static bool qFXWrite(MediaTrack* tr,int fx,int p,double value,bool absolute){
+  if(!routeValid(tr)||fx<0||p<0||!apiFXSetNormalized||!apiFXNormalized)return false;
+  value=clamp01(value);
+  if(!qLinkActive(tr)||qExcludedFX(tr,fx))return apiFXSetNormalized(tr,fx,p,value);
+  const auto identity=insertIdentity(tr,fx);
+  const auto param=PluginEdit::describe(tr,fx,p);
+  const double before=apiFXNormalized(tr,fx,p);
+  double step=0,smallStep=0,largeStep=0;bool toggle=false;
+  if(apiFXSteps)apiFXSteps(tr,fx,p,&step,&smallStep,&largeStep,&toggle);
+  struct Peer{MediaTrack* track;int fx,param;double before;};
+  std::vector<Peer> peers;
+  for(auto* t:qStructuralTargets(tr)){
+    const int peer=qMatchingFX(tr,fx,t,identity);
+    if(peer<0)continue;
+    const int k=qMatchingParam(t,peer,param);
+    if(k>=0)peers.push_back({t,peer,k,apiFXNormalized(t,peer,k)});
+  }
+  if(!apiFXSetNormalized(tr,fx,p,value))return false;
+  for(const auto& x:peers){
+    double next=g_qAbs||absolute||toggle?value:clamp01(x.before+value-before);
+    if(std::abs(apiFXNormalized(x.track,x.fx,x.param)-next)>1e-9&&apiFXSetNormalized(x.track,x.fx,x.param,next))
+      qFXGestureTouch(x.track,x.fx,x.param);
+  }
+  return true;
+}
+static void qFXEnable(MediaTrack* tr,int fx,bool enabled){
+  if(!apiFXSetEnabled)return;
+  if(!qLinkActive(tr)||qExcludedFX(tr,fx)){apiFXSetEnabled(tr,fx,enabled);return;}
+  const auto identity=insertIdentity(tr,fx);
+  std::vector<std::pair<MediaTrack*,int>> peers;
+  for(auto* t:qStructuralTargets(tr)){
+    const int peer=qMatchingFX(tr,fx,t,identity);
+    if(peer>=0)peers.emplace_back(t,peer);
+  }
+  apiFXSetEnabled(tr,fx,enabled);
+  for(const auto& x:peers)if(!apiFXGetEnabled||apiFXGetEnabled(x.first,x.second)!=enabled)apiFXSetEnabled(x.first,x.second,enabled);
 }
 static void qStructuralNotice(const char* operation,int done,int skipped){
   if(!skipped)return;
@@ -3678,7 +3801,11 @@ static void toggleRouteMute(MediaTrack* tr,int slot){
   const int send=nuageRouteSend(tr,slot);
   if(!auxSendValid(tr,send)||!apiToggleSendUIMute)return;
   if(apiUndoBegin&&apiUndoEnd)apiUndoBegin(nullptr);
-  apiToggleSendUIMute(tr,sendUIIndex(tr,send));
+  const auto peers=qSendPeers(tr,slot,send,"B_MUTE");
+  const bool next=auxValue(tr,send,"B_MUTE",0)<.5;
+  if(apiToggleSendUIMute(tr,sendUIIndex(tr,send)))
+    for(const auto& x:peers)if((auxValue(x.track,x.send,"B_MUTE",0)>=.5)!=next)
+      apiToggleSendUIMute(x.track,sendUIIndex(x.track,x.send));
   if(apiUndoBegin&&apiUndoEnd)apiUndoEnd(nullptr,"ReaNuage output mute",-1);
   redrawNuageRacks();
 }
@@ -3894,7 +4021,7 @@ static bool beginEQSlider(HWND hwnd,int panel,int px,int py,int width,int height
   if(px>=r.enableX&&px<r.enableX+r.enableW){
     const int p=nuageEQParam(tr,fx,band,"Enabled");
     if(p>=0){if(apiUndoBegin&&apiUndoEnd)apiUndoBegin(nullptr);
-      apiFXSetNormalized(tr,fx,p,nuageEQBandOn(tr,fx,band)?0.:1.);
+      qFXWrite(tr,fx,p,nuageEQBandOn(tr,fx,band)?0.:1.,true);
       if(apiUndoBegin&&apiUndoEnd)apiUndoEnd(nullptr,"ReaNuage EQ band",-1);}
     redrawNuageRacks();return true;
   }
@@ -3915,7 +4042,7 @@ static void updateEQDrag(int px){
   const double span=(GetKeyState(VK_SHIFT)&0x8000)?800.:160.;
   const double v=clamp01(g_eqDrag.start+(px-g_eqDrag.x)/span);
   if(sendMode)sendSetNormalized(g_eqDrag.track,logicalRouteSlot(g_eqDrag.rack,g_eqDrag.band),g_eqDrag.freq,v);
-  else apiFXSetNormalized(g_eqDrag.track,g_eqDrag.fx,p,v);
+  else qFXWrite(g_eqDrag.track,g_eqDrag.fx,p,v);
   redrawNuageRacks();
 }
 struct SendRow {int muteX,preX,nameX,nameW,levelX,levelW;};
@@ -4213,7 +4340,7 @@ static void setFlipNorm(const FlipBinding& b,double n){
   if(b.param>=0){
     if(b.dir<0)n=1.-n;
     if(b.steps>1)n=std::round(n*(b.steps-1))/(b.steps-1);
-    apiFXSetNormalized(b.track,b.fx,b.param,n);
+    qFXWrite(b.track,b.fx,b.param,n,b.steps==2);
   }else sendSetNormalized(b.track,b.slot,b.pan,n);
 }
 static void turnFocus(int panel,int strip,int ticks){
@@ -4224,7 +4351,7 @@ static void turnFocus(int panel,int strip,int ticks){
     double v=clamp01(apiFXNormalized(tr,c.fx,c.param));
     if(c.steps>1)v=std::clamp((int)std::lround(v*(c.steps-1))+ticks*c.dir,0,c.steps-1)/(double)(c.steps-1);
     else v=clamp01(v+ticks*c.dir*(isShiftHeld()?.001:.005));
-    apiFXSetNormalized(tr,c.fx,c.param,v);
+    qFXWrite(tr,c.fx,c.param,v);
   }else if(c.kind==FocusSend){
     const int logical=logicalRouteSlot(c.rack,c.slot);
     const auto p=sendRead(tr,logical,c.pan);if(p.value!="--")sendSetNormalized(tr,logical,c.pan,clamp01(p.norm+ticks*(c.pan?.01:.5/102.)));
@@ -4244,7 +4371,7 @@ static void pressFocus(int panel,int strip){
   else if(c.kind==FocusPan&&c.slot==3)openPanOutputMenu(panel,strip);
   else if(c.kind==FocusPan&&c.slot==17)stepPanParameter(tr,c.fx,8,1,1);
   else if((c.kind==FocusFX||c.kind==FocusPan)&&c.toggle>=0&&apiFXNormalized&&apiFXSetNormalized)
-    apiFXSetNormalized(tr,c.fx,c.toggle,apiFXNormalized(tr,c.fx,c.toggle)>=.5?0.:1.);
+    qFXWrite(tr,c.fx,c.toggle,apiFXNormalized(tr,c.fx,c.toggle)>=.5?0.:1.,true);
   else if(c.kind==FocusSend){
     const int logical=logicalRouteSlot(c.rack,c.slot);
     if(isShiftHeld())toggleSendPre(tr,logical);
@@ -5414,7 +5541,8 @@ static void write(const Binding& b,double n){
  if(b.steps>1)n=std::round(n*(b.steps-1))/(b.steps-1);
  if(b.kind==BPanInput){int i=(int)std::lround(n*64);setPanConfig(b.track,b.fx,false,i==0?1:2*i);}
  else if(b.kind==BPanLFE){const double delta=n-norm(b);for(int p:panLFEParams(b.track,b.fx))apiFXSetNormalized(b.track,b.fx,p,clamp01(apiFXNormalized(b.track,b.fx,p)+delta));}
- else if(b.kind==BFX||b.kind==BCR)apiFXSetNormalized(b.track,b.fx,b.param,n);
+ else if(b.kind==BFX)qFXWrite(b.track,b.fx,b.param,n,b.sw||b.steps==2);
+ else if(b.kind==BCR)apiFXSetNormalized(b.track,b.fx,b.param,n);
  else if(b.kind==BSend)sendSetNormalized(b.track,b.logical,b.pan,n);
  else if(b.kind==BVolume&&apiVolumeChange)qVolume(b.track,n<=0?0.:std::pow(10.,(-90.+102.*n)/20.),false);
  else if(b.kind==BPan&&apiPanChange)qPan(b.track,n*2.-1.,false);
@@ -7177,6 +7305,7 @@ public:
     MasterMFD::open();
   }
   ~ILP2Surface() override{
+    qFXGestureService(true);
     for(int u=0;u<2;++u)PluginEdit::close(u,true);
     finishWheelUndo();finishWheelRange();
     g_surfaceControl=nullptr;g_surfaceControlContext=nullptr;g_channelAgent=0;g_agentVisibility.clear();
@@ -7233,7 +7362,7 @@ public:
   }
   void Run() override{
     reportPerf();PerfScope total(PerfRun);
-    PluginEdit::service();
+    PluginEdit::service();qFXGestureService();
     AutomationPanel::servicePreview();
     AutomationPanel::watchJoin();
     if(g_wheelUndoProject&&(wheelProject()!=g_wheelUndoProject||!stoppedForJog()||
