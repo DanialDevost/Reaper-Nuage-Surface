@@ -1110,6 +1110,7 @@ static void qAuto(MediaTrack* t,int v){
 }
 
 static int g_midiPorts[6]{-1,-1,-1,-1,-1,-1}; // QCon 1, QCon 2, Artist Transport (in/out)
+static bool g_bankFollowsSelection=false;
 static std::string midiSettingsPath(){
   char path[MAX_PATH]{};
   GetModuleFileNameA(g_dll,path,MAX_PATH);
@@ -1157,6 +1158,7 @@ static void reportPerf(bool force=false){
 }
 static void readMidiSettings(){
   const std::string path=midiSettingsPath();
+  g_bankFollowsSelection=GetPrivateProfileIntA("Navigation","BankFollowsSelection",0,path.c_str())!=0;
   for(int i=0;i<6;++i){
     const std::string key="Port"+std::to_string(i);
     g_midiPorts[i]=GetPrivateProfileIntA("MIDI",key.c_str(),-1,path.c_str());
@@ -2072,7 +2074,8 @@ struct SelectionIdentity {
   void set(MediaTrack* t){track=routeValid(t)?t:nullptr;guid=track?focusGuid(track):std::string{};}
   MediaTrack* get()const{return routeValid(track)&&(guid.empty()||focusGuid(track)==guid)?track:nullptr;}
 };
-static SelectionIdentity g_selectionAnchor,g_primarySelection;
+static SelectionIdentity g_selectionAnchor,g_primarySelection,g_pendingSelectionBank;
+static void requestSelectionBank(MediaTrack* tr){if(g_bankFollowsSelection)g_pendingSelectionBank.set(tr);}
 static bool g_surfaceSelectionBusy=false;
 static bool trackIsSelected(MediaTrack* t){return routeValid(t)&&apiGetVal&&apiGetVal(t,"I_SELECTED")>.5;}
 static int mixerSelectionIndex(MediaTrack* t){
@@ -2121,7 +2124,12 @@ static void reconcileChannelSettings(){
   PerfScope perf(PerfSelection);
   MediaTrack* tr=channelSettingsSelection();
   const int owner=focusOwnerFor(tr);
-  if(owner<0){closeChannelSettings();return;}
+  if(owner<0){
+    // Do not close Channel Settings before a deferred selection bank has
+    // had a chance to bring its new channel onto either unit.
+    if(g_bankFollowsSelection&&tr&&g_pendingSelectionBank.get()==tr)return;
+    closeChannelSettings();return;
+  }
   if(owner==g_focusOwner&&unitFocusTrack(owner)==tr)return;
   const int rack=g_focusOwner>=0?g_unitFocus[g_focusOwner].rack:currentInlineRack();
   const int page=g_focusOwner>=0?g_unitFocus[g_focusOwner].page:0;
@@ -5988,7 +5996,7 @@ static void invoke(int a){
   if(sub==0){
    if(selectionCtrl()&&apiSetTrackSelected)apiSetTrackSelected(t,!trackIsSelected(t));
    else if(apiSetOnlySelected)apiSetOnlySelected(t);
-   if(trackIsSelected(t)){g_primarySelection.set(t);g_selectionAnchor.set(t);}
+   if(trackIsSelected(t)){g_primarySelection.set(t);g_selectionAnchor.set(t);requestSelectionBank(t);}
    reconcileChannelSettings();
   }
   else if(sub==1&&apiMuteChange)qMute(t,apiGetVal(t,"B_MUTE")>.5?0:1);
@@ -6657,6 +6665,8 @@ class ILP2Surface final:public IReaperControlSurface{
     for(HWND w:g_windows)if(w)InvalidateRect(w,nullptr,FALSE);
   }
   void bankBy(int amount){
+    // Explicit banking takes precedence over a queued selection follow.
+    g_pendingSelectionBank.set(nullptr);
     resetSelectDoublePress();
     refreshMixerTracks(true);
     const int count=surfaceTrackCount();
@@ -6670,6 +6680,23 @@ class ILP2Surface final:public IReaperControlSurface{
     if(g_routeMenu.open&&!routeMenuValid())closeRouteMenu();
     sync();
     for(HWND w:g_windows)if(w)InvalidateRect(w,nullptr,FALSE);
+  }
+  bool followTrackSelection(){
+    if(!g_bankFollowsSelection){g_pendingSelectionBank.set(nullptr);return false;}
+    MediaTrack* tr=g_pendingSelectionBank.get();
+    if(!trackIsSelected(tr)){g_pendingSelectionBank.set(nullptr);return false;}
+    // Never move a motor bank out from under a touched fader. Consume the
+    // latest selection only after the MIDI batch has processed releases.
+    for(const auto& u:units)for(bool touched:u.touched)if(touched)return false;
+    refreshMixerTracks(true);
+    const int index=mixerSelectionIndex(tr);
+    g_pendingSelectionBank.set(nullptr);
+    // Hidden tracks are intentionally not revealed; the MCP is authoritative.
+    if(index<0||(index>=g_bank&&index<g_bank+16))return false;
+    const int next=(index/16)*16;
+    finishEQDrag();closeRouteMenu();
+    bankBy(next-g_bank);
+    return true;
   }
   void transportLight(int slot,int note,bool enabled){
     if(!transportOutput)return;
@@ -6925,6 +6952,7 @@ class ILP2Surface final:public IReaperControlSurface{
     if(anchor<0)anchor=target;
     if(g_routeMenu.open)closeRouteMenu();
     // Ignore synchronous host notifications caused by our own batch.
+    g_pendingSelectionBank.set(nullptr);
     g_surfaceSelectionBusy=true;
     auto set=[&](MediaTrack* t,bool on){
       if(!routeValid(t)||trackIsSelected(t)==on)return;
@@ -7117,7 +7145,7 @@ public:
   ILP2Surface(){
     OutputDebugStringA("[ReaNuage] MCU surface constructor\n");
     // Procedural ReaNuage drawing: no external artwork loaded.
-    g_flip=false;g_primarySelection.set(nullptr);g_selectionAnchor.set(nullptr);g_surfaceSelectionBusy=false;
+    g_flip=false;g_primarySelection.set(nullptr);g_selectionAnchor.set(nullptr);g_pendingSelectionBank.set(nullptr);g_surfaceSelectionBusy=false;
     g_keyboardMods=KeyboardModifiers{};updateKeyboardModifiers();
     for(int i=0;i<3;++i)g_ctrlHeld[i]=false;
     readMidiSettings();startPerfLog();g_folderCollapse.clear();
@@ -7142,6 +7170,7 @@ public:
                   g_midiPorts[0],g_midiPorts[1],g_midiPorts[2],g_midiPorts[3],
                   g_midiPorts[4],g_midiPorts[5]);
     refreshMixerTracks(true);
+    if(g_bankFollowsSelection)requestSelectionBank(channelSettingsSelection());
     ensureWindows();for(HWND w:g_windows)if(w)
       ShowWindow(w,IsZoomed(w)?SW_SHOWMAXIMIZED:SW_SHOWNORMAL);
     g_surfaceControlContext=this;g_surfaceControl=[](void* ctx,int op){static_cast<ILP2Surface*>(ctx)->virtualFaderControl(op);};
@@ -7152,7 +7181,7 @@ public:
     finishWheelUndo();finishWheelRange();
     g_surfaceControl=nullptr;g_surfaceControlContext=nullptr;g_channelAgent=0;g_agentVisibility.clear();
     reportPerf(true);g_folderCollapse.clear();
-    g_flip=false;g_altLatched=false;closeChannelSettings();g_primarySelection.set(nullptr);g_selectionAnchor.set(nullptr);g_surfaceSelectionBusy=false;
+    g_flip=false;g_altLatched=false;closeChannelSettings();g_primarySelection.set(nullptr);g_selectionAnchor.set(nullptr);g_pendingSelectionBank.set(nullptr);g_surfaceSelectionBusy=false;
     g_keyboardMods=KeyboardModifiers{};
     for(int i=0;i<3;++i){g_altHeld[i]=g_altUsed[i]=g_shiftHeld[i]=g_ctrlHeld[i]=false;g_altStart[i]=0;}
     // Capture both ILP2 placements while the HWNDs are still valid.
@@ -7193,6 +7222,7 @@ public:
     if(g_surfaceSelectionBusy||!trackIsSelected(tr))return;
     if(lastSelectPress.get()!=tr)resetSelectDoublePress();
     g_primarySelection.set(tr);g_selectionAnchor.set(tr);
+    requestSelectionBank(tr);
     redrawNuageRacks();
   }
   bool GetTouchState(MediaTrack* tr,int isPan) override{
@@ -7272,6 +7302,7 @@ public:
       }
       for(HWND w:g_windows)if(w)InvalidateRect(w,nullptr,FALSE);
     }
+    if(followTrackSelection())midiActivity=true;
     reconcileChannelSettings();
     if(g_routeMenu.open&&!routeMenuValid())closeRouteMenu();
     const DWORD now=GetTickCount();
@@ -7282,6 +7313,14 @@ static IReaperControlSurface* createSurface(const char*,const char*,int*){return
 // The four dropdowns use independent ports. Save selections immediately.
 // Re-add the control surface after changing ports to reopen MIDI devices.
 static LRESULT CALLBACK midiConfigProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
+  if(msg==WM_COMMAND&&LOWORD(wp)==4106&&HIWORD(wp)==BN_CLICKED){
+    g_bankFollowsSelection=SendMessageA(GetDlgItem(hwnd,4106),BM_GETCHECK,0,0)==BST_CHECKED;
+    const auto path=midiSettingsPath();
+    WritePrivateProfileStringA("Navigation","BankFollowsSelection",g_bankFollowsSelection?"1":"0",path.c_str());
+    g_pendingSelectionBank.set(nullptr);
+    if(g_bankFollowsSelection)requestSelectionBank(channelSettingsSelection());
+    return 0;
+  }
   if(msg==WM_COMMAND && HIWORD(wp)==CBN_SELCHANGE){
     const int which=LOWORD(wp)-4100;
     if(which>=0 && which<6){
@@ -7306,7 +7345,7 @@ static HWND showSurfaceConfig(const char*,HWND parent,const char*){
   }
   readMidiSettings();
   HWND panel=CreateWindowExA(0,"ReaNuageMIDIPorts","",
-                WS_CHILD|WS_VISIBLE,0,0,460,215,parent,nullptr,g_dll,nullptr);
+                WS_CHILD|WS_VISIBLE,0,0,460,244,parent,nullptr,g_dll,nullptr);
   if(!panel)return nullptr;
   const char* titles[6]={"QCon 1 MIDI Input","QCon 1 MIDI Output",
                            "QCon 2 MIDI Input","QCon 2 MIDI Output",
@@ -7335,8 +7374,11 @@ static HWND showSurfaceConfig(const char*,HWND parent,const char*){
       if((int)SendMessageA(combo,CB_GETITEMDATA,j,0)==g_midiPorts[i]){chosen=j;break;}
     SendMessageA(combo,CB_SETCURSEL,chosen,0);
   }
+  HWND follow=CreateWindowExA(0,"BUTTON","Bank follows track selection",WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_AUTOCHECKBOX,
+      8,188,430,24,panel,(HMENU)(INT_PTR)4106,g_dll,nullptr);
+  SendMessageA(follow,BM_SETCHECK,g_bankFollowsSelection?BST_CHECKED:BST_UNCHECKED,0);
   CreateWindowExA(0,"STATIC","Re-add this surface after changing MIDI ports.",
-      WS_CHILD|WS_VISIBLE,8,190,430,20,panel,nullptr,g_dll,nullptr);
+      WS_CHILD|WS_VISIBLE,8,218,430,20,panel,nullptr,g_dll,nullptr);
   return panel;
 }
 #include "soft_key_native_actions.h"
