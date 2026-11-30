@@ -4515,7 +4515,7 @@ static void paintLivePanel(HDC dc,int panel){
   PerfScope perf(PerfLive);RenderCacheScope scope;
   for(int i=0;i<8;++i){
     const auto& l=g_liveMeters[panel][i];
-    if(!unitFocused(panel)&&l.tr==trackAt(g_bank+panel*8+i))paintLiveMeter(dc,l,panel,i);
+    if(!unitFocused(panel)&&l.tr&&l.tr==trackAt(g_bank+panel*8+i))paintLiveMeter(dc,l,panel,i);
   }
   if(unitFocused(panel))paintFocusMeterLive(dc,panel);
   for(const auto& m:g_liveGR[panel])paintLiveGR(dc,m);
@@ -4647,11 +4647,22 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
   const int overview=0,names=Y(360),meters=Y(386),encoder=Y(690);
   rect(dc,0,0,width,height,base);
   const bool focused=unitFocused(panel);
+  const bool pluginEditing=PluginEdit::active(panel);
   MediaTrack* focus=unitFocusTrack(panel);
+  // Blank bank positions have no channel UI at all. Keep a separate
+  // assignment mask so shared dividers/footer cannot draw over them.
+  bool assigned[8]{};
+  int assignedRight=0;
   for(int i=0;i<8;++i){
     const int x=i*width/8,right=(i+1)*width/8,w=right-x,index=g_bank+panel*8+i;
     MediaTrack* tr=trackAt(index);
-    if(!focused){
+    if(!routeValid(tr))tr=nullptr;
+    assigned[i]=tr!=nullptr;
+    if(tr)assignedRight=right;
+    if(!focused&&!tr&&!pluginEditing)continue;
+    // Plug-in editing assigns all eight encoders to the edited FX, not
+    // to the banked tracks. Keep those cells, but omit empty channel UI.
+    if(!focused&&tr){
     const bool selected=tr&&apiGetVal&&apiGetVal(tr,"I_SELECTED")>0.5;
     rect(dc,x+1,overview,w-2,height-overview,selected?shade(base,18):shade(base,i%2?-4:0));
     for(int r=0;r<RackCount;++r){
@@ -4956,13 +4967,21 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
     rect(dc,0,fy,width,fh,recess);
     const auto title=(fx>=0?insertName(PluginEdit::units[panel].track,fx):std::string("PLUG-IN"))+"   |   PAGE "+std::to_string(PluginEdit::current(panel)+1)+" / "+std::to_string(PluginEdit::count(panel))+"   |   CLICK TO EDIT MAP";
     label(dc,title,0,fy,width,fh,font(10),ink,true);
-  }else if(!focused){
+  }else if(!focused&&assignedRight>0){
     const auto pages=activeKnobset(panel);
     if(pages.page&&pages.count>1){
       const int fy=encoder+Y(65),fh=std::max(1,height-fy-1);
       const std::string pageText="PAGE "+std::to_string(*pages.page+1)+" / "+std::to_string(pages.count);
-      rect(dc,0,fy,width,fh,recess);
-      label(dc,pageText,0,fy,width,fh,font(9),ink,true);
+      rect(dc,0,fy,assignedRight,fh,recess);
+      label(dc,pageText,0,fy,assignedRight,fh,font(9),ink,true);
+    }
+  }
+  if(!focused){
+    // Erase any shared horizontal rules, separators or other drawing
+    // extending into unassigned strips. No dummy racks, meters or faders.
+    for(int i=0;i<8;++i)if(!assigned[i]){
+      const int x=i*width/8,right=(i+1)*width/8;
+      rect(dc,x,0,right-x,pluginEditing?encoder:height,recess);
     }
   }
   if(g_routeMenu.open&&g_routeMenu.panel==panel&&routeMenuValid()){
@@ -4976,9 +4995,10 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
             contrastInk(sel?nuageInputRouteColor():recess),false,sel);
     }
   }
-  if(!g_routeNotice.empty()&&(int)(g_routeNoticeUntil-GetTickCount())>0){
-    rect(dc,4,height-Y(28),width-8,Y(24),recess);
-    label(dc,g_routeNotice,8,height-Y(28),width-16,Y(24),font(12),contrastInk(recess),true,true);
+  const int noticeWidth=focused||pluginEditing?width:assignedRight;
+  if(noticeWidth>16&&!g_routeNotice.empty()&&(int)(g_routeNoticeUntil-GetTickCount())>0){
+    rect(dc,4,height-Y(28),noticeWidth-8,Y(24),recess);
+    label(dc,g_routeNotice,8,height-Y(28),noticeWidth-16,Y(24),font(12),contrastInk(recess),true,true);
   }
 }
 // Explicit right-button dragging avoids depending on caption hit testing
@@ -5095,6 +5115,10 @@ static LRESULT CALLBACK winProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
       if(PluginEdit::active(panel)&&py>=(int)std::lround(755*b.bottom/768.0)){PluginEdit::editor(panel);return 0;}
       if(routeMenuClick(panel,px,py,(int)b.right,(int)b.bottom))return 0;
       if(unitFocused(panel))return 0; // focus canvas is display-only; do not hit hidden bank racks
+      if(panel>=0&&panel<2&&b.right>0&&px>=0&&px<b.right){
+        int strip=0;while(strip<7&&px>=(strip+1)*b.right/8)++strip;
+        if(!routeValid(trackAt(g_bank+panel*8+strip)))return 0;
+      }
       if(beginEQSlider(hwnd,panel,px,py,(int)b.right,(int)b.bottom))return 0;
       if(beginExtraRack(hwnd,panel,px,py,(int)b.right,(int)b.bottom))return 0;
       const int rack=rackHit(py,(int)b.bottom);
