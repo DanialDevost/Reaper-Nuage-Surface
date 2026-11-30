@@ -4649,8 +4649,8 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
   const bool focused=unitFocused(panel);
   const bool pluginEditing=PluginEdit::active(panel);
   MediaTrack* focus=unitFocusTrack(panel);
-  // Blank bank positions have no channel UI at all. Keep a separate
-  // assignment mask so shared dividers/footer cannot draw over them.
+  // Blank bank positions retain only the console chassis. Keep a separate
+  // assignment mask so channel content/footer cannot draw over them.
   bool assigned[8]{};
   int assignedRight=0;
   for(int i=0;i<8;++i){
@@ -4977,11 +4977,29 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
     }
   }
   if(!focused){
-    // Erase any shared horizontal rules, separators or other drawing
-    // extending into unassigned strips. No dummy racks, meters or faders.
+    // Empty NUAGE-style chassis: preserve the strip and section backgrounds
+    // without drawing channel titles, rack headers, pan grids or meters.
+    // All colours follow the current REAPER theme, like populated strips.
     for(int i=0;i<8;++i)if(!assigned[i]){
-      const int x=i*width/8,right=(i+1)*width/8;
-      rect(dc,x,0,right-x,pluginEditing?encoder:height,recess);
+      const int x=i*width/8,right=(i+1)*width/8,w=right-x;
+      const COLORREF blank=shade(base,-13),slab=shade(base,-5);
+      const int gutter=std::max(2,w/28),inner=std::max(1,w-2*gutter);
+      rect(dc,x,0,w,pluginEditing?encoder:height,blank);
+      rect(dc,x+gutter,Y(3),inner,std::max(1,names-Y(9)),slab);
+      rect(dc,x+gutter,names+Y(3),inner,std::max(1,meters-names-Y(7)),shade(base,-8));
+      rect(dc,x+gutter,meters+Y(5),inner,std::max(1,encoder-meters-Y(12)),slab);
+      line(dc,x,names,right,names,edge);
+      line(dc,x,meters,right,meters,edge);
+      line(dc,x,encoder,right,encoder,edge);
+      line(dc,x,0,x,encoder,edge);
+      if(!pluginEditing){
+        // The inactive encoder panel retains its surface, not a dummy
+        // parameter display. A gentle two-part tint separates its rows.
+        rect(dc,x+2,encoder+Y(2),std::max(1,w-4),std::max(1,Y(34)),shade(base,2));
+        rect(dc,x+2,encoder+Y(36),std::max(1,w-4),std::max(1,height-encoder-Y(39)),shade(base,-5));
+        line(dc,x+2,encoder+Y(36),right-2,encoder+Y(36),shade(base,5));
+        line(dc,x,encoder,x,height,edge);
+      }
     }
   }
   if(g_routeMenu.open&&g_routeMenu.panel==panel&&routeMenuValid()){
