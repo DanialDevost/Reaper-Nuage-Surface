@@ -153,7 +153,7 @@ static void turn(int u,int k,int ticks,bool press=false){
     else next=old+ticks*(isShiftHeld()?.001:.01);
   }else next=old+ticks*(isShiftHeld()?.001:.01);
   next=clamp01(next);if(next==old)return;
-  if(apiFXSetNormalized(s.track,fx,p,next)){s.gestures[p]=GetTickCount();if(press)finish(u);}
+  if(qFXWrite(s.track,fx,p,next,press||toggle)){s.gestures[p]=GetTickCount();if(press)finish(u);}
   redrawNuageRacks();
 }
 static void refreshEditor(){
