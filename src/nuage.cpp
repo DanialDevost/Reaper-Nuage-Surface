@@ -224,8 +224,9 @@ static int g_previewRack=RackPre;
 static int g_routingPage=0;
 static const char* g_rackNames[RackCount]={"Routing","Pre","Inserts","EQ","Strip","Sends","Cues","VCA"};
 static int rackSlots(int rack){return rack==RackRouting?9:rack==RackPre?6:rack==RackEQ?4:rack==RackStrip?5:rack==RackSends||rack==RackInserts?8:rack==RackCues||rack==RackVCA?4:1;}
-static constexpr int NuageEQGraphH=36;
-static constexpr int NuageEQBandH=40;
+static constexpr int NuageEQGraphH=52;
+static constexpr int NuageEQFieldH=14;
+static constexpr int NuageEQBandH=4*NuageEQFieldH;
 // Use identical design coordinates for painting and mouse hit-testing.
 static int stripRowHeight(int slot){return 20+(g_stripMode&&slot==g_stripPage?100:0);}
 static int rackRowTop(int rack,int slot){
@@ -236,6 +237,8 @@ static int rackContentHeight(int rack){return rackRowTop(rack,rackSlots(rack))+(
 static int rackHeaderTop(int rack){
   return 3+rack*20+(g_openRack>=0&&g_openRack<rack?rackContentHeight(g_openRack):0);
 }
+// Grow the upper zone only when the expanded rack needs it; both banks share the same rack state.
+static int mixNameY(){return std::max(360,rackHeaderTop(RackCount-1)+21);}
 static int rackHit(int y,int height){
   if(height<1)return -1;
   auto Y=[height](int p){return (int)std::lround(p*height/768.0);};
@@ -4038,8 +4041,8 @@ static void paintEQSlider(HDC dc,const Param& p,int x,int y,int w,int h,bool bip
     slotText(dc,p.value,x+w-valueW-3,y,valueW,h,fontSize,ink,true);
   }
 }
-static int eqFieldTop(int field){return field==0?0:10+(field-1)*10;}
-static int eqFieldHeight(int field){return field==0?10:9;}
+static int eqFieldTop(int field){return field*NuageEQFieldH;}
+static int eqFieldHeight(int field){return field==0?NuageEQFieldH:NuageEQFieldH-1;}
 struct EQSliderDrag {HWND hwnd=nullptr;MediaTrack* track=nullptr;int panel=0,strip=0,fx=-1,band=0,x=0;bool freq=false,undo=false;double start=0;int rack=RackEQ;MediaTrack* dest=nullptr;bool q=false;};
 static EQSliderDrag g_eqDrag;
 static void finishEQDrag(bool release=true){
@@ -4934,7 +4937,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
   static COLORREF prevBase=CLR_INVALID,prevInk=CLR_INVALID;
   if(base!=prevBase||ink!=prevInk){releaseDrawObjects();prevBase=base;prevInk=ink;}
   // No overview bar. Reclaim 26 design pixels for the meter area.
-  const int overview=0,names=Y(360),meters=Y(386),encoder=Y(690);
+  const int overview=0,names=Y(mixNameY()),meters=Y(mixNameY()+26),encoder=Y(690);
   const bool focused=unitFocused(panel);
   const bool pluginEditing=PluginEdit::active(panel);
   rect(dc,0,0,width,height,focused||pluginEditing?shade(base,-38):base);
@@ -5017,8 +5020,8 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
           const int fx=channelStripFX(tr),band=3-slot;
           const bool active=nuageEQBandOn(tr,fx,band)&&nuageEQGlobalOn(tr,fx);
           const COLORREF accent=nuageEQColor();
-          const int fs=font(9),bx=x+4,bw=w-8;
-          const int headH=std::max(1,Y(rowTop+10)-sy);
+          const int fs=font(11),bx=x+4,bw=w-8;
+          const int headH=std::max(1,Y(rowTop+eqFieldHeight(0))-sy);
           rect(dc,bx,sy,bw,headH,active?shade(accent,-53):recess);
           slotText(dc,std::to_string(band+1),bx+3,sy,bw-6,headH,fs,active?rgb(220,235,222):ink);
           const auto type=inlinePanParam(tr,fx,nuageEQParam(tr,fx,band,"Type"),"Type");
@@ -5492,7 +5495,7 @@ static LRESULT CALLBACK winProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
     case WM_LBUTTONDBLCLK:{
       RECT b{};GetClientRect(hwnd,&b);
       const int panel=(int)GetWindowLongPtr(hwnd,GWLP_USERDATA);
-      if((short)HIWORD(lp)>=std::lround(b.bottom*(unitFocused(panel)?690.0:360.0)/768.0))
+      if((short)HIWORD(lp)>=std::lround(b.bottom*(unitFocused(panel)?690.0:double(mixNameY()))/768.0))
         toggleILP2Maximize(hwnd);
       return 0;
     }
