@@ -1889,7 +1889,7 @@ static std::string channelViewGUID(MediaTrack* t){char buf[128]{};return t&&apiT
 static unsigned channelType(MediaTrack* t){
  if(!t)return 0;
  unsigned types=0;
- // Folder-based roles come from named ancestor folders, never routing guesses.
+ // Output, FX and VCA roles come from named ancestor folders.
  if(apiGetParentTrack&&apiGetTrackName)for(auto* p=apiGetParentTrack(t);p;p=apiGetParentTrack(p)){
   char name[512]{};if(!apiGetTrackName(p,name,sizeof(name)))continue;
   std::string n=name;auto first=n.find_first_not_of(" \t");if(first==std::string::npos)continue;
@@ -1897,9 +1897,11 @@ static unsigned channelType(MediaTrack* t){
   auto eq=[&](const char* value){return _stricmp(n.c_str(),value)==0;};
   if(eq("Output Channel")||eq("Output Channels"))types|=4;
   else if(eq("FX Channel")||eq("FX Channels"))types|=8;
-  else if(eq("Group Channel")||eq("Group Channels"))types|=16;
   else if(eq("VCA")||eq("VCAs")||eq("VCA Channel")||eq("VCA Channels"))types|=32;
  }
+ // Group channels are receive destinations, except dedicated Output/FX
+ // channels (including tracks nested inside their named folders).
+ if(!(types&(4u|8u))&&apiSendCount&&apiSendCount(t,-1)>0)types|=16;
  if(channelViewInstrument&&channelViewInstrument(t)>=0)types|=1;
  // Only actual audio sources on active takes qualify; MIDI and empty items do not.
  if(wheelTrackItemCount&&wheelTrackItem&&channelViewActiveTake&&channelViewTakeIsMIDI&&channelViewTakeSource&&channelViewSourceChannels){
