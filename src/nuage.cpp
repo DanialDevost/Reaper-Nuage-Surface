@@ -166,7 +166,7 @@ static HBITMAP g_frameBuffers[2]{};
 static HDC g_frameDCs[2]{};
 static HGDIOBJ g_frameOld[2]{};
 static int g_frameW[2]{},g_frameH[2]{};
-static DWORD g_lastFullPaint[2]{};
+static DWORD g_lastFullPaint[2]{},g_lastControlPaint[2]{};
 // Diagnostic switches are session-only. Defaults preserve normal operation.
 static bool g_perfDisplay=true,g_perfMap=true,g_perfFeedback=true;
 enum PerfBucket {PerfRun,PerfInput,PerfMixer,PerfChunk,PerfSelection,PerfFeedback,PerfFull,PerfLive,PerfBlit,PerfCount};
@@ -187,7 +187,7 @@ static void releaseFrameBuffer(int panel){
   }
   if(g_frameBuffers[panel]){DeleteObject(g_frameBuffers[panel]);g_frameBuffers[panel]=nullptr;}
   g_frameW[panel]=g_frameH[panel]=0;
-  g_lastFullPaint[panel]=0;g_livePaintPending[panel]=false;
+  g_lastFullPaint[panel]=g_lastControlPaint[panel]=0;g_livePaintPending[panel]=false;
 }
 static int g_bank = 0;  // zero-based first strip in common 16-channel bank
 static bool g_channelBankMode=true;
@@ -4564,23 +4564,28 @@ static void paintFocusStrip(HDC dc,MediaTrack* tr,int panel,int active,int x,int
   }
 }
 static double nuageMeterDepth(double db){return 1.0-clamp01((db+60.0)/63.0);}
+// The bar state belongs to the persistent panel bitmap, not the audio thread.
+struct MeterPixels {int channels=0;std::array<int,16> height{};};
 struct LiveMeterLayout {
   MediaTrack* tr=nullptr;int x=0,right=0,top=0,bottom=0,height=0,scaleW=0,faderW=0;
   COLORREF bg=0,ink=0,base=0;
+  MeterPixels pixels{};int capY=-1;std::string gain;
 };
 static LiveMeterLayout g_liveMeters[2][8]{};
-struct FocusMeter {MediaTrack* track=nullptr;int x=0,y=0,w=0,h=0;};
+struct FocusMeter {MediaTrack* track=nullptr;int x=0,y=0,w=0,h=0;MeterPixels pixels{};};
 static FocusMeter g_focusMeter[2]{};
 
-static void paintNuendoMeter(HDC dc,int x,int bottom,int w,int h,int fullH){
-  if(w<=0||h<=0||fullH<=0)return;
-  // A fixed 256-sample ramp anchored to the meter scale, not to each peak.
-  // Top-down DIB, RGB values stored as 0x00RRGGBB.
+// Cache the actual destination-size PPM gradient, with colours anchored to
+// the dB scale. Only the newly exposed rows are copied when the bar rises.
+struct MeterGradient {
+  HDC dc=nullptr;HBITMAP bitmap=nullptr;HGDIOBJ old=nullptr;
+  ~MeterGradient(){if(dc&&old)SelectObject(dc,old);if(bitmap)DeleteObject(bitmap);if(dc)DeleteDC(dc);}
+};
+static std::map<std::pair<int,int>,std::unique_ptr<MeterGradient>> g_meterGradients;
+static const std::array<DWORD,256>& meterRamp(){
   static const auto ramp=[](){
     std::array<DWORD,256> p{};
-    // Nuendo 8 UserPreferences.xml, PpmMode 1001:
-    // 0..0.06388658: #C7271B; abrupt transition to #FF7700;
-    // interpolate from there to #A64809 at position 1.
+    // Nuendo 8 UserPreferences.xml, PpmMode 1001.
     constexpr double breakpoint=0.063886582851409912109375;
     for(int i=0;i<256;++i){
       const double t=i/255.;
@@ -4593,83 +4598,149 @@ static void paintNuendoMeter(HDC dc,int x,int bottom,int w,int h,int fullH){
     }
     return p;
   }();
+  return ramp;
+}
+static HDC meterGradient(HDC dc,int w,int h){
+  const auto key=std::make_pair(w,h);
+  auto it=g_meterGradients.find(key);
+  if(it!=g_meterGradients.end())return it->second->dc;
+  // Bounded cache: window resizing cannot accumulate unlimited bitmaps.
+  if(g_meterGradients.size()>=64)g_meterGradients.clear();
+  auto g=std::make_unique<MeterGradient>();
+  g->dc=CreateCompatibleDC(dc);
+  if(!g->dc)return nullptr;
+  BITMAPINFO info{};info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
+  info.bmiHeader.biWidth=w;info.bmiHeader.biHeight=-h;
+  info.bmiHeader.biPlanes=1;info.bmiHeader.biBitCount=32;info.bmiHeader.biCompression=BI_RGB;
+  void* bits=nullptr;g->bitmap=CreateDIBSection(dc,&info,DIB_RGB_COLORS,&bits,nullptr,0);
+  if(!g->bitmap||!bits)return nullptr;
+  auto* pixels=static_cast<DWORD*>(bits);const auto& ramp=meterRamp();
+  for(int y=0;y<h;++y){
+    const int k=h>1?y*255/(h-1):0;
+    std::fill_n(pixels+(size_t)y*w,w,ramp[k]);
+  }
+  g->old=SelectObject(g->dc,g->bitmap);
+  if(!g->old||g->old==HGDI_ERROR){g->old=nullptr;return nullptr;}
+  const auto out=g->dc;g_meterGradients.emplace(key,std::move(g));return out;
+}
+static bool paintMeterSlice(HDC dc,int x,int bottom,int w,int fullH,int low,int high){
+  if(w<=0||fullH<=0)return false;
+  low=std::clamp(low,0,fullH);high=std::clamp(high,0,fullH);
+  if(high<=low)return true;
+  if(HDC gradient=meterGradient(dc,w,fullH))
+    return BitBlt(dc,x,bottom-high,w,high-low,gradient,0,fullH-high,SRCCOPY)!=0;
+  // Resource exhaustion fallback retains the original clipped gradient path.
   BITMAPINFO info{};info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
   info.bmiHeader.biWidth=1;info.bmiHeader.biHeight=-256;
   info.bmiHeader.biPlanes=1;info.bmiHeader.biBitCount=32;info.bmiHeader.biCompression=BI_RGB;
-  // Always map the entire DIB onto the entire meter well. GDI's source
-  // Y-coordinate convention must not determine which part of the ramp is
-  // visible. Clip the destination instead, so each dB has a fixed colour.
-  h=std::min(h,fullH);
-  const int saved=SaveDC(dc);
-  if(saved==0)return;
-  IntersectClipRect(dc,x,bottom-h,x+w,bottom);
-  StretchDIBits(dc,x,bottom-fullH,w,fullH,0,0,1,256,ramp.data(),&info,DIB_RGB_COLORS,SRCCOPY);
-  RestoreDC(dc,saved);
+  const int saved=SaveDC(dc);if(!saved)return false;
+  IntersectClipRect(dc,x,bottom-high,x+w,bottom-low);
+  const int result=StretchDIBits(dc,x,bottom-fullH,w,fullH,0,0,1,256,meterRamp().data(),&info,DIB_RGB_COLORS,SRCCOPY);
+  RestoreDC(dc,saved);return result!=GDI_ERROR&&result!=0;
 }
-static void paintLiveMeter(HDC dc,const LiveMeterLayout& l,int panel,int strip){
-  if(!routeValid(l.tr)||l.bottom<=l.top)return;
-  auto Y=[&](int v){return (int)std::lround(v*l.height/768.);};
-  const int x=l.x,right=l.right,w=right-x,mH=l.bottom-l.top;
-  const int left=x+l.scaleW,meterRight=right-l.faderW;
-  const int meterArea=std::max(1,meterRight-left),ch=channelCount(l.tr);
-  const int gap=meterArea>=ch*4?2:meterArea>=ch*2?1:0;
-  const int usable=std::max(ch,meterArea-gap*(ch-1));
-  rect(dc,left,l.top,std::max(1,right-2-left),mH+std::max(2,Y(5)),l.bg);
+static void paintNuendoMeter(HDC dc,int x,int bottom,int w,int h,int fullH){
+  paintMeterSlice(dc,x,bottom,w,fullH,0,h);
+}
+static void meterDirty(HWND hwnd,int x,int y,int w,int h){
+  if(!hwnd||w<=0||h<=0)return;
+  RECT r{x,y,x+w,y+h};InvalidateRect(hwnd,&r,FALSE);
+}
+static bool paintMeterBars(HDC dc,HWND hwnd,MediaTrack* tr,int left,int top,int width,int height,
+                           COLORREF bg,MeterPixels& state,bool full,bool focus){
+  if(width<=0||height<=0)return false;
+  const int ch=std::min(channelCount(tr),width);
+  const int gap=focus?(width>=ch*3?1:0):(width>=ch*4?2:width>=ch*2?1:0);
+  const int usable=std::max(ch,width-gap*(ch-1)),bottom=top+height;
+  const bool reset=full||ch!=state.channels;
+  if(reset){rect(dc,left,top,width,height,bg);state=MeterPixels{};state.channels=ch;}
+  int dirtyTop=bottom,dirtyBottom=top,dirtyLeft=left+width,dirtyRight=left;
   for(int c=0;c<ch;++c){
     const int bx=left+c*usable/ch+c*gap,barW=(c+1)*usable/ch-c*usable/ch;
-    const double peak=apiGetTrackUIPeak?apiGetTrackUIPeak(l.tr,c):0.;
-    const int h=(int)std::lround(mH*(1.-nuageMeterDepth(ampDB(peak))));
-    if(h>0)paintNuendoMeter(dc,bx,l.top+mH,barW,h,mH);
+    const double peak=apiGetTrackUIPeak?apiGetTrackUIPeak(tr,c):0.;
+    const int h=(int)std::lround(height*(1.-nuageMeterDepth(ampDB(peak))));
+    const int old=state.height[c];
+    if(h==old)continue;
+    if(h>old){if(!paintMeterSlice(dc,bx,bottom,barW,height,old,h))continue;}
+    else rect(dc,bx,bottom-old,barW,old-h,bg);
+    state.height[c]=h;
+    dirtyTop=std::min(dirtyTop,bottom-std::max(h,old));
+    dirtyBottom=std::max(dirtyBottom,bottom-std::min(h,old));
+    dirtyLeft=std::min(dirtyLeft,bx);dirtyRight=std::max(dirtyRight,bx+barW);
   }
+  if(reset){meterDirty(hwnd,left,top,width,height);return true;}
+  if(dirtyBottom>dirtyTop){meterDirty(hwnd,dirtyLeft,dirtyTop,dirtyRight-dirtyLeft,dirtyBottom-dirtyTop);return true;}
+  return false;
+}
+static bool paintMeterFader(HDC dc,HWND hwnd,LiveMeterLayout& l,int panel,int strip,bool full){
+  auto Y=[&](int v){return (int)std::lround(v*l.height/768.);};
+  const int x=l.x,right=l.right,w=right-x,mH=l.bottom-l.top,meterRight=right-l.faderW;
   const double vol=surfaceVolume(l.tr),db=ampDB(vol);
   const auto b=g_flip?flipBinding(panel,strip):FlipBinding{};
   const double pos=g_flip?flipNorm(b):vol<=0?0.:apiDB2Slider?clamp01(apiDB2Slider(db)/1000.):clamp01((db+72.)/84.);
   const int fx=meterRight+l.faderW/2,fy=l.bottom-(int)std::lround(pos*mH);
   const int capHalf=std::max(2,std::min(7,(l.faderW-4)/2));
-  rect(dc,fx-1,l.top,3,mH,shade(l.bg,-12));
-  rect(dc,fx-capHalf,std::clamp(fy-Y(2),l.top,l.bottom),2*capHalf+1,std::max(2,Y(5)),shade(l.base,75));
+  const int capY=std::clamp(fy-Y(2),l.top,l.bottom);
+  bool dirty=false;
+  if(full||capY!=l.capY){
+    const int h=mH+std::max(2,Y(5));
+    rect(dc,meterRight,l.top,std::max(1,right-2-meterRight),h,l.bg);
+    rect(dc,fx-1,l.top,3,mH,shade(l.bg,-12));
+    rect(dc,fx-capHalf,capY,2*capHalf+1,std::max(2,Y(5)),shade(l.base,75));
+    l.capY=capY;meterDirty(hwnd,meterRight,l.top,std::max(1,right-meterRight),h);dirty=true;
+  }
   char gain[24]{};
   if(g_flip)std::snprintf(gain,sizeof(gain),"%s",flipValue(b).c_str());
   else if(vol>0)std::snprintf(gain,sizeof(gain),"%+.1f dB",db);else std::snprintf(gain,sizeof(gain),"-inf dB");
-  rect(dc,x+3,l.bottom+Y(3),w-6,Y(17),l.bg);
-  label(dc,gain,x+3,l.bottom+Y(3),w-6,Y(17),std::max(8,Y(11)),l.ink,true);
+  if(full||l.gain!=gain){
+    l.gain=gain;
+    rect(dc,x+3,l.bottom+Y(3),w-6,Y(17),l.bg);
+    label(dc,l.gain,x+3,l.bottom+Y(3),w-6,Y(17),std::max(8,Y(11)),l.ink,true);
+    meterDirty(hwnd,x+3,l.bottom+Y(3),w-6,Y(17));dirty=true;
+  }
+  return dirty;
+}
+static void paintLiveMeter(HDC dc,LiveMeterLayout& l,int panel,int strip){
+  if(!routeValid(l.tr)||l.bottom<=l.top)return;
+  const int left=l.x+l.scaleW,width=l.right-l.faderW-left;
+  paintMeterBars(dc,nullptr,l.tr,left,l.top,width,l.bottom-l.top,l.bg,l.pixels,true,false);
+  paintMeterFader(dc,nullptr,l,panel,strip,true);
 }
 static void paintFocusMeterLive(HDC dc,int panel){
-  const auto& m=g_focusMeter[panel];
+  auto& m=g_focusMeter[panel];
   if(!m.track||m.track!=unitFocusTrack(panel)||!routeValid(m.track)||m.w<1||m.h<1)return;
-  rect(dc,m.x,m.y,m.w,m.h,rgb(17,21,24));
-  const int ch=channelCount(m.track),gap=m.w>=ch*3?1:0,usable=std::max(ch,m.w-gap*(ch-1));
-  for(int c=0;c<ch;++c){
-    const int x=m.x+c*usable/ch+c*gap,w=(c+1)*usable/ch-c*usable/ch;
-    const double peak=apiGetTrackUIPeak?apiGetTrackUIPeak(m.track,c):0.;
-    const int h=(int)std::lround(m.h*(1.-nuageMeterDepth(ampDB(peak))));
-    if(h>0)paintNuendoMeter(dc,x,m.y+m.h,w,h,m.h);
-  }
+  paintMeterBars(dc,nullptr,m.track,m.x,m.y,m.w,m.h,rgb(17,21,24),m.pixels,true,true);
 }
-static void paintLivePanel(HDC dc,int panel){
-  PerfScope perf(PerfLive);RenderCacheScope scope;
-  for(int i=0;i<8;++i){
-    const auto& l=g_liveMeters[panel][i];
-    if(!unitFocused(panel)&&l.tr&&l.tr==trackAt(g_bank+panel*8+i))paintLiveMeter(dc,l,panel,i);
+// Fast ticks modify the persistent bitmap directly, then request only
+// the changed rectangles. WM_PAINT simply copies those pixels to the screen.
+static bool updateLivePanel(HWND hwnd,int panel,bool controls){
+  PerfScope perf(PerfLive);HDC dc=g_frameDCs[panel];bool dirty=false;
+  if(unitFocused(panel)){
+    auto& m=g_focusMeter[panel];
+    if(m.track&&m.track==unitFocusTrack(panel)&&routeValid(m.track))
+      dirty|=paintMeterBars(dc,hwnd,m.track,m.x,m.y,m.w,m.h,rgb(17,21,24),m.pixels,false,true);
+  }else for(int i=0;i<8;++i){
+    auto& l=g_liveMeters[panel][i];
+    if(!l.tr||l.tr!=trackAt(g_bank+panel*8+i)||!routeValid(l.tr))continue;
+    const int left=l.x+l.scaleW,width=l.right-l.faderW-left;
+    dirty|=paintMeterBars(dc,hwnd,l.tr,left,l.top,width,l.bottom-l.top,l.bg,l.pixels,false,false);
   }
-  if(unitFocused(panel))paintFocusMeterLive(dc,panel);
-  for(const auto& m:g_liveGR[panel])paintLiveGR(dc,m);
-}
-static void invalidateLivePanel(HWND hwnd,int panel,int w,int h){
-  // Invalidate disjoint meter rectangles only. The DC's update-region clip
-  // preserves static portions when the persistent bitmap is copied.
-  auto Y=[h](int v){return (int)std::lround(v*h/768.);};
-  if(!unitFocused(panel)){
-    RECT meter{0,Y(386)+Y(5)+std::max(10,std::min(w/8-14,Y(88)))+Y(12),w,Y(690)-Y(3)};
-    InvalidateRect(hwnd,&meter,FALSE);
-  }else{
-    const auto& m=g_focusMeter[panel];
-    if(m.track){RECT r{m.x,m.y,m.x+m.w,m.y+m.h};InvalidateRect(hwnd,&r,FALSE);}
+  // Fader labels and plug-in GR retain their previous 20 Hz cadence.
+  // Avoid the FX/render-cache traversal on the 60 Hz peak-only ticks.
+  if(controls){
+    RenderCacheScope scope;
+    if(!unitFocused(panel))for(int i=0;i<8;++i){
+      auto& l=g_liveMeters[panel][i];
+      if(l.tr&&l.tr==trackAt(g_bank+panel*8+i)&&routeValid(l.tr))
+        dirty|=paintMeterFader(dc,hwnd,l,panel,i,false);
+    }
+    for(const auto& m:g_liveGR[panel]){
+      if(!routeValid(m.tr))continue;
+      paintLiveGR(dc,m);meterDirty(hwnd,m.x,m.y,m.w,m.h);
+      if(m.vertical)meterDirty(hwnd,m.tx,m.ty,m.tw,m.th);
+      dirty=true;
+    }
   }
-  for(const auto& m:g_liveGR[panel]){
-    RECT r{m.x,m.y,m.x+m.w,m.y+m.h};InvalidateRect(hwnd,&r,FALSE);
-    if(m.vertical){RECT t{m.tx,m.ty,m.tx+m.tw,m.ty+m.th};InvalidateRect(hwnd,&t,FALSE);}
-  }
+  return dirty;
 }
 
 // Persistent selected-channel overview, independent of the focused knobset.
@@ -5172,17 +5243,20 @@ static void toggleILP2Maximize(HWND hwnd){
 }
 static LRESULT CALLBACK winProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
   switch(msg){
-    case WM_CREATE:SetTimer(hwnd,1,50,nullptr);return 0;
+    // 16 ms nominal peak refresh (~60 Hz), no global timer-resolution change.
+    case WM_CREATE:SetTimer(hwnd,1,16,nullptr);return 0;
     case WM_TIMER:{
       if(!g_perfDisplay||!IsWindowVisible(hwnd)||IsIconic(hwnd))return 0;
       const int panel=(int)GetWindowLongPtr(hwnd,GWLP_USERDATA);
       if(panel<0||panel>1)return 0;
       const DWORD now=GetTickCount();
-      if(!g_frameDCs[panel]||now-g_lastFullPaint[panel]>=200||g_routeMenu.open){
+      const bool menu=g_routeMenu.open&&g_routeMenu.panel==panel;
+      if(!g_frameDCs[panel]||!g_lastFullPaint[panel]||now-g_lastFullPaint[panel]>=(menu?50:200)){
         g_livePaintPending[panel]=false;InvalidateRect(hwnd,nullptr,FALSE);
-      }else{
-        g_livePaintPending[panel]=true;
-        invalidateLivePanel(hwnd,panel,g_frameW[panel],g_frameH[panel]);
+      }else if(!menu&&!GetUpdateRect(hwnd,nullptr,FALSE)){
+        const bool controls=now-g_lastControlPaint[panel]>=50;
+        if(controls)g_lastControlPaint[panel]=now;
+        g_livePaintPending[panel]=updateLivePanel(hwnd,panel,controls);
       }
       return 0;}
     case WM_ERASEBKGND:return 1;
@@ -5307,11 +5381,11 @@ static LRESULT CALLBACK winProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
       }
       if(g_frameDCs[panel]&&g_frameBuffers[panel]){
         const bool fullRegion=ps.rcPaint.left==0&&ps.rcPaint.top==0&&ps.rcPaint.right>=w&&ps.rcPaint.bottom>=h;
-        const bool fast=g_livePaintPending[panel]&&!fullRegion&&g_lastFullPaint[panel]!=0&&!g_routeMenu.open;
+        const bool fast=g_livePaintPending[panel]&&!fullRegion&&g_lastFullPaint[panel]!=0&&!(g_routeMenu.open&&g_routeMenu.panel==panel);
         g_livePaintPending[panel]=false;
-        if(g_perfDisplay||!g_lastFullPaint[panel]){
-          if(fast)paintLivePanel(g_frameDCs[panel],panel);
-          else{paintPanel(g_frameDCs[panel],hwnd,panel);g_lastFullPaint[panel]=GetTickCount();}
+        if(!fast&&(g_perfDisplay||!g_lastFullPaint[panel])){
+          paintPanel(g_frameDCs[panel],hwnd,panel);
+          g_lastFullPaint[panel]=g_lastControlPaint[panel]=GetTickCount();
         }
         const RECT& dirty=ps.rcPaint;
         {PerfScope perf(PerfBlit);BitBlt(dc,dirty.left,dirty.top,dirty.right-dirty.left,dirty.bottom-dirty.top,g_frameDCs[panel],dirty.left,dirty.top,SRCCOPY);}
@@ -6402,7 +6476,7 @@ static void unregisterSurfaceKeyboard(){
   if(g_host&&g_surfaceKeyboardRegistered)g_host->Register("-accelerator",&g_surfaceKeyboardRegistration);
   g_surfaceKeyboardRegistered=false;
 }
-static void closeWindows(){MasterMFD::close();finishEQDrag();closeRouteMenu();for(HWND &w:g_windows){if(w){DestroyWindow(w);w=nullptr;}}for(int i=0;i<2;++i)releaseFrameBuffer(i);clearArtCache();releaseDrawObjects();}
+static void closeWindows(){MasterMFD::close();finishEQDrag();closeRouteMenu();for(HWND &w:g_windows){if(w){DestroyWindow(w);w=nullptr;}}for(int i=0;i<2;++i)releaseFrameBuffer(i);g_meterGradients.clear();clearArtCache();releaseDrawObjects();}
 // Hardware bank: two individually connected MCU-compliant eight-fader QCons.
 class ILP2Surface final:public IReaperControlSurface{
   struct Unit {
