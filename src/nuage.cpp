@@ -224,13 +224,14 @@ static int g_previewRack=RackPre;
 static int g_routingPage=0;
 static const char* g_rackNames[RackCount]={"Routing","Pre","Inserts","EQ","Strip","Sends","Cues","VCA"};
 static int rackSlots(int rack){return rack==RackRouting?9:rack==RackPre?6:rack==RackEQ?4:rack==RackStrip?5:rack==RackSends||rack==RackInserts?8:rack==RackCues||rack==RackVCA?4:1;}
-static constexpr int NuageEQGraphH=86;
+static constexpr int NuageEQGraphH=36;
+static constexpr int NuageEQBandH=40;
 // Use identical design coordinates for painting and mouse hit-testing.
 static int stripRowHeight(int slot){return 20+(g_stripMode&&slot==g_stripPage?100:0);}
 static int rackRowTop(int rack,int slot){
-  int y=0;for(int i=0;i<slot;++i)y+=rack==RackStrip?stripRowHeight(i):21;return y;
+  int y=0;for(int i=0;i<slot;++i)y+=rack==RackStrip?stripRowHeight(i):rack==RackEQ?NuageEQBandH:21;return y;
 }
-static int rackRowHeight(int rack,int slot){return rack==RackStrip?stripRowHeight(slot):21;}
+static int rackRowHeight(int rack,int slot){return rack==RackStrip?stripRowHeight(slot):rack==RackEQ?NuageEQBandH:21;}
 static int rackContentHeight(int rack){return rackRowTop(rack,rackSlots(rack))+(rack==RackEQ?NuageEQGraphH:0);}
 static int rackHeaderTop(int rack){
   return 3+rack*20+(g_openRack>=0&&g_openRack<rack?rackContentHeight(g_openRack):0);
@@ -4006,22 +4007,40 @@ static void paintNuageEQGraph(HDC dc,MediaTrack* tr,int fx,int x,int y,int w,int
   SelectObject(dc,oldBrush);SelectObject(dc,cachedPen(rgb(116,184,90),1));
   Polyline(dc,points.data(),n);SelectObject(dc,oldPen);
 }
-struct NuageEQRow {int enableX,enableW,gainX,gainW,freqX,freqW;};
-static NuageEQRow eqRowGeometry(int x,int w){
-  const int ew=std::min(24,std::max(14,w/6)),rem=std::max(2,w-10-ew-4),gain=rem/2;
-  return {x+4,ew,x+6+ew,gain,x+8+ew+gain,rem-gain};
+// Each parameter has one recessed slot, a full-width proportional fill,
+ // and transparent foreground text. The label never reserves bar travel.
+static void slotText(HDC dc,const std::string& value,int x,int y,int w,int h,int px,COLORREF ink,bool right=false){
+  if(w<1||h<1||value.empty())return;
+  auto old=SelectObject(dc,cachedFont(px,false));SetBkMode(dc,TRANSPARENT);SetTextColor(dc,ink);
+  RECT r{x,y,x+w,y+h};
+  DrawTextA(dc,value.c_str(),-1,&r,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX|(right?DT_RIGHT:DT_LEFT));
+  SelectObject(dc,old);
 }
-static void paintEQSlider(HDC dc,const Param& p,int x,int y,int w,int h,bool bipolar,bool on,int fontSize,COLORREF accent=rgb(35,140,35)){
-  const COLORREF bg=rgb(23,29,32),fill=on?accent:shade(accent,-85);
+static void paintSlotFill(HDC dc,const Param& p,int x,int y,int w,int h,bool bipolar,bool on,COLORREF accent){
+  if(w<2||h<2)return;
+  const COLORREF base=themeColor("col_main_bg2",rgb(52,57,63)),bg=shade(base,-27);
   rect(dc,x,y,w,h,bg);
-  if(p.value!="--"&&w>0){
-    const int pos=std::clamp((int)std::lround(p.norm*w),0,w),origin=bipolar?w/2:0;
-    rect(dc,x+std::min(pos,origin),y,std::abs(pos-origin),h,fill);
-    if(bipolar)line(dc,x+origin,y,x+origin,y+h-1,rgb(90,105,98));
+  if(p.value!="--"){
+    const int pos=std::clamp((int)std::lround(clamp01(p.norm)*(w-2)),0,w-2),origin=bipolar?(w-2)/2:0;
+    const COLORREF fill=mixColor(bg,accent,on?.73:.25);
+    rect(dc,x+1+std::min(pos,origin),y+1,std::abs(pos-origin),h-2,fill);
+    if(bipolar)line(dc,x+1+origin,y+1,x+1+origin,y+h-1,shade(bg,45));
   }
-  label(dc,p.value,x+1,y,w-2,h,fontSize,rgb(230,235,232),true,true);
+  nuageFrame(dc,x,y,w,h,shade(base,-7));
 }
-struct EQSliderDrag {HWND hwnd=nullptr;MediaTrack* track=nullptr;int panel=0,strip=0,fx=-1,band=0,x=0;bool freq=false,undo=false;double start=0;int rack=RackEQ;MediaTrack* dest=nullptr;};
+static void paintEQSlider(HDC dc,const Param& p,int x,int y,int w,int h,bool bipolar,bool on,int fontSize,COLORREF accent=rgb(35,140,35),const std::string& name=""){
+  paintSlotFill(dc,p,x,y,w,h,bipolar,on,accent);
+  const COLORREF ink=on?rgb(235,240,242):rgb(177,186,192);
+  if(name.empty())slotText(dc,p.value,x+3,y,w-6,h,fontSize,ink,true);
+  else{
+    const int valueW=std::min(w-6,std::max(w*42/100,(int)p.value.size()*fontSize*55/100+4));
+    slotText(dc,name,x+3,y,w-valueW-8,h,fontSize,ink);
+    slotText(dc,p.value,x+w-valueW-3,y,valueW,h,fontSize,ink,true);
+  }
+}
+static int eqFieldTop(int field){return field==0?0:10+(field-1)*10;}
+static int eqFieldHeight(int field){return field==0?10:9;}
+struct EQSliderDrag {HWND hwnd=nullptr;MediaTrack* track=nullptr;int panel=0,strip=0,fx=-1,band=0,x=0;bool freq=false,undo=false;double start=0;int rack=RackEQ;MediaTrack* dest=nullptr;bool q=false;};
 static EQSliderDrag g_eqDrag;
 static void finishEQDrag(bool release=true){
   if(!g_eqDrag.hwnd)return;
@@ -4042,32 +4061,32 @@ static bool beginEQSlider(HWND hwnd,int panel,int px,int py,int width,int height
   auto Y=[height](int v){return (int)std::lround(v*height/768.0);};
   const int top=rackHeaderTop(RackEQ)+20+NuageEQGraphH;
   int band=-1;
-  for(int i=0;i<4;++i)if(py>=Y(top+i*21)&&py<Y(top+i*21+19)){band=i;break;}
+  int field=-1;
+  for(int i=0;i<4;++i)for(int j=0;j<4;++j){const int start=top+i*NuageEQBandH+eqFieldTop(j);if(py>=Y(start)&&py<Y(start+eqFieldHeight(j))){band=3-i;field=j;break;}}
   if(band<0)return false;
   int strip=0;while(strip<7&&px>=(strip+1)*width/8)++strip;
   MediaTrack* tr=trackAt(g_bank+panel*8+strip);
   const int fx=channelStripFX(tr);
   if(fx<0||!apiFXNormalized||!apiFXSetNormalized)return true;
   const int x=strip*width/8,w=(strip+1)*width/8-x;
-  const auto r=eqRowGeometry(x,w);
-  if(px>=r.enableX&&px<r.enableX+r.enableW){
+  if(px<x+4||px>=x+w-4)return true;
+  if(field==0){
     const int p=nuageEQParam(tr,fx,band,"Enabled");
     if(p>=0){if(apiUndoBegin&&apiUndoEnd)apiUndoBegin(nullptr);
       qFXWrite(tr,fx,p,nuageEQBandOn(tr,fx,band)?0.:1.,true);
       if(apiUndoBegin&&apiUndoEnd)apiUndoEnd(nullptr,"ReaNuage EQ band",-1);}
     redrawNuageRacks();return true;
   }
-  const bool freq=px>=r.freqX&&px<r.freqX+r.freqW;
-  if(!freq&&!(px>=r.gainX&&px<r.gainX+r.gainW))return true;
-  const int p=nuageEQParam(tr,fx,band,freq?"Frequency":"Gain");if(p<0)return true;
+  const bool freq=field==2,q=field==3;
+  const int p=nuageEQParam(tr,fx,band,q?"Q":freq?"Frequency":"Gain");if(p<0)return true;
   finishEQDrag();
-  g_eqDrag={hwnd,tr,panel,strip,fx,band,px,freq,false,clamp01(apiFXNormalized(tr,fx,p))};
+  g_eqDrag={hwnd,tr,panel,strip,fx,band,px,freq,false,clamp01(apiFXNormalized(tr,fx,p))};g_eqDrag.q=q;
   SetCapture(hwnd);return true;
 }
 static void updateEQDrag(int px){
   if(!eqDragValid()){finishEQDrag();return;}
   const bool sendMode=g_eqDrag.rack==RackSends||g_eqDrag.rack==RackCues;
-  const int p=sendMode?-1:g_eqDrag.rack==RackStrip?preParam(g_eqDrag.track,g_eqDrag.fx,stripSpecs[g_eqDrag.band].names[g_eqDrag.freq?1:0]):nuageEQParam(g_eqDrag.track,g_eqDrag.fx,g_eqDrag.band,g_eqDrag.freq?"Frequency":"Gain");
+  const int p=sendMode?-1:g_eqDrag.rack==RackStrip?preParam(g_eqDrag.track,g_eqDrag.fx,stripSpecs[g_eqDrag.band].names[g_eqDrag.freq?1:0]):nuageEQParam(g_eqDrag.track,g_eqDrag.fx,g_eqDrag.band,g_eqDrag.q?"Q":g_eqDrag.freq?"Frequency":"Gain");
   if(!sendMode&&p<0){finishEQDrag();return;}
   if(px==g_eqDrag.x&&!g_eqDrag.undo)return;
   if(!g_eqDrag.undo&&apiUndoBegin&&apiUndoEnd){apiUndoBegin(nullptr);g_eqDrag.undo=true;}
@@ -4829,20 +4848,21 @@ static void paintChannelOverview(HDC dc,MediaTrack* tr,int panel,int x,int y,int
         else{const int slot=row+7;v="O"+std::to_string(row)+"  "+nuageOutputRoute(tr,slot);const int send=nuageRouteSend(tr,slot);on=auxSendValid(tr,send)&&auxValue(tr,send,"B_MUTE",0)<.5;accent=nuageOutputRouteColor();}
       }else if(rack==RackPre&&row<4){
         const int indices[]={1,0,4,5};const int i=indices[row];const auto p=preRead(tr,fx,i);
-        v=p.title+"  "+p.value;on=preActive(tr,fx,i);accent=i<4?rgb(47,191,47):rgb(133,171,191);
-        if(row<2){const auto slope=preRead(tr,fx,i+2);if(slope.value!="--")v+="  "+slope.value;}
+        on=preActive(tr,fx,i);accent=i<4?rgb(47,191,47):i==5?rgb(226,162,39):rgb(133,171,191);
+        if(i!=5){paintEQSlider(dc,p,left+3,sy,cw-6,sh,i==4,on,font,accent,p.title);continue;}
+        v=p.title+"  "+p.value;
       }else if(rack==RackInserts&&row<8){
         const int slot=(selected==RackInserts?g_unitFocus[panel].page:0)*8+row;
         const int f=insertFX(tr,slot);v=std::to_string(slot+1)+"  "+insertName(tr,f);on=f>=0&&apiFXGetEnabled&&apiFXGetEnabled(tr,f);accent=rgb(47,191,191);
       }else if(rack==RackSends&&row<8){
         const int send=nuageRouteSend(tr,row);const bool exists=auxSendValid(tr,send),pre=exists&&auxValue(tr,send,"I_SENDMODE",0)!=0;
         on=exists&&auxValue(tr,send,"B_MUTE",0)<.5;accent=sendColor(false,pre);
-        v=std::to_string(row+1)+"  "+(exists?std::string(pre?"P ":"F ")+auxDestinationName(tr,send)+"  "+sendRead(tr,row,false).value:"No Bus");
+        paintEQSlider(dc,sendRead(tr,row,false),left+3,sy,cw-6,sh,false,on,font,accent,exists?auxDestinationName(tr,send):"No Bus");continue;
       }else if(rack==RackCues&&row<8){
         const int logical=16+row/2,send=nuageRouteSend(tr,logical);const bool exists=auxSendValid(tr,send),pre=exists&&auxValue(tr,send,"I_SENDMODE",0)!=0;
         on=exists&&auxValue(tr,send,"B_MUTE",0)<.5;accent=sendColor(true,pre);
         if(row%2==0)v=std::to_string(row/2+1)+"  "+(exists?auxDestinationName(tr,send):"No Bus");
-        else if(exists)v=sendRead(tr,logical,false).value+"   "+sendRead(tr,logical,true).value;
+        else if(exists){paintEQSlider(dc,sendRead(tr,logical,false),left+3,sy,cw-6,sh,false,on,font,accent);continue;}
       }else if(rack==RackVCA&&row<4){
         const int group=vcaGroup(tr);v=row==0?vcaGroupName(group):vcaLabels[row-1];on=row==0?group>0:vcaOn(tr,row-1,group);
       }
@@ -4955,7 +4975,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
       for(int slot=0;slot<rackSlots(r);++slot){
         const int pitch=rackRowHeight(r,slot),rowTop=start+rackRowTop(r,slot);
         const int sy=Y(rowTop),sh=std::max(1,Y(rowTop+pitch-2)-sy);
-        line(dc,x+1,sy+sh,right-1,sy+sh,shade(base,-15));
+        line(dc,x+1,sy+sh+(r==RackEQ?1:0),right-1,sy+sh+(r==RackEQ?1:0),shade(base,-15));
         COLORREF bg=recess,fg=ink;
         std::string value;
         if(r==RackRouting){
@@ -4984,27 +5004,30 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
           if(tr)label(dc,"v",right-18,sy,12,sh,font(10),slotInk,true);
         }else if(r==RackPre){
           const int fx=channelStripFX(tr);const Param p=preRead(tr,fx,slot);
-          // Original N8 mixer-racks.filter and mixer-racks.gain colors.
-          const COLORREF accent=slot<4?rgb(47,191,47):rgb(133,171,191);
+          const COLORREF accent=slot<4?rgb(47,191,47):slot==5?rgb(226,162,39):rgb(133,171,191);
           const bool active=preActive(tr,fx,slot);
-          const COLORREF color=active?shade(accent,-80):recess;
-          rect(dc,x+4,sy,w-8,sh,color);
-          if(g_filterMode&&preIndex()==slot)rect(dc,x+4,sy,2,sh,accent);
-          label(dc,p.title,x+8,sy,w/2-7,sh,font(10),contrastInk(color),false,true);
-          label(dc,p.value,x+w/2,sy,w/2-6,sh,font(10),contrastInk(color),true);
+          if(slot==5){
+            const COLORREF c=active?mixColor(recess,accent,.75):recess;
+            rect(dc,x+4,sy,w-8,sh,c);nuageFrame(dc,x+4,sy,w-8,sh,shade(base,-7));
+            slotText(dc,p.title,x+8,sy,w/2-8,sh,font(10),contrastInk(c));
+            slotText(dc,p.value,x+w/2,sy,w/2-8,sh,font(10),contrastInk(c),true);
+          }else paintEQSlider(dc,p,x+4,sy,w-8,sh,slot==4,active,font(10),accent,p.title);
+          if(g_filterMode&&preIndex()==slot)nuageFrame(dc,x+4,sy,w-8,sh,shade(accent,12));
         }else if(r==RackEQ){
-          const int fx=channelStripFX(tr);
-          const Param gain=nuageEQRead(tr,fx,slot,false),freq=nuageEQRead(tr,fx,slot,true);
-          const bool on=nuageEQBandOn(tr,fx,slot),active=on&&nuageEQGlobalOn(tr,fx);
-          const auto r=eqRowGeometry(x,w);
-          const COLORREF accent=nuageEQColor(),color=active?accent:recess;
-          rect(dc,r.enableX,sy,r.enableW,sh,color);
-          label(dc,std::to_string(slot+1),r.enableX,sy,r.enableW,sh,font(10),contrastInk(color),true,true);
-          paintEQSlider(dc,gain,r.gainX,sy,r.gainW,sh,true,active,font(10));
-          paintEQSlider(dc,freq,r.freqX,sy,r.freqW,sh,false,active,font(10));
-          if(g_eqMode&&!g_filterMode&&!focused&&g_eqPage==slot){
-            const int sx=isAltHeld()?r.freqX:r.gainX,sw=isAltHeld()?r.freqW:r.gainW;
-            rect(dc,sx,sy+sh-2,sw,2,rgb(133,171,191));
+          const int fx=channelStripFX(tr),band=3-slot;
+          const bool active=nuageEQBandOn(tr,fx,band)&&nuageEQGlobalOn(tr,fx);
+          const COLORREF accent=nuageEQColor();
+          const int fs=font(9),bx=x+4,bw=w-8;
+          const int headH=std::max(1,Y(rowTop+10)-sy);
+          rect(dc,bx,sy,bw,headH,active?shade(accent,-53):recess);
+          slotText(dc,std::to_string(band+1),bx+3,sy,bw-6,headH,fs,active?rgb(220,235,222):ink);
+          const auto type=inlinePanParam(tr,fx,nuageEQParam(tr,fx,band,"Type"),"Type");
+          slotText(dc,type.value=="--"&&fx>=0&&(band==1||band==2)?"Bell":type.value,bx+3,sy,bw-6,headH,fs,active?rgb(220,235,222):ink,true);
+          for(int k=1;k<=3;++k){
+            const int dy=rowTop+eqFieldTop(k),yy=Y(dy),hh=std::max(1,Y(dy+eqFieldHeight(k))-yy);
+            const auto p=k==3?inlinePanParam(tr,fx,nuageEQParam(tr,fx,band,"Q"),"Q"):nuageEQRead(tr,fx,band,k==2);
+            paintEQSlider(dc,p,bx,yy,bw,hh,k==1,active,fs,accent,k==1?"Gain":k==2?"Freq":"Q");
+            if(g_eqMode&&!g_filterMode&&g_eqPage==band&&k==(isAltHeld()?2:1))nuageFrame(dc,bx,yy,bw,hh,shade(accent,25));
           }
         }else if(r==RackVCA){
           const int group=vcaGroup(tr);const bool active=slot>0&&vcaOn(tr,slot-1,group);
@@ -5053,14 +5076,14 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
           const bool exists=auxSendValid(tr,send),on=exists&&auxValue(tr,send,"B_MUTE",0)<.5,pre=exists&&auxValue(tr,send,"I_SENDMODE",0)!=0;
           const auto row=sendRowGeometry(x,w);const int cw=row.preX-row.muteX-1;
           const COLORREF accent=sendColor(cue,pre);
-          rect(dc,row.muteX,sy,cw,sh,on?accent:recess);
-          label(dc,std::to_string(slot+1),row.muteX,sy,cw,sh,font(10),contrastInk(on?accent:recess),true,true);
-          rect(dc,row.preX,sy,cw,sh,pre?accent:recess);
-          label(dc,pre?"P":"F",row.preX,sy,cw,sh,font(10),contrastInk(pre?accent:recess),true);
-          rect(dc,row.nameX,sy,row.nameW,sh,exists?shade(accent,-65):recess);
-          label(dc,exists?auxDestinationName(tr,send):"No Bus",row.nameX+2,sy,row.nameW-4,sh,font(10),themeColor(on?"mcp_sends_normal":"mcp_sends_muted",contrastInk(exists?shade(accent,-65):recess)));
-          paintEQSlider(dc,sendRead(tr,logical,isAltHeld()),row.levelX,sy,row.levelW,sh,isAltHeld(),on,font(10),accent);
-          if(g_auxMode&&!focused&&g_cueMode==cue&&g_auxPage==slot)rect(dc,row.levelX,sy+sh-2,row.levelW,2,rgb(133,171,191));
+          const Param p=sendRead(tr,logical,isAltHeld());
+          paintSlotFill(dc,p,x+4,sy,w-8,sh,isAltHeld(),on,accent);
+          const COLORREF fg=on?rgb(235,240,242):rgb(177,186,192);
+          slotText(dc,std::to_string(slot+1),row.muteX+2,sy,cw-2,sh,font(10),on?rgb(225,245,227):fg);
+          slotText(dc,pre?"P":"F",row.preX+1,sy,cw-2,sh,font(10),pre?rgb(245,206,121):fg);
+          slotText(dc,exists?auxDestinationName(tr,send):"No Bus",row.nameX+2,sy,row.nameW-2,sh,font(10),themeColor(on?"mcp_sends_normal":"mcp_sends_muted",fg));
+          slotText(dc,exists?p.value:"",row.levelX,sy,row.levelW-2,sh,font(10),fg,true);
+          if(g_auxMode&&!focused&&g_cueMode==cue&&g_auxPage==slot)nuageFrame(dc,x+4,sy,w-8,sh,shade(accent,25));
         }else{
           rect(dc,x+4,sy,w-8,sh,recess);
           label(dc,"Not implemented",x+8,sy,w-16,sh,font(10),contrastInk(recess),true);
@@ -5252,10 +5275,10 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
         const int bw=third/2,bx=contentX+third+(band%2)*bw+2,by=body+hh+(band/2)*4*row;
         const bool on=nuageEQBandOn(focus,fx,band)&&nuageEQGlobalOn(focus,fx);
         label(dc,std::to_string(band+1),bx,by,bw-4,row,font(10),ink);
-        paintEQSlider(dc,nuageEQRead(focus,fx,band,false),bx,by+row,bw-4,row-1,true,on,font(10));
-        paintEQSlider(dc,nuageEQRead(focus,fx,band,true),bx,by+2*row,bw-4,row-1,false,on,font(10));
+        paintEQSlider(dc,nuageEQRead(focus,fx,band,false),bx,by+row,bw-4,row-1,true,on,font(10),nuageEQColor(),"Gain");
+        paintEQSlider(dc,nuageEQRead(focus,fx,band,true),bx,by+2*row,bw-4,row-1,false,on,font(10),nuageEQColor(),"Freq");
         const auto q=inlinePanParam(focus,fx,nuageEQParam(focus,fx,band,"Q"),"Q");
-        paintEQSlider(dc,q,bx,by+3*row,bw-4,row-1,false,on,font(10));
+        paintEQSlider(dc,q,bx,by+3*row,bw-4,row-1,false,on,font(10),nuageEQColor(),"Q");
       }
       const int pf=surroundPanFX(focus),px=contentX+2*third+3,pw=contentW-2*third-6;
       for(int j=0;j<8;++j){
