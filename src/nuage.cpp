@@ -1109,7 +1109,7 @@ static void qAuto(MediaTrack* t,int v){
  for(auto& x:targets)apiSetAutoMode(x.track,v);
 }
 
-static int g_midiPorts[6]{-1,-1,-1,-1,-1,-1}; // QCon 1, QCon 2, Artist Transport (in/out)
+static int g_midiPorts[8]{-1,-1,-1,-1,-1,-1,-1,-1}; // QCon 1, QCon 2, Artist Transport (in/out)
 static bool g_bankFollowsSelection=false;
 static std::string midiSettingsPath(){
   char path[MAX_PATH]{};
@@ -1159,7 +1159,7 @@ static void reportPerf(bool force=false){
 static void readMidiSettings(){
   const std::string path=midiSettingsPath();
   g_bankFollowsSelection=GetPrivateProfileIntA("Navigation","BankFollowsSelection",0,path.c_str())!=0;
-  for(int i=0;i<6;++i){
+  for(int i=0;i<8;++i){
     const std::string key="Port"+std::to_string(i);
     g_midiPorts[i]=GetPrivateProfileIntA("MIDI",key.c_str(),-1,path.c_str());
   }
@@ -5515,15 +5515,15 @@ static constexpr int FaderBase=2000;
 static constexpr int AutomationBase=3000;
 static bool upperPages=false;
  // Use REAPER's project-local Track View screensets, not private bank bookmarks.
- static int trackViewActions[2][4]{};
+ static int trackViewActions[2][8]{};
  static bool trackViewsResolved=false;
  static int trackViewAction(int slot,bool save){
-  if(slot<0||slot>=4||!apiTransportSection||!apiTransportEnumAction)return 0;
+  if(slot<0||slot>=8||!apiTransportSection||!apiTransportEnumAction)return 0;
   if(!trackViewsResolved){
    auto* sec=apiTransportSection(0);if(!sec)return 0;
    for(int i=0;i<100000;++i){
     const char* n=nullptr;int id=apiTransportEnumAction(sec,i,&n);if(id<=0)break;if(!n)continue;
-    for(int j=0;j<4;++j)for(int mode=0;mode<2;++mode){
+    for(int j=0;j<8;++j)for(int mode=0;mode<2;++mode){
      std::string expected=std::string("Screenset: ")+(mode?"Save":"Load")+" track view #0"+std::to_string(j+1);
      if(expected==n)trackViewActions[mode][j]=id;
     }
@@ -6495,6 +6495,12 @@ class ILP2Surface final:public IReaperControlSurface{
     Unit(){for(auto &v:lastLights)for(int &x:v)x=-1;for(int &x:lastKnobsetLED)x=-1;}
   };
   Unit units[2];
+  midi_Input* deckInput=nullptr;
+  midi_Output* deckOutput=nullptr;
+  int deckCache[6][128]{};
+  bool deckHeld[6][128]{};
+  DWORD deckPress[8]{};
+  bool deckDownmix=false;
   midi_Input* transportInput=nullptr;
   midi_Output* transportOutput=nullptr;
   int transportLEDs[6+ExtraCount]{-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
@@ -7105,6 +7111,81 @@ class ILP2Surface final:public IReaperControlSurface{
     if(down)for(HWND w:g_windows)if(w)InvalidateRect(w,nullptr,FALSE);
     return true;
   }
+  void deckLight(int ch,int note,bool on){
+    if(!deckOutput)return;
+    int v=on?127:0;
+    if(deckCache[ch][note]!=v){deckCache[ch][note]=v;deckOutput->Send(0x90+ch,note,v,-1);}
+  }
+  void deckInvalidate(){for(auto& row:deckCache)for(int& v:row)v=-1;}
+  void deckSync(){
+    if(!deckOutput)return;
+    const int rack=unitFocused(g_focusOwner)?g_unitFocus[g_focusOwner].rack:currentInlineRack();
+    const int editor=PluginEdit::target(-1);
+    const int racks[]={RackVCA,RackPre,RackRouting,-1,RackSends,RackCues,RackInserts,RackStrip,RackEQ};
+    auto k=activeKnobset(unitFocused(g_focusOwner)?g_focusOwner:-1);
+    int pg=editor>=0?PluginEdit::current(editor):k.page?*k.page:0;
+    int count=editor>=0?PluginEdit::count(editor):k.count;
+    deckLight(0,0,editor<0&&g_openRack<0&&!g_channelSettings&&!g_panMode);
+    deckLight(0,1,pg>0);deckLight(0,2,pg+1<count);
+    for(int i=0;i<9;++i)deckLight(0,i+3,editor>=0?i==6:racks[i]==rack&&(i!=3||g_panMode||unitFocused(g_focusOwner)));
+    for(int i=0;i<6;++i)deckLight(1,i,(g_channelTypes&(1u<<i))!=0);
+    for(int i=0;i<4;++i)deckLight(1,6+i,g_channelAgent==i+1);
+    deckLight(1,10,false);deckLight(1,11,g_channelAllVisible);
+    for(int i=0;i<8;++i)deckLight(2,i,false);
+    deckLight(2,8,g_qLink);deckLight(2,9,false);deckLight(2,10,false);deckLight(2,11,false);
+    deckLight(3,0,g_bank>0);deckLight(3,1,g_channelBankMode);deckLight(3,2,g_bank+1<surfaceTrackCount());
+    const int aa[]={7,4,5,37,36,40,42,41,0};
+    for(int i=0;i<9;++i)deckLight(4,i,AutomationPanel::state(AutomationPanel::actions[aa[i]].cmd)>0);
+    bool cr=CRRemote::ready();
+    const char* names[]={"CR Dim","CR Main Mute","CR External Active","CR Reference","CR Phones Mute","CR Output Enable"};
+    for(int i=0;i<6;++i)deckLight(5,i,cr&&CRRemote::on(names[i]));
+    deckLight(5,6,cr&&CRRemote::soloMask()!=0);
+    deckLight(5,7,cr&&deckDownmix);
+    deckLight(5,8,false);
+    deckLight(5,20,cr&&CRRemote::on("CR Main Mute"));deckLight(5,21,cr&&CRRemote::on("CR Phones Mute"));deckLight(5,22,cr&&deckDownmix);
+  }
+  void deckProcess(MIDI_event_t* e){
+    if(!e||e->size<3)return;
+    int status=e->midi_message[0],ch=status&15,n=e->midi_message[1],v=e->midi_message[2];
+    if(ch>=6||n>=128||v>=128)return;
+    if((status&0xF0)==0xB0){
+      if(ch!=5)return;
+      int delta=(v&64)?-(v&63):(v&63);
+      if(!delta||!CRRemote::ready())return;
+      if(n==20||n==21){const char* p=CRRemote::levels[n-20];CRRemote::set(p,CRRemote::value(p)+std::clamp(delta,-8,8)/80.);}
+      else if(n==22){
+        if(!deckDownmix){int x=CRRemote::integer("CR Monitor",3);CRRemote::set("CR Monitor",std::clamp(x+(delta>0?1:-1),0,3)/3.);}
+        else{int x=CRRemote::integer("CR Downmix Slot",3);for(int i=x+(delta>0?1:-1);i>=0&&i<4;i+=(delta>0?1:-1))if(CRRemote::integer("CR Downmix "+std::to_string(i+1)+" Format",10)){CRRemote::set("CR Downmix Slot",i/3.);break;}}
+      }
+      return;
+    }
+    if((status&0xF0)!=0x90&&(status&0xF0)!=0x80)return;
+    bool down=(status&0xF0)==0x90&&v>0;
+    if(deckHeld[ch][n]==down)return;
+    deckHeld[ch][n]=down;
+    if(ch==2&&n<8){
+      if(down){deckPress[n]=GetTickCount();return;}
+      bool save=GetTickCount()-deckPress[n]>=650;
+      int cmd=MasterMFD::trackViewAction(n,save);
+      if(cmd&&apiJogCommand){apiJogCommand(cmd,0);if(!save){g_channelAgent=0;g_agentVisibility.clear();bankBy(-g_bank);}}
+      return;
+    }
+    if(!down)return;
+    if(ch==0&&n<12){const int ops[]={20,18,19,21,22,23,24,25,26,27,28,29};virtualFaderControl(ops[n]);}
+    else if(ch==1&&n<12){const int ops[]={70,71,72,73,74,75,76,77,78,45,-1,46};if(ops[n]>=0)virtualFaderControl(ops[n]);}
+    else if(ch==2){if(n==8)qLinkAction(0);else if(n==10)virtualFaderControl(83);else if(n==11)virtualFaderControl(79);}
+    else if(ch==3&&n<3)virtualFaderControl(80+n);
+    else if(ch==4&&n<9){const int aa[]={7,4,5,37,36,40,42,41,0};if(n==8)AutomationPanel::show();else AutomationPanel::execute(aa[n]);}
+    else if(ch==5&&CRRemote::ready()){
+      const char* names[]={"CR Dim","CR Main Mute","CR External Active","CR Reference","CR Phones Mute","CR Output Enable"};
+      if(n<6)CRRemote::toggle(names[n]);
+      else if(n==6)CRRemote::setMask(0);
+      else if(n==7||n==22)deckDownmix=!deckDownmix;
+      else if(n==8)MasterMFD::crInvoke(MasterMFD::CRBase+80);
+      else if(n==20||n==21)CRRemote::toggle(CRRemote::mutes[n-20]);
+    }
+    if(ch==5&&n==127)deckInvalidate();
+  }
   void virtualFaderControl(int op){
     finishEQDrag();closeRouteMenu();markAltUsed();
     if(op>=10000){bankBy(op-10000-g_bank);return;}
@@ -7368,9 +7449,12 @@ public:
     }
     if(g_midiPorts[5]>=0&&apiCreateMIDIOutput)
       transportOutput=apiCreateMIDIOutput(g_midiPorts[5],false,nullptr);
-    std::snprintf(configString,sizeof(configString),"%d %d %d %d %d %d",
+    if(g_midiPorts[6]>=0&&apiCreateMIDIInput){deckInput=apiCreateMIDIInput(g_midiPorts[6]);if(deckInput)deckInput->start();}
+    if(g_midiPorts[7]>=0&&apiCreateMIDIOutput)deckOutput=apiCreateMIDIOutput(g_midiPorts[7],false,nullptr);
+    deckInvalidate();
+    std::snprintf(configString,sizeof(configString),"%d %d %d %d %d %d %d %d",
                   g_midiPorts[0],g_midiPorts[1],g_midiPorts[2],g_midiPorts[3],
-                  g_midiPorts[4],g_midiPorts[5]);
+                  g_midiPorts[4],g_midiPorts[5],g_midiPorts[6],g_midiPorts[7]);
     refreshMixerTracks(true);
     if(g_bankFollowsSelection)requestSelectionBank(channelSettingsSelection());
     ensureWindows();for(HWND w:g_windows)if(w)
@@ -7393,6 +7477,8 @@ public:
     // Stop receiving before clearing outputs; motor-generated echoes
     // must not be interpreted as track volume changes on shutdown.
     for(auto& u:units)if(u.input)u.input->stop();
+    if(deckInput){deckInput->stop();delete deckInput;deckInput=nullptr;}
+    if(deckOutput){for(int ch=0;ch<6;++ch)for(int n=0;n<128;++n)if(deckCache[ch][n]>=0)deckOutput->Send(0x90+ch,n,0,-1);delete deckOutput;deckOutput=nullptr;}
     if(transportInput)transportInput->stop();
     for(int i=0;i<2;++i)resetUnit(i);
     resetTransport();
@@ -7464,6 +7550,7 @@ public:
       for(MIDI_event_t *event=items->EnumItems(&pos);event;event=items->EnumItems(&pos))
         {midiActivity=true;finishWheelUndo();process(i,event);}
     }
+    if(deckInput){deckInput->SwapBufs(GetTickCount());if(auto* items=deckInput->GetReadBuf()){int pos=0;for(auto* e=items->EnumItems(&pos);e;e=items->EnumItems(&pos)){deckProcess(e);midiActivity=true;}}}
     if(transportInput){
       transportInput->SwapBufs(GetTickCount());
       MIDI_eventlist *items=transportInput->GetReadBuf();
@@ -7509,15 +7596,15 @@ public:
     reconcileChannelSettings();
     if(g_routeMenu.open&&!routeMenuValid())closeRouteMenu();
     const DWORD now=GetTickCount();
-    if(midiActivity||now-lastFeedbackTick>=33){lastFeedbackTick=now;sync();syncTransport();}
+    if(midiActivity||now-lastFeedbackTick>=33){lastFeedbackTick=now;sync();syncTransport();deckSync();}
   }
 };
 static IReaperControlSurface* createSurface(const char*,const char*,int*){return new ILP2Surface();}
 // The four dropdowns use independent ports. Save selections immediately.
 // Re-add the control surface after changing ports to reopen MIDI devices.
 static LRESULT CALLBACK midiConfigProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
-  if(msg==WM_COMMAND&&LOWORD(wp)==4106&&HIWORD(wp)==BN_CLICKED){
-    g_bankFollowsSelection=SendMessageA(GetDlgItem(hwnd,4106),BM_GETCHECK,0,0)==BST_CHECKED;
+  if(msg==WM_COMMAND&&LOWORD(wp)==4108&&HIWORD(wp)==BN_CLICKED){
+    g_bankFollowsSelection=SendMessageA(GetDlgItem(hwnd,4108),BM_GETCHECK,0,0)==BST_CHECKED;
     const auto path=midiSettingsPath();
     WritePrivateProfileStringA("Navigation","BankFollowsSelection",g_bankFollowsSelection?"1":"0",path.c_str());
     g_pendingSelectionBank.set(nullptr);
@@ -7526,7 +7613,7 @@ static LRESULT CALLBACK midiConfigProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
   }
   if(msg==WM_COMMAND && HIWORD(wp)==CBN_SELCHANGE){
     const int which=LOWORD(wp)-4100;
-    if(which>=0 && which<6){
+    if(which>=0 && which<8){
       HWND combo=GetDlgItem(hwnd,4100+which);
       const int index=(int)SendMessageA(combo,CB_GETCURSEL,0,0);
       if(index>=0){
@@ -7548,12 +7635,12 @@ static HWND showSurfaceConfig(const char*,HWND parent,const char*){
   }
   readMidiSettings();
   HWND panel=CreateWindowExA(0,"ReaNuageMIDIPorts","",
-                WS_CHILD|WS_VISIBLE,0,0,460,244,parent,nullptr,g_dll,nullptr);
+                WS_CHILD|WS_VISIBLE,0,0,460,304,parent,nullptr,g_dll,nullptr);
   if(!panel)return nullptr;
-  const char* titles[6]={"QCon 1 MIDI Input","QCon 1 MIDI Output",
+  const char* titles[8]={"QCon 1 MIDI Input","QCon 1 MIDI Output",
                            "QCon 2 MIDI Input","QCon 2 MIDI Output",
-                           "Artist Transport In","Artist Transport Out"};
-  for(int i=0;i<6;++i){
+                           "Artist Transport In","Artist Transport Out","Stream Deck In","Stream Deck Out"};
+  for(int i=0;i<8;++i){
     CreateWindowExA(0,"STATIC",titles[i],WS_CHILD|WS_VISIBLE,
                     8,8+30*i,160,19,panel,nullptr,g_dll,nullptr);
     HWND combo=CreateWindowExA(0,"COMBOBOX","",
@@ -7578,10 +7665,10 @@ static HWND showSurfaceConfig(const char*,HWND parent,const char*){
     SendMessageA(combo,CB_SETCURSEL,chosen,0);
   }
   HWND follow=CreateWindowExA(0,"BUTTON","Bank follows track selection",WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_AUTOCHECKBOX,
-      8,188,430,24,panel,(HMENU)(INT_PTR)4106,g_dll,nullptr);
+      8,248,430,24,panel,(HMENU)(INT_PTR)4108,g_dll,nullptr);
   SendMessageA(follow,BM_SETCHECK,g_bankFollowsSelection?BST_CHECKED:BST_UNCHECKED,0);
   CreateWindowExA(0,"STATIC","Re-add this surface after changing MIDI ports.",
-      WS_CHILD|WS_VISIBLE,8,218,430,20,panel,nullptr,g_dll,nullptr);
+      WS_CHILD|WS_VISIBLE,8,278,430,20,panel,nullptr,g_dll,nullptr);
   return panel;
 }
 #include "soft_key_native_actions.h"
