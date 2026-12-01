@@ -224,25 +224,30 @@ static int g_previewRack=RackPre;
 static int g_routingPage=0;
 static const char* g_rackNames[RackCount]={"Routing","Pre","Inserts","EQ","Strip","Sends","Cues","VCA"};
 static int rackSlots(int rack){return rack==RackRouting?9:rack==RackPre?6:rack==RackEQ?4:rack==RackStrip?5:rack==RackSends||rack==RackInserts?8:rack==RackCues||rack==RackVCA?4:1;}
-static constexpr int NuageEQGraphH=52;
-static constexpr int NuageEQFieldH=14;
+static constexpr int NuageMixNameY=360;
+static constexpr int NuageEQGraphH=60;
+static constexpr int NuageEQFieldH=17;
 static constexpr int NuageEQBandH=4*NuageEQFieldH;
+static_assert(3+20+NuageEQGraphH+4*NuageEQBandH<=NuageMixNameY,"Expanded EQ must fit above fixed meter section");
 // Use identical design coordinates for painting and mouse hit-testing.
-static int stripRowHeight(int slot){return 20+(g_stripMode&&slot==g_stripPage?100:0);}
+static int stripRowHeight(int slot){return 20+(g_stripMode&&slot==g_stripPage?96:0);}
 static int rackRowTop(int rack,int slot){
   int y=0;for(int i=0;i<slot;++i)y+=rack==RackStrip?stripRowHeight(i):rack==RackEQ?NuageEQBandH:21;return y;
 }
 static int rackRowHeight(int rack,int slot){return rack==RackStrip?stripRowHeight(slot):rack==RackEQ?NuageEQBandH:21;}
 static int rackContentHeight(int rack){return rackRowTop(rack,rackSlots(rack))+(rack==RackEQ?NuageEQGraphH:0);}
+// Expanded EQ occupies the existing upper zone, never the meter/pan zone.
+static bool rackHeaderVisible(int rack){return g_openRack!=RackEQ||rack==RackEQ;}
 static int rackHeaderTop(int rack){
+  if(g_openRack==RackEQ&&rack==RackEQ)return 3;
   return 3+rack*20+(g_openRack>=0&&g_openRack<rack?rackContentHeight(g_openRack):0);
 }
-// Grow the upper zone only when the expanded rack needs it; both banks share the same rack state.
-static int mixNameY(){return std::max(360,rackHeaderTop(RackCount-1)+21);}
+static int mixNameY(){return NuageMixNameY;}
 static int rackHit(int y,int height){
   if(height<1)return -1;
   auto Y=[height](int p){return (int)std::lround(p*height/768.0);};
   for(int r=0;r<RackCount;++r){
+    if(!rackHeaderVisible(r))continue;
     const int top=rackHeaderTop(r);
     if(y>=Y(top)&&y<Y(top+18))return r;
   }
@@ -4959,6 +4964,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
     const bool selected=tr&&apiGetVal&&apiGetVal(tr,"I_SELECTED")>0.5;
     rect(dc,x+1,overview,w-2,height-overview,selected?shade(base,10):shade(base,i%2?-7:0));
     for(int r=0;r<RackCount;++r){
+      if(!rackHeaderVisible(r))continue;
       const int designTop=rackHeaderTop(r),top=Y(designTop);
       const bool expanded=g_openRack==r;
       const int hh=std::max(1,Y(designTop+18)-top);
@@ -5320,7 +5326,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
       const int gutter=std::max(2,w/28),inner=std::max(1,w-2*gutter);
       rect(dc,x,0,w,pluginEditing?encoder:height,blank);
       rect(dc,x+gutter,Y(3),inner,std::max(1,names-Y(9)),slab);
-      for(int r=0;r<RackCount;++r){const int top=Y(rackHeaderTop(r)),hh=std::max(1,Y(rackHeaderTop(r)+18)-top);
+      for(int r=0;r<RackCount;++r){if(!rackHeaderVisible(r))continue;const int top=Y(rackHeaderTop(r)),hh=std::max(1,Y(rackHeaderTop(r)+18)-top);
         nuageGradient(dc,x+1,top,w-2,hh,shade(header,14),shade(header,-12));nuageFrame(dc,x+1,top,w-2,hh,edge);
         if(g_openRack==r){const int sy=Y(rackHeaderTop(r)+20);rect(dc,x+1,sy,w-2,Y(rackHeaderTop(r)+20+rackContentHeight(r))-sy,shade(base,i%2?-35:-29));
           for(int j=0;j<rackSlots(r);++j){const int yy=Y(rackHeaderTop(r)+20+(r==RackEQ?NuageEQGraphH:0)+rackRowTop(r,j)+rackRowHeight(r,j)-2);line(dc,x+1,yy,right-1,yy,shade(base,-15));}}
