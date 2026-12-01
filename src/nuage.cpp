@@ -4597,6 +4597,35 @@ static void paintFocusStrip(HDC dc,MediaTrack* tr,int panel,int active,int x,int
     }else label(dc,"TRANSFER CURVE",cx+3,cy+ch-footH,cw-6,footH,tickFont,muted,true);
   }
 }
+// ILP2 focused dynamics: physical encoder assignments are unchanged.
+static void paintFocusDynamicsKnobs(HDC dc,MediaTrack* tr,int panel,int x,int y,int w,int h,COLORREF base,COLORREF ink){
+  if(w<200||h<100){paintFocusStrip(dc,tr,panel,g_unitFocus[panel].page,x,y,w,h,base,ink);return;}
+  const int fx=channelStripFX(tr),active=g_unitFocus[panel].page,controlsH=h*55/100;
+  const int hh=std::max(12,controlsH/9),rowH=(controlsH-hh-3)/3;
+  const int fs=std::clamp(rowH/4,8,11);
+  for(int m=0;m<5;++m){
+    const int left=x+m*w/5,right=x+(m+1)*w/5,cw=right-left;
+    const bool on=stripOn(tr,fx,m)&&(!apiFXGetEnabled||apiFXGetEnabled(tr,fx));
+    const COLORREF accent=stripModuleColor(m),head=on?accent:shade(base,7);
+    nuageGradient(dc,left+1,y,cw-2,controlsH,shade(base,8),shade(base,-8));
+    rect(dc,left+2,y+2,cw-4,hh,head);
+    label(dc,stripSpecs[m].title,left+3,y+2,cw-6,hh,fs,contrastInk(head),true,true);
+    for(int j=0;j<6;++j){
+      if(!focusStripNames[m][j])continue;
+      const int param=preParam(tr,fx,focusStripNames[m][j]);
+      if(param<0)continue;
+      const auto p=inlinePanParam(tr,fx,param,focusStripLabels[m][j]);
+      const int k=j%2,cy=y+hh+3+(j/2)*rowH,cx=left+(2*k+1)*cw/4;
+      const int radius=std::min({cw/5,(rowH-2*fs-3)/2,16});
+      if(radius>=4)drawKnob(dc,cx,cy+radius+1,radius,p.norm,on?accent:shade(accent,-45));
+      label(dc,p.title,left+k*cw/2+1,cy+2*std::max(0,radius)+2,cw/2-2,fs,fs,ink,true);
+      label(dc,p.value,left+k*cw/2+1,cy+2*std::max(0,radius)+2+fs,cw/2-2,fs,fs,ink,true);
+    }
+    if(m==active)nuageFrame(dc,left+1,y,cw-2,controlsH,shade(nuageHeader(base),30));
+  }
+  // Retain the transfer curves and real plug-in GR meters below the knobs.
+  paintFocusStrip(dc,tr,panel,active,x,y+controlsH+2,w,h-controlsH-2,base,ink);
+}
 static double nuageMeterDepth(double db){return 1.0-clamp01((db+60.0)/63.0);}
 // The bar state belongs to the persistent panel bitmap, not the audio thread.
 struct MeterPixels {int channels=0;std::array<int,16> height{};};
@@ -5050,11 +5079,13 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
     const COLORREF meterBg=rgb((int)std::lround(GetRValue(recess)*meterTint),
                              (int)std::lround(GetGValue(recess)*meterTint),
                              (int)std::lround(GetBValue(recess)*meterTint));
-    const COLORREF meterInk=contrastInk(meterBg);
+    const COLORREF meterInk=themeColor("col_vudbscale",contrastInk(meterBg));
     const int wellTop=mTop-Y(6);
     const int panTop=meters+Y(2),panBottom=wellTop-Y(2);
     rect(dc,x+2,panTop,w-4,std::max(1,panBottom-panTop),meterBg);
+    nuageFrame(dc,x+2,panTop,w-4,std::max(1,panBottom-panTop),shade(base,10));
     rect(dc,x+2,wellTop,w-4,std::max(1,encoder-Y(3)-wellTop),meterBg);
+    nuageFrame(dc,x+2,wellTop,w-4,std::max(1,encoder-Y(3)-wellTop),shade(base,10));
     // Draw the spatial grid directly over the full-width pan well.
     for(int j=1;j<5;++j){
       const int d=j*graphSide/5;
@@ -5125,16 +5156,17 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
       rect(dc,x+w/7,encoder+Y(4),w*5/7,std::max(2,Y(4)),shade(accent,-20));
       nuageFrame(dc,x+w/7,encoder+Y(4),w*5/7,std::max(2,Y(4)),shade(base,-35));
       const auto sw=PluginEdit::active(panel)?EncoderSwitch{"ON",PluginEdit::isToggle(panel,i),p.norm>=.5}:focused?focusSwitch(focus,focusCell(focus,panel,i),panel,i):encoderSwitch(tr,panel,i);
-      const int swW=sw.available?std::min(w/3,std::max(32,Y(48))):0;
-      label(dc,p.title,x+5,encoder+Y(10),std::max(1,w-10-swW-(swW?3:0)),Y(20),font(12),ink,true,true);
-      if(swW){
-        const int sx=right-5-swW,sy=encoder+Y(10),sh=Y(20);
-        const bool shapeButton=focused&&focusShapeChoice(focus,panel,i)>=0;
-        const COLORREF sbg=shapeButton?(sw.on?rgb(81,174,65):rgb(32,65,39)):(sw.on?accent:recess);
-        rect(dc,sx,sy,swW,sh,sbg);
+      const int swW=sw.available?std::min(w-10,std::max(w/2,Y(42))):0;
+      label(dc,p.title,x+5,encoder+Y(9),std::max(1,w-10),Y(17),font(11),ink,true,true);
+      if(swW>0){
+        const int sx=x+5,sy=encoder+Y(49),sh=Y(14);
+        const bool amber=sw.label=="PHASE"||sw.label=="PRE"||sw.label=="POST";
+        const COLORREF lamp=amber?rgb(226,162,39):rgb(60,202,53);
+        const COLORREF sbg=sw.on?lamp:shade(lamp,-95);
+        rect(dc,sx,sy,swW,sh,sbg);nuageFrame(dc,sx,sy,swW,sh,edge);
         label(dc,sw.label,sx+1,sy,swW-2,sh,font(10),contrastInk(sbg),true,true);
       }
-      const int bx=x+5,bw=w-10,by=encoder+Y(27),bh=Y(28);
+      const int bx=x+5,bw=w-10,by=encoder+Y(27),bh=Y(21);
       rect(dc,bx,by,bw,bh,shade(base,-38));
       nuageFrame(dc,bx,by,bw,bh,shade(base,-20));
       const int shapeChoice=focused?focusShapeChoice(focus,panel,i):-1;
@@ -5183,7 +5215,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
     const std::string focusTitle=PluginEdit::active(panel)?"PLUG-IN EDIT   |   PAGE "+std::to_string(PluginEdit::current(panel)+1)+" / "+std::to_string(PluginEdit::count(panel)):std::string(focusModeName(panel))+(pages.page?"   |   PAGE "+std::to_string(*pages.page+1)+" / "+std::to_string(pages.count):"");
     label(dc,focusTitle,contentX+6,top,contentW-12,Y(21),font(13),ink,true,true);
     if(rack==RackStrip){
-      paintFocusStrip(dc,focus,panel,g_unitFocus[panel].page,contentX+3,body,contentW-6,h,base,ink);
+      paintFocusDynamicsKnobs(dc,focus,panel,contentX+3,body,contentW-6,h,base,ink);
     }else if(rack==RackEQ||rack==RackPre){
       const int gx=contentX+Y(35),gy=body+Y(6),gw=contentRight-gx-Y(12),gh=std::max(8,h-Y(30));
       paintNuageEQGraph(dc,focus,channelStripFX(focus),gx,gy,gw,gh);
