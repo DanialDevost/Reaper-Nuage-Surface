@@ -172,6 +172,8 @@ static bool g_perfDisplay=true,g_perfMap=true,g_perfFeedback=true;
 enum PerfBucket {PerfRun,PerfInput,PerfMixer,PerfChunk,PerfSelection,PerfFeedback,PerfFull,PerfLive,PerfBlit,PerfCount};
 struct PerfStat {long long ticks=0,max=0;unsigned long long calls=0;};
 static PerfStat g_perf[PerfCount]{};
+struct MeterPerf {unsigned long long peakQueries=0,cacheHits=0,silentSkips=0,grDraws=0,grSkips=0;};
+static MeterPerf g_meterPerf{};
 static long long perfNow(){LARGE_INTEGER t{};QueryPerformanceCounter(&t);return t.QuadPart;}
 struct PerfScope {
   PerfBucket bucket;long long start;
@@ -1150,9 +1152,10 @@ static unsigned long long processCPU100ns(){
 static void startPerfLog(){
   g_perfDisplay=g_perfMap=g_perfFeedback=true;
   for(auto& p:g_perf)p=PerfStat{};
+  g_meterPerf=MeterPerf{};
   g_perfLastReport=GetTickCount();g_perfLastCPU=processCPU100ns();
   FILE* out=std::fopen(perfLogPath().c_str(),"w");
-  if(out){std::fprintf(out,"ReaNuage v0.3h performance diagnostics (wall time; nested buckets are not additive)\nCtrl+F9 display, Ctrl+F10 mixer scans, Ctrl+F11 MIDI feedback; session-only switches.\n");std::fclose(out);}
+  if(out){std::fprintf(out,"ReaNuage adaptive meter performance diagnostics (wall time; nested buckets are not additive)\nCtrl+F9 display, Ctrl+F10 mixer scans, Ctrl+F11 MIDI feedback; session-only switches.\n");std::fclose(out);}
 }
 static void reportPerf(bool force=false){
   const DWORD now=GetTickCount(),elapsed=now-g_perfLastReport;
@@ -1167,8 +1170,11 @@ static void reportPerf(bool force=false){
     std::fprintf(out,"\n%lu ms | display=%d map=%d feedback=%d | REAPER process CPU=%.2f%% (%lu logical CPUs; %.3f cores)\n",(unsigned long)elapsed,(int)g_perfDisplay,(int)g_perfMap,(int)g_perfFeedback,100.*cores/std::max(1UL,si.dwNumberOfProcessors),(unsigned long)si.dwNumberOfProcessors,cores);
     const char* names[]={"Run total","MIDI input + actions","Mixer scan","Folder state chunks","Focus selection","MIDI feedback","Full display paint","Live display paint","Bitmap blit"};
     for(int i=0;i<PerfCount;++i){const auto& p=g_perf[i];std::fprintf(out,"%-22s calls=%llu total=%.2f ms rate=%.2f ms/s max=%.3f ms\n",names[i],p.calls,p.ticks*ms,p.ticks*ms*1000./elapsed,p.max*ms);}
+    std::fprintf(out,"Meter peak API=%llu cache hits=%llu silent polls skipped=%llu GR draws=%llu GR unchanged=%llu\n",
+      g_meterPerf.peakQueries,g_meterPerf.cacheHits,g_meterPerf.silentSkips,g_meterPerf.grDraws,g_meterPerf.grSkips);
     std::fclose(out);
   }
+  g_meterPerf=MeterPerf{};
   for(auto& p:g_perf)p=PerfStat{};
   g_perfLastReport=now;g_perfLastCPU=cpu;
 }
@@ -4510,26 +4516,32 @@ struct LiveGR {
   MediaTrack* tr=nullptr;int module=0,x=0,y=0,w=0,h=0;
   bool vertical=false;int tx=0,ty=0,tw=0,th=0,font=10;
   COLORREF bg=0,fill=0,textBg=0,ink=0;
+  int lastPixels=-1,lastText=-2;
 };
 static std::vector<LiveGR> g_liveGR[2];
-static void paintLiveGR(HDC dc,const LiveGR& m){
+static bool paintLiveGR(HDC dc,LiveGR& m){
   const int fx=routeValid(m.tr)?channelStripFX(m.tr):-1;
   const int p=preParam(m.tr,fx,stripSpecs[m.module].meter);
   const bool available=p>=0&&apiFXNormalized;
   const bool on=available&&stripOn(m.tr,fx,m.module)&&(!apiFXGetEnabled||apiFXGetEnabled(m.tr,fx));
   const double n=on?clamp01(apiFXNormalized(m.tr,fx,p)):0.;
-  rect(dc,m.x,m.y,m.w,m.h,m.bg);
-  if(m.vertical){
-    rect(dc,m.x,m.y,m.w,(int)std::lround(m.h*n),m.fill);
+  const int pixels=(int)std::lround((m.vertical?m.h:m.w)*n);
+  const int tenth=available?(int)std::lround(n*(m.module==0?800.:240.)):-1;
+  const bool barChanged=pixels!=m.lastPixels,textChanged=m.vertical&&tenth!=m.lastText;
+  if(!barChanged&&!textChanged){++g_meterPerf.grSkips;return false;}
+  if(barChanged){
+    rect(dc,m.x,m.y,m.w,m.h,m.bg);
+    if(m.vertical)rect(dc,m.x,m.y,m.w,pixels,m.fill);
+    else rect(dc,m.x+m.w-pixels,m.y,pixels,m.h,m.fill);
+  }
+  if(textChanged){
     rect(dc,m.tx,m.ty,m.tw,m.th,m.textBg);
     char buf[32]{};
-    if(available)std::snprintf(buf,sizeof(buf),"GR %.1f dB",n*(m.module==0?80.:24.));
+    if(available)std::snprintf(buf,sizeof(buf),"GR %.1f dB",tenth/10.);
     else std::snprintf(buf,sizeof(buf),"GR --");
     label(dc,buf,m.tx,m.ty,m.tw,m.th,m.font,m.ink,true,true);
-  }else{
-    const int fill=(int)std::lround(m.w*n);
-    rect(dc,m.x+m.w-fill,m.y,fill,m.h,m.fill);
   }
+  m.lastPixels=pixels;m.lastText=tenth;++g_meterPerf.grDraws;return true;
 }
 static void paintFocusStrip(HDC dc,MediaTrack* tr,int panel,int active,int x,int y,int w,int h,COLORREF base,COLORREF ink,bool single=false){
   if(w<60||h<35)return;
@@ -4626,8 +4638,8 @@ static void paintFocusStrip(HDC dc,MediaTrack* tr,int panel,int active,int x,int
     if(hasGR){
       const int mx=gx+gw+6,mw=std::max(3,meterW-5);
       LiveGR mtr{tr,m,mx,gy,mw,gh,true,cx+3,cy+ch-footH,cw-6,footH,tickFont,bg,grColor,shade(base,-8),ink};
-      if(panel>=0&&panel<2)g_liveGR[panel].push_back(mtr);
       paintLiveGR(dc,mtr);
+      if(panel>=0&&panel<2)g_liveGR[panel].push_back(mtr);
       for(int i=0;i<=4;++i){
         const int yy=gy+(gh-1)*i/4;
         line(dc,mx+mw,yy,mx+mw+3,yy,muted);
@@ -4666,7 +4678,25 @@ static void paintFocusDynamicsKnobs(HDC dc,MediaTrack* tr,int panel,int x,int y,
 }
 static double nuageMeterDepth(double db){return 1.0-clamp01((db+60.0)/63.0);}
 // The bar state belongs to the persistent panel bitmap, not the audio thread.
-struct MeterPixels {int channels=0;std::array<int,16> height{};};
+struct MeterPixels {
+  int channels=0;std::array<int,16> height{};
+  ULONGLONG lastPoll=0,quietSince=0;
+  int lastPlayState=-1;
+};
+// UI-thread sample cache; reuse only within 8 ms, including Master MFD.
+struct MeterSample {ULONGLONG at=0;int channels=0;std::array<double,16> peak{};};
+static std::map<MediaTrack*,MeterSample> g_meterSamples;
+static ReaProject* g_meterSampleProject=nullptr;
+static const MeterSample& meterSample(MediaTrack* tr,int count,ULONGLONG now){
+  auto* project=wheelProject();
+  if(project!=g_meterSampleProject||g_meterSamples.size()>=64){g_meterSamples.clear();g_meterSampleProject=project;}
+  auto& sample=g_meterSamples[tr];
+  count=std::clamp(count,1,16);
+  if(sample.at&&now-sample.at<=8&&sample.channels>=count){++g_meterPerf.cacheHits;return sample;}
+  sample.at=now;sample.channels=count;
+  for(int c=0;c<count;++c){sample.peak[c]=apiGetTrackUIPeak?apiGetTrackUIPeak(tr,c):0.;if(apiGetTrackUIPeak)++g_meterPerf.peakQueries;}
+  return sample;
+}
 struct LiveMeterLayout {
   MediaTrack* tr=nullptr;int x=0,right=0,top=0,bottom=0,height=0,scaleW=0,faderW=0;
   COLORREF bg=0,ink=0,base=0;
@@ -4749,16 +4779,28 @@ static void meterDirty(HWND hwnd,int x,int y,int w,int h){
 static bool paintMeterBars(HDC dc,HWND hwnd,MediaTrack* tr,int left,int top,int width,int height,
                            COLORREF bg,MeterPixels& state,bool full,bool focus){
   if(width<=0||height<=0)return false;
-  const int ch=std::min(channelCount(tr),width);
+  const auto now=GetTickCount64();
+  const int play=apiPlayState?apiPlayState():0;
+  const bool transportChanged=play!=state.lastPlayState;
+  const bool quiet=state.quietSince&&now-state.quietSince>=500;
+  const ULONGLONG interval=(play&5)?32:48;
+  if(!full&&!transportChanged&&quiet&&state.lastPoll&&now-state.lastPoll+1<interval){
+    ++g_meterPerf.silentSkips;return false;
+  }
+  const int ch=std::min(full||state.channels<1?channelCount(tr):state.channels,width);
   const int gap=focus?(width>=ch*3?1:0):(width>=ch*4?2:width>=ch*2?1:0);
   const int usable=std::max(ch,width-gap*(ch-1)),bottom=top+height;
   const bool reset=full||ch!=state.channels;
-  if(reset){rect(dc,left,top,width,height,bg);state=MeterPixels{};state.channels=ch;}
+  if(reset){rect(dc,left,top,width,height,bg);state.height.fill(0);if(ch!=state.channels)state.quietSince=0;state.channels=ch;}
+  state.lastPoll=now;state.lastPlayState=play;
+  const auto& sample=meterSample(tr,ch,now);
+  bool signal=false;
   int dirtyTop=bottom,dirtyBottom=top,dirtyLeft=left+width,dirtyRight=left;
   for(int c=0;c<ch;++c){
     const int bx=left+c*usable/ch+c*gap,barW=(c+1)*usable/ch-c*usable/ch;
-    const double peak=apiGetTrackUIPeak?apiGetTrackUIPeak(tr,c):0.;
+    const double peak=sample.peak[c];
     const int h=(int)std::lround(height*(1.-nuageMeterDepth(ampDB(peak))));
+    signal|=h>0;
     const int old=state.height[c];
     if(h==old)continue;
     if(h>old){if(!paintMeterSlice(dc,bx,bottom,barW,height,old,h))continue;}
@@ -4768,6 +4810,7 @@ static bool paintMeterBars(HDC dc,HWND hwnd,MediaTrack* tr,int left,int top,int 
     dirtyBottom=std::max(dirtyBottom,bottom-std::min(h,old));
     dirtyLeft=std::min(dirtyLeft,bx);dirtyRight=std::max(dirtyRight,bx+barW);
   }
+  if(signal)state.quietSince=0;else if(!state.quietSince||transportChanged)state.quietSince=now;
   if(reset){meterDirty(hwnd,left,top,width,height);return true;}
   if(dirtyBottom>dirtyTop){meterDirty(hwnd,dirtyLeft,dirtyTop,dirtyRight-dirtyLeft,dirtyBottom-dirtyTop);return true;}
   return false;
@@ -4834,10 +4877,12 @@ static bool updateLivePanel(HWND hwnd,int panel,bool controls){
       if(l.tr&&l.tr==trackAt(g_bank+panel*8+i)&&routeValid(l.tr))
         dirty|=paintMeterFader(dc,hwnd,l,panel,i,false);
     }
-    for(const auto& m:g_liveGR[panel]){
+    for(auto& m:g_liveGR[panel]){
       if(!routeValid(m.tr))continue;
-      paintLiveGR(dc,m);meterDirty(hwnd,m.x,m.y,m.w,m.h);
-      if(m.vertical)meterDirty(hwnd,m.tx,m.ty,m.tw,m.th);
+      const int oldPixels=m.lastPixels,oldText=m.lastText;
+      if(!paintLiveGR(dc,m))continue;
+      if(oldPixels!=m.lastPixels)meterDirty(hwnd,m.x,m.y,m.w,m.h);
+      if(m.vertical&&oldText!=m.lastText)meterDirty(hwnd,m.tx,m.ty,m.tw,m.th);
       dirty=true;
     }
   }
@@ -4934,7 +4979,7 @@ static void paintChannelMiniGraphs(HDC dc,MediaTrack* tr,int panel,int x,int y,i
         label(dc,stripSpecs[m].title,bx+1,gy,cellW-2,std::max(10,gh/3),font,on?stripColor():ink,true,true);
         if(stripSpecs[m].meter&&gh>16){
           LiveGR meter{tr,m,bx+3,gy+gh/2,std::max(1,cellW-6),std::max(2,gh/3),false,0,0,0,0,font,bg,rgb(224,189,55),0,0};
-          g_liveGR[panel].push_back(meter);paintLiveGR(dc,meter);
+          paintLiveGR(dc,meter);g_liveGR[panel].push_back(meter);
         }else label(dc,on?"ON":"OFF",bx+1,gy+gh/2,cellW-2,gh/2,font,ink,true);
       }
     }
@@ -4942,6 +4987,11 @@ static void paintChannelMiniGraphs(HDC dc,MediaTrack* tr,int panel,int x,int y,i
 }
 static void paintPanel(HDC dc,HWND hwnd,int panel){
   PerfScope perf(PerfFull);RenderCacheScope cacheScope;
+  // Retain silence history across full paints, but never across banked tracks.
+  const auto previousFocus=g_focusMeter[panel];
+  std::array<MediaTrack*,8> previousTracks{};
+  std::array<MeterPixels,8> previousPixels{};
+  for(int i=0;i<8;++i){previousTracks[i]=g_liveMeters[panel][i].tr;previousPixels[i]=g_liveMeters[panel][i].pixels;}
   g_liveGR[panel].clear();g_focusMeter[panel]=FocusMeter{};for(auto& m:g_liveMeters[panel])m=LiveMeterLayout{};
   RECT bounds{};GetClientRect(hwnd,&bounds);
   const int width=std::max(1,(int)bounds.right),height=std::max(1,(int)bounds.bottom);
@@ -5077,7 +5127,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
           if(spec.meter&&on&&apiFXNormalized&&preParam(tr,fx,spec.meter)>=0){
             const int mw=std::max(1,w/2-9),mx=right-5-mw,mh=std::max(1,hh-4);
             LiveGR m{tr,slot,mx,sy+2,mw,mh,false,0,0,0,0,10,recess,rgb(224,189,55),0,0};
-            g_liveGR[panel].push_back(m);paintLiveGR(dc,m);
+            paintLiveGR(dc,m);g_liveGR[panel].push_back(m);
           }
           if(g_stripMode&&g_stripPage==slot){
             const int half=(w-10)/2,body=sy+hh+Y(4),bh=sh-hh-Y(7);
@@ -5165,6 +5215,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
       }
       const int scaleW=std::min(24,w/4),faderW=std::min(23,w/4);
       g_liveMeters[panel][i]={tr,x,right,mTop,mBottom,height,scaleW,faderW,meterBg,meterInk,base};
+      if(previousTracks[i]==tr)g_liveMeters[panel][i].pixels=previousPixels[i];
       paintLiveMeter(dc,g_liveMeters[panel][i],panel,i);
       static constexpr int ticks[]={3,0,-12,-24,-36,-48,-60};
       for(int db:ticks){
@@ -5245,6 +5296,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
     rect(dc,mx,Y(52),mr-mx,panelBottom-Y(52),shade(base,-38));
     label(dc,"LEVEL",mx,Y(52),mr-mx,Y(21),font(10),contrastInk(shade(base,-38)),true,true);
     g_focusMeter[panel]={focus,barsX,mt,barsW,std::max(1,mb-mt)};
+    if(previousFocus.track==focus)g_focusMeter[panel].pixels=previousFocus.pixels;
     paintFocusMeterLive(dc,panel);
     for(int db:{3,0,-12,-24,-36,-48,-60}){
       const int yy=mt+(int)std::lround((mb-mt)*nuageMeterDepth(db));
@@ -5390,6 +5442,13 @@ static void endILP2Drag(HWND hwnd){
 static void toggleILP2Maximize(HWND hwnd){
   ShowWindow(hwnd,IsZoomed(hwnd)?SW_RESTORE:SW_MAXIMIZE);
 }
+// Explicit invalidations remain immediate. Project-state notifications
+// are coalesced; safety paint covers automation and unreported changes.
+struct PanelRefreshState {
+  ReaProject* project=nullptr;int change=-1,play=-1;
+  DWORD lastProbe=0;bool changed=false;
+};
+static PanelRefreshState g_panelRefresh[2]{};
 static LRESULT CALLBACK winProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
   switch(msg){
     // 16 ms nominal peak refresh (~60 Hz), no global timer-resolution change.
@@ -5400,7 +5459,20 @@ static LRESULT CALLBACK winProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
       if(panel<0||panel>1)return 0;
       const DWORD now=GetTickCount();
       const bool menu=g_routeMenu.open&&g_routeMenu.panel==panel;
-      if(!g_frameDCs[panel]||!g_lastFullPaint[panel]||now-g_lastFullPaint[panel]>=(menu?50:200)){
+      auto& refresh=g_panelRefresh[panel];
+      const int play=apiPlayState?apiPlayState():0;
+      if(!refresh.lastProbe||now-refresh.lastProbe>=64||play!=refresh.play){
+        refresh.lastProbe=now;
+        auto* project=wheelProject();
+        const int change=apiProjectChangeCount?apiProjectChangeCount(project):-1;
+        refresh.changed|=project!=refresh.project||change!=refresh.change||play!=refresh.play;
+        refresh.project=project;refresh.change=change;refresh.play=play;
+      }
+      const DWORD age=now-g_lastFullPaint[panel];
+      const DWORD safety=menu?50:(play&5)?500:1000;
+      const bool noticeExpired=!g_routeNotice.empty()&&(int)(g_routeNoticeUntil-now)<=0&&(int)(g_routeNoticeUntil-g_lastFullPaint[panel])>0;
+      if(!g_frameDCs[panel]||!g_lastFullPaint[panel]||age>=safety||
+         (refresh.changed&&age>=100)||noticeExpired){
         g_livePaintPending[panel]=false;InvalidateRect(hwnd,nullptr,FALSE);
       }else if(!menu&&!GetUpdateRect(hwnd,nullptr,FALSE)){
         const bool controls=now-g_lastControlPaint[panel]>=50;
@@ -5535,6 +5607,9 @@ static LRESULT CALLBACK winProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         if(!fast&&(g_perfDisplay||!g_lastFullPaint[panel])){
           paintPanel(g_frameDCs[panel],hwnd,panel);
           g_lastFullPaint[panel]=g_lastControlPaint[panel]=GetTickCount();
+          auto& refresh=g_panelRefresh[panel];refresh.project=wheelProject();
+          refresh.change=apiProjectChangeCount?apiProjectChangeCount(refresh.project):-1;
+          refresh.play=apiPlayState?apiPlayState():0;refresh.lastProbe=g_lastFullPaint[panel];refresh.changed=false;
         }
         const RECT& dirty=ps.rcPaint;
         {PerfScope perf(PerfBlit);BitBlt(dc,dirty.left,dirty.top,dirty.right-dirty.left,dirty.bottom-dirty.top,g_frameDCs[panel],dirty.left,dirty.top,SRCCOPY);}
@@ -6254,7 +6329,7 @@ static void model(){
 // parameter bank. A change on a QCon or plug-in GUI must refresh the MFD
 // even when its corresponding parameter is not in the bottom eight cells.
 static void graphSignature(std::string& sig){
- if(page==0&&(graphPage()||sub==0)){MediaTrack* t=selected();if(routeValid(t)&&apiGetTrackUIPeak){int n=apiGetVal?std::clamp((int)apiGetVal(t,"I_NCHAN"),1,16):2;for(int c=0;c<n;++c)sig+=":"+std::to_string((int)std::lround(ampDB(apiGetTrackUIPeak(t,c))*2));}}
+ if(page==0&&(graphPage()||sub==0)){MediaTrack* t=selected();if(routeValid(t)&&apiGetTrackUIPeak){int n=channelCount(t);const auto& sample=meterSample(t,n,GetTickCount64());for(int c=0;c<n;++c)sig+=":"+std::to_string((int)std::lround(ampDB(sample.peak[c])*2));}}
  if(!graphPage())return;
  RenderCacheScope cache;
  MediaTrack* tr=selected();sig+="|graph:"+std::to_string(sub)+":"+std::to_string(processingPage)+":"+focusGuid(tr);
@@ -6372,7 +6447,8 @@ static void masterMeter(HDC dc,MediaTrack* tr,int x,int y,int w,int h){
  rect(dc,x,y,w,h,rgb(12,16,19));if(!routeValid(tr))return;
  const int n=apiGetVal?std::clamp((int)apiGetVal(tr,"I_NCHAN"),1,16):2;
  const int width=std::max(2,(w-27)/n),top=y+7,bottom=y+h-24,mh=bottom-top;
- for(int c=0;c<n;++c){int xx=x+3+c*width;double db=apiGetTrackUIPeak?ampDB(apiGetTrackUIPeak(tr,c)):-90.;int fill=(int)std::lround(mh*(1.-nuageMeterDepth(db)));paintNuendoMeter(dc,xx,bottom,std::max(1,width-1),fill,mh);}
+ const auto& sample=meterSample(tr,n,GetTickCount64());
+  for(int c=0;c<n;++c){int xx=x+3+c*width;double db=ampDB(sample.peak[c]);int fill=(int)std::lround(mh*(1.-nuageMeterDepth(db)));paintNuendoMeter(dc,xx,bottom,std::max(1,width-1),fill,mh);}
  for(int db:{0,-6,-12,-18,-24,-36,-60}){int yy=top+(int)std::lround(mh*nuageMeterDepth(db));line(dc,x+w-25,yy,x+w-20,yy,rgb(100,105,109));label(dc,std::to_string(db),x+w-20,yy-6,19,12,9,rgb(166,169,170),true);}
  label(dc,"LEVEL",x,y+h-21,w,20,11,rgb(189,194,198),true,true);
 }
@@ -6625,7 +6701,7 @@ static void unregisterSurfaceKeyboard(){
   if(g_host&&g_surfaceKeyboardRegistered)g_host->Register("-accelerator",&g_surfaceKeyboardRegistration);
   g_surfaceKeyboardRegistered=false;
 }
-static void closeWindows(){MasterMFD::close();finishEQDrag();closeRouteMenu();for(HWND &w:g_windows){if(w){DestroyWindow(w);w=nullptr;}}for(int i=0;i<2;++i)releaseFrameBuffer(i);g_meterGradients.clear();clearArtCache();releaseDrawObjects();}
+static void closeWindows(){g_meterSamples.clear();MasterMFD::close();finishEQDrag();closeRouteMenu();for(HWND &w:g_windows){if(w){DestroyWindow(w);w=nullptr;}}for(int i=0;i<2;++i)releaseFrameBuffer(i);g_meterGradients.clear();clearArtCache();releaseDrawObjects();}
 // Hardware bank: two individually connected MCU-compliant eight-fader QCons.
 class ILP2Surface final:public IReaperControlSurface{
   struct Unit {
@@ -7647,7 +7723,7 @@ public:
   const char* GetDescString() override{return "ReaNuage + dual QCon MCU + Artist Transport";}
   const char* GetConfigString() override{return configString;}
   void SetTrackListChange() override{
-    g_folderCollapse.clear();g_lastMixerMapScan=0;
+    g_meterSamples.clear();g_folderCollapse.clear();g_lastMixerMapScan=0;
     for(auto &u:units)for(int i=0;i<8;++i)u.lastFader[i]=-1;
   }
   void OnTrackSelection(MediaTrack* tr) override{
