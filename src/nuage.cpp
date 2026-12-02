@@ -3351,24 +3351,35 @@ static std::string vcaGroupName(int group){
     return std::to_string(group)+" "+b;
   return "Group "+std::to_string(group);
 }
-static void selectVCAGroup(MediaTrack* tr,int group){
-  if(!routeValid(tr)||isSurfaceMaster(tr)||!apiTrackString||group<0||group>64)return;
+// One track at a time: remove only its own previous displayed follower
+// group, preserving unrelated memberships and all lead flags.
+static bool selectVCAGroupOne(MediaTrack* tr,int group){
+  if(!routeValid(tr)||isSurfaceMaster(tr)||!apiTrackString||group<0||group>64)return false;
   const int previous=vcaGroup(tr);
   auto oldFn=previous>32?apiGroupHigh:apiGroupLow;
   auto newFn=group>32?apiGroupHigh:apiGroupLow;
-  if((previous>0&&!oldFn)||(group>0&&!newFn))return;
+  if((previous>0&&!oldFn)||(group>0&&!newFn))return false;
+  char b[32]{};std::snprintf(b,sizeof(b),"%d",group);
+  if(!apiTrackString(tr,"P_EXT:ReaNuage_VCA_Group",b,true))return false;
+  if(previous>0&&previous!=group){
+    const unsigned int bit=1u<<((previous-1)%32);
+    for(const auto* flag:vcaFlags)oldFn(tr,flag,bit,0u);
+  }
+  if(group>0){
+    const unsigned int bit=1u<<((group-1)%32);
+    for(const auto* flag:vcaFlags)newFn(tr,flag,bit,bit);
+  }
+  return true;
+}
+static void selectVCAGroup(MediaTrack* tr,int group){
+  if(!routeValid(tr)||isSurfaceMaster(tr)||!apiTrackString||group<0||group>64)return;
+  // A group choice is a discrete absolute assignment, even in relative
+  // Q-Link mode. Snapshot the project-wide selection before any edit.
+  const auto peers=qStructuralTargets(tr);
   const bool undo=apiUndoBegin&&apiUndoEnd;
   if(undo)apiUndoBegin(nullptr);
-  char b[32]{};std::snprintf(b,sizeof(b),"%d",group);
-  if(apiTrackString(tr,"P_EXT:ReaNuage_VCA_Group",b,true)){
-    if(previous>0&&previous!=group){
-      const unsigned int bit=1u<<((previous-1)%32);
-      for(const auto* flag:vcaFlags)oldFn(tr,flag,bit,0u);
-    }
-    if(group>0){
-      const unsigned int bit=1u<<((group-1)%32);
-      for(const auto* flag:vcaFlags)newFn(tr,flag,bit,bit);
-    }
+  if(selectVCAGroupOne(tr,group)){
+    for(auto* t:peers)selectVCAGroupOne(t,group);
   }
   if(undo)apiUndoEnd(nullptr,"ReaNuage VCA group assignment",-1);
   redrawNuageRacks();
@@ -6690,13 +6701,9 @@ class ILP2Surface final:public IReaperControlSurface{
     {
       JogRefreshScope refresh;
       for(int i=0;i<std::abs(steps);++i)apiJogCommand(steps>0?in:out,0);
-      // In stopped stationary mode keep horizontal zoom anchored on the edit cursor.
-      // During playback leave the native REAPER zoom anchor/scroll behavior untouched.
-      if(!alt&&stoppedForJog()&&g_stationaryCursor&&apiJogArrange&&apiJogCursor){
-        double start=0,end=0;
-        apiJogArrange(nullptr,false,0,0,&start,&end);
-        centerJogView(apiJogCursor(nullptr),end-start);
-      }
+      // Native zoom actions honor REAPER's horizontal/vertical zoom center
+      // preferences. Stationary-cursor jogging must not recenter the view
+      // after a zoom action, whether stopped or playing.
     }
     if(apiJogUpdateArrange)apiJogUpdateArrange();
   }
