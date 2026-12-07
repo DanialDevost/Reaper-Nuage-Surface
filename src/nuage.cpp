@@ -3155,6 +3155,25 @@ static COLORREF nuageHeader(COLORREF base){
 static COLORREF stripModuleColor(int slot){
   return slot==0?rgb(48,128,75):slot==1||slot==2?rgb(49,116,151):rgb(142,58,65);
 }
+// Rack palette is deliberately independent of the fixed Nuage encoder palette.
+enum RackTint {TintSendPre,TintSendPost,TintInput,TintDirect,TintFilter,TintGain,TintInsert,TintEQ,TintGate,TintComp,TintTools,TintSat,TintLimit,TintCuePre,TintCuePost,TintVCA,TintMeterTop,TintMeterMid,TintMeterBottom,TintMeterClip,TintCount};
+struct RackTintSpec {const char* key;COLORREF fallback;};
+static const RackTintSpec rackTintSpecs[TintCount]={
+  {"col_env7",rgb(47,119,191)},{"col_env9",rgb(47,119,191)},
+  {"col_env11",rgb(133,171,191)},{"col_env12",rgb(31,52,63)},
+  {"col_env13",rgb(47,191,47)},{"env_trim_vol",rgb(133,171,191)},
+  {"col_env14",rgb(47,191,191)},{"col_env15",rgb(35,140,35)},
+  {"env_item_vol",rgb(48,128,75)},{"env_item_pan",rgb(49,116,151)},
+  {"env_item_mute",rgb(49,116,151)},{"env_item_pitch",rgb(142,58,65)},{"env_item_sampleedit",rgb(142,58,65)},
+  {"col_env8",rgb(47,191,95)},{"col_env10",rgb(47,191,167)},{"col_env16",rgb(133,171,191)},
+  {"col_vutop",rgb(255,119,9)},{"col_vumid",rgb(210,96,5)},{"col_vubot",rgb(166,72,0)},{"col_vuclip",rgb(199,39,27)}
+};
+static std::array<COLORREF,TintCount> g_rackTint=[](){std::array<COLORREF,TintCount> a{};for(int i=0;i<TintCount;++i)a[i]=rackTintSpecs[i].fallback;return a;}();
+static unsigned long long g_rackTintRevision=0;
+static COLORREF rackTint(RackTint t){return g_rackTint[t];}
+static COLORREF rackSendColor(bool cue,bool pre){return rackTint(cue?(pre?TintCuePre:TintCuePost):(pre?TintSendPre:TintSendPost));}
+static COLORREF rackPreColor(int i){return i==5?rgb(226,162,39):rackTint(i==4?TintGain:TintFilter);}
+static COLORREF rackStripColor(int i){return rackTint((RackTint)(TintGate+std::clamp(i,0,4)));}
 static COLORREF contrastInk(COLORREF c){
   return 299*GetRValue(c)+587*GetGValue(c)+114*GetBValue(c)>145000?rgb(18,22,25):rgb(235,239,242);
 }
@@ -4026,10 +4045,11 @@ static void paintNuageEQGraph(HDC dc,MediaTrack* tr,int fx,int x,int y,int w,int
   for(int i=0;i<n;++i)points.push_back({gx+(LONG)std::lround(i*(gw-1.)/(n-1)),gy+(LONG)std::lround(cache.samples[i]*(gh-1))});
   // Batched GDI path instead of hundreds of individual line/pen selections.
   points.push_back({gx+gw-1,gy+gh/2});points.push_back({gx,gy+gh/2});
-  auto oldBrush=SelectObject(dc,cachedBrush(rgb(30,60,35)));
+  const COLORREF accent=rackTint(TintEQ);
+  auto oldBrush=SelectObject(dc,cachedBrush(mixColor(bg,accent,.34)));
   auto oldPen=SelectObject(dc,GetStockObject(NULL_PEN));
   Polygon(dc,points.data(),(int)points.size());
-  SelectObject(dc,oldBrush);SelectObject(dc,cachedPen(rgb(116,184,90),1));
+  SelectObject(dc,oldBrush);SelectObject(dc,cachedPen(mixColor(accent,rgb(240,240,240),.25),1));
   Polyline(dc,points.data(),n);SelectObject(dc,oldPen);
 }
 // Each parameter has one recessed slot, a full-width proportional fill,
@@ -4547,7 +4567,7 @@ static void paintFocusStrip(HDC dc,MediaTrack* tr,int panel,int active,int x,int
   if(w<60||h<35)return;
   const int fx=channelStripFX(tr);
   const COLORREF bg=rgb(17,21,24),grid=rgb(43,51,56),axis=rgb(76,87,94);
-  const COLORREF accent=stripColor(),muted=rgb(108,121,129),grColor=rgb(220,177,46);
+  const COLORREF muted=rgb(108,121,129),grColor=themeColor("vu_gr_fgcol",rgb(220,177,46));
   const char* titles[]={"Noise Gate","Standard Compressor","De-Esser","Tube Saturation","True Peak Limiter"};
   const int titleH=std::clamp(h/10,12,29),tickFont=std::clamp(h/24,8,12);
   const int footH=std::clamp(h/9,13,32);
@@ -4566,11 +4586,12 @@ static void paintFocusStrip(HDC dc,MediaTrack* tr,int panel,int active,int x,int
     const int left=x+offset+col*cardW,right=left+cardW,cw=right-left-5;
     if(cw<12)continue;
     const int cx=left+2,cy=y+2+row*(h/2),ch=(large?h/2:h)-4;
+    const COLORREF accent=rackStripColor(m);
     const bool selected=m==active,available=fx>=0&&preParam(tr,fx,stripSpecs[m].enabled)>=0;
     const bool enabled=available&&stripOn(tr,fx,m)&&(!apiFXGetEnabled||apiFXGetEnabled(tr,fx));
     rect(dc,cx,cy,cw,ch,shade(base,-8));
     rect(dc,cx,cy,cw,2,selected?accent:shade(base,12));
-    rect(dc,cx+1,cy+3,cw-2,titleH,enabled?stripModuleColor(m):shade(base,8));
+    rect(dc,cx+1,cy+3,cw-2,titleH,enabled?accent:shade(base,8));
     const int lamp=std::max(5,std::min(10,titleH-5));
     rect(dc,cx+5,cy+3+(titleH-lamp)/2,lamp,lamp,enabled?accent:bg);
     label(dc,titles[m],cx+lamp+9,cy+3,cw-lamp-12,titleH,tickFont,ink,true,selected);
@@ -4656,7 +4677,7 @@ static void paintFocusDynamicsKnobs(HDC dc,MediaTrack* tr,int panel,int x,int y,
   for(int m=0;m<5;++m){
     const int left=x+m*w/5,right=x+(m+1)*w/5,cw=right-left;
     const bool on=stripOn(tr,fx,m)&&(!apiFXGetEnabled||apiFXGetEnabled(tr,fx));
-    const COLORREF accent=stripModuleColor(m),head=on?accent:shade(base,7);
+    const COLORREF accent=rackStripColor(m),head=on?accent:shade(base,7);
     nuageGradient(dc,left+1,y,cw-2,controlsH,shade(base,8),shade(base,-8));
     rect(dc,left+2,y+2,cw-4,hh,head);
     label(dc,stripSpecs[m].title,left+3,y+2,cw-6,hh,fs,contrastInk(head),true,true);
@@ -4713,22 +4734,32 @@ struct MeterGradient {
   ~MeterGradient(){if(dc&&old)SelectObject(dc,old);if(bitmap)DeleteObject(bitmap);if(dc)DeleteDC(dc);}
 };
 static std::map<std::pair<int,int>,std::unique_ptr<MeterGradient>> g_meterGradients;
+// Refresh at UI cadence, not for each bar or each changed pixel.
+static void refreshRackPalette(){
+  static ULONGLONG checked=0;const auto now=GetTickCount64();
+  if(checked&&now-checked<200)return;checked=now;
+  auto next=g_rackTint;
+  for(int i=0;i<TintCount;++i)next[i]=themeColor(rackTintSpecs[i].key,rackTintSpecs[i].fallback);
+  if(next==g_rackTint)return;
+  bool meterChanged=false;for(int i=TintMeterTop;i<TintCount;++i)meterChanged|=next[i]!=g_rackTint[i];
+  g_rackTint=next;++g_rackTintRevision;
+  if(meterChanged)g_meterGradients.clear();
+  for(int i=0;i<2;++i){g_livePaintPending[i]=false;if(g_windows[i])InvalidateRect(g_windows[i],nullptr,FALSE);}
+}
 static const std::array<DWORD,256>& meterRamp(){
-  static const auto ramp=[](){
-    std::array<DWORD,256> p{};
-    // Nuendo 8 UserPreferences.xml, PpmMode 1001.
-    constexpr double breakpoint=0.063886582851409912109375;
-    for(int i=0;i<256;++i){
-      const double t=i/255.;
-      if(t<breakpoint){p[i]=0x00C7271B;continue;}
-      const double u=(t-breakpoint)/(1.-breakpoint);
-      const auto r=DWORD(std::lround(255.+(166.-255.)*u));
-      const auto g=DWORD(std::lround(119.+(72.-119.)*u));
-      const auto b=DWORD(std::lround(9.*u));
-      p[i]=(r<<16)|(g<<8)|b;
-    }
-    return p;
-  }();
+  static std::array<DWORD,256> ramp{};
+  static unsigned long long revision=~0ULL;
+  if(revision==g_rackTintRevision)return ramp;
+  revision=g_rackTintRevision;
+  // Three theme stops over the existing -60..+3 dB PPM geometry.
+  // The portion above 0 dB uses the theme clip colour.
+  for(int i=0;i<256;++i){
+    const double t=i/255.;
+    const COLORREF c=t<3./63.?rackTint(TintMeterClip):
+      t<.5?mixColor(rackTint(TintMeterTop),rackTint(TintMeterMid),(t-3./63.)/(.5-3./63.)):
+      mixColor(rackTint(TintMeterMid),rackTint(TintMeterBottom),(t-.5)*2.);
+    ramp[i]=(DWORD(GetRValue(c))<<16)|(DWORD(GetGValue(c))<<8)|DWORD(GetBValue(c));
+  }
   return ramp;
 }
 static HDC meterGradient(HDC dc,int w,int h){
@@ -4908,27 +4939,27 @@ static void paintChannelOverview(HDC dc,MediaTrack* tr,int panel,int x,int y,int
       if(sy+sh>y+h)break;
       std::string v;COLORREF accent=rgb(133,171,191);bool on=false;
       if(rack==RackRouting){
-        if(row==0){v="IN  "+nuageInputRoute(tr);on=tr&&nuageInputRoute(tr)!="No Bus";accent=nuageInputRouteColor();}
-        else{const int slot=row+7;v="O"+std::to_string(row)+"  "+nuageOutputRoute(tr,slot);const int send=nuageRouteSend(tr,slot);on=auxSendValid(tr,send)&&auxValue(tr,send,"B_MUTE",0)<.5;accent=nuageOutputRouteColor();}
+        if(row==0){v="IN  "+nuageInputRoute(tr);on=tr&&nuageInputRoute(tr)!="No Bus";accent=rackTint(TintInput);}
+        else{const int slot=row+7;v="O"+std::to_string(row)+"  "+nuageOutputRoute(tr,slot);const int send=nuageRouteSend(tr,slot);on=auxSendValid(tr,send)&&auxValue(tr,send,"B_MUTE",0)<.5;accent=rackTint(TintDirect);}
       }else if(rack==RackPre&&row<4){
         const int indices[]={1,0,4,5};const int i=indices[row];const auto p=preRead(tr,fx,i);
-        on=preActive(tr,fx,i);accent=i<4?rgb(47,191,47):i==5?rgb(226,162,39):rgb(133,171,191);
+        on=preActive(tr,fx,i);accent=rackPreColor(i);
         if(i!=5){paintEQSlider(dc,p,left+3,sy,cw-6,sh,i==4,on,font,accent,p.title);continue;}
         v=p.title+"  "+p.value;
       }else if(rack==RackInserts&&row<8){
         const int slot=(selected==RackInserts?g_unitFocus[panel].page:0)*8+row;
-        const int f=insertFX(tr,slot);v=std::to_string(slot+1)+"  "+insertName(tr,f);on=f>=0&&apiFXGetEnabled&&apiFXGetEnabled(tr,f);accent=rgb(47,191,191);
+        const int f=insertFX(tr,slot);v=std::to_string(slot+1)+"  "+insertName(tr,f);on=f>=0&&apiFXGetEnabled&&apiFXGetEnabled(tr,f);accent=rackTint(TintInsert);
       }else if(rack==RackSends&&row<8){
         const int send=nuageRouteSend(tr,row);const bool exists=auxSendValid(tr,send),pre=exists&&auxValue(tr,send,"I_SENDMODE",0)!=0;
-        on=exists&&auxValue(tr,send,"B_MUTE",0)<.5;accent=sendColor(false,pre);
+        on=exists&&auxValue(tr,send,"B_MUTE",0)<.5;accent=rackSendColor(false,pre);
         paintEQSlider(dc,sendRead(tr,row,false),left+3,sy,cw-6,sh,false,on,font,accent,exists?auxDestinationName(tr,send):"No Bus");continue;
       }else if(rack==RackCues&&row<8){
         const int logical=16+row/2,send=nuageRouteSend(tr,logical);const bool exists=auxSendValid(tr,send),pre=exists&&auxValue(tr,send,"I_SENDMODE",0)!=0;
-        on=exists&&auxValue(tr,send,"B_MUTE",0)<.5;accent=sendColor(true,pre);
+        on=exists&&auxValue(tr,send,"B_MUTE",0)<.5;accent=rackSendColor(true,pre);
         if(row%2==0)v=std::to_string(row/2+1)+"  "+(exists?auxDestinationName(tr,send):"No Bus");
         else if(exists){paintEQSlider(dc,sendRead(tr,logical,false),left+3,sy,cw-6,sh,false,on,font,accent);continue;}
       }else if(rack==RackVCA&&row<4){
-        const int group=vcaGroup(tr);v=row==0?vcaGroupName(group):vcaLabels[row-1];on=row==0?group>0:vcaOn(tr,row-1,group);
+        const int group=vcaGroup(tr);v=row==0?vcaGroupName(group):vcaLabels[row-1];on=row==0?group>0:vcaOn(tr,row-1,group);accent=rackTint(TintVCA);
       }
       const COLORREF bg=on?shade(accent,-66):shade(base,-20);
       rect(dc,left+3,sy,cw-6,sh,bg);
@@ -4976,7 +5007,7 @@ static void paintChannelMiniGraphs(HDC dc,MediaTrack* tr,int panel,int x,int y,i
       for(int m=0;m<5;++m){
         const int bx=left+6+m*cellW;const bool on=stripOn(tr,fx,m);
         rect(dc,bx+1,gy,cellW-2,gh,bg);
-        label(dc,stripSpecs[m].title,bx+1,gy,cellW-2,std::max(10,gh/3),font,on?stripColor():ink,true,true);
+        label(dc,stripSpecs[m].title,bx+1,gy,cellW-2,std::max(10,gh/3),font,on?rackStripColor(m):ink,true,true);
         if(stripSpecs[m].meter&&gh>16){
           LiveGR meter{tr,m,bx+3,gy+gh/2,std::max(1,cellW-6),std::max(2,gh/3),false,0,0,0,0,font,bg,rgb(224,189,55),0,0};
           paintLiveGR(dc,meter);g_liveGR[panel].push_back(meter);
@@ -4986,6 +5017,7 @@ static void paintChannelMiniGraphs(HDC dc,MediaTrack* tr,int panel,int x,int y,i
   }
 }
 static void paintPanel(HDC dc,HWND hwnd,int panel){
+  refreshRackPalette();
   PerfScope perf(PerfFull);RenderCacheScope cacheScope;
   // Retain silence history across full paints, but never across banked tracks.
   const auto previousFocus=g_focusMeter[panel];
@@ -5052,13 +5084,13 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
           if(tr){
             if(slot==0){
               value=nuageInputRoute(tr);
-              if(value!="No Bus"){bg=nuageInputRouteColor();fg=contrastInk(bg);}
+              if(value!="No Bus"){bg=rackTint(TintInput);fg=contrastInk(bg);}
             }else{
               const int logical=slot+7; // outputs 1..8 -> logical sends 9..16
               const int send=nuageRouteSend(tr,logical);
               value=nuageOutputRoute(tr,logical);
               if(auxSendValid(tr,send)){
-                bg=nuageOutputRouteColor();
+                bg=rackTint(TintDirect);
                 if(auxValue(tr,send,"B_MUTE",0.0)>=0.5)bg=shade(bg,-12);
                 fg=contrastInk(bg);
               }
@@ -5066,7 +5098,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
           }
           const bool current=g_routingMode&&g_routingPage==slot;
           rect(dc,x+4,sy,w-8,sh,bg);
-          if(current)rect(dc,x+4,sy,2,sh,nuageInputRouteColor());
+          if(current)rect(dc,x+4,sy,2,sh,rackTint(slot==0?TintInput:TintDirect));
           const std::string title=slot==0?"IN":"O"+std::to_string(slot);
           const COLORREF slotInk=contrastInk(bg);
           label(dc,title,x+7,sy,22,sh,font(10),slotInk,false,true);
@@ -5074,7 +5106,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
           if(tr)label(dc,"v",right-18,sy,12,sh,font(10),slotInk,true);
         }else if(r==RackPre){
           const int fx=channelStripFX(tr);const Param p=preRead(tr,fx,slot);
-          const COLORREF accent=slot<4?rgb(47,191,47):slot==5?rgb(226,162,39):rgb(133,171,191);
+          const COLORREF accent=rackPreColor(slot);
           const bool active=preActive(tr,fx,slot);
           if(slot==5){
             const COLORREF c=active?mixColor(recess,accent,.75):recess;
@@ -5086,7 +5118,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
         }else if(r==RackEQ){
           const int fx=channelStripFX(tr),band=3-slot;
           const bool active=nuageEQBandOn(tr,fx,band)&&nuageEQGlobalOn(tr,fx);
-          const COLORREF accent=nuageEQColor();
+          const COLORREF accent=rackTint(TintEQ);
           const int fs=font(11),bx=x+4,bw=w-8;
           const int headH=std::max(1,Y(rowTop+eqFieldHeight(0))-sy);
           rect(dc,bx,sy,bw,headH,active?shade(accent,-53):recess);
@@ -5101,7 +5133,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
           }
         }else if(r==RackVCA){
           const int group=vcaGroup(tr);const bool active=slot>0&&vcaOn(tr,slot-1,group);
-          const COLORREF accent=rgb(133,171,191),color=slot==0&&group>0?shade(accent,-50):active?accent:recess;
+          const COLORREF accent=rackTint(TintVCA),color=slot==0&&group>0?mixColor(recess,accent,.65):active?accent:recess;
           rect(dc,x+4,sy,w-8,sh,color);
           const std::string value=slot==0?vcaGroupName(group):vcaLabels[slot-1];
           label(dc,value,x+8,sy,w-30,sh,font(10),contrastInk(color),false,true);
@@ -5110,7 +5142,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
         }else if(r==RackInserts){
           const int logical=(g_insertPage/8)*8+slot,fx=insertFX(tr,logical);
           const bool on=fx>=0&&apiFXGetEnabled&&apiFXGetEnabled(tr,fx);
-          const COLORREF accent=rgb(47,191,191),color=on?accent:recess;
+          const COLORREF accent=rackTint(TintInsert),color=on?accent:recess;
           rect(dc,x+4,sy,18,sh,color);
           label(dc,std::to_string(logical+1),x+4,sy,18,sh,font(10),contrastInk(color),true,true);
           rect(dc,x+24,sy,std::max(1,w-48),sh,fx>=0?shade(accent,on?-65:-100):recess);
@@ -5121,7 +5153,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
         }else if(r==RackStrip){
           const int fx=channelStripFX(tr);const auto& spec=stripSpecs[slot];const bool on=stripOn(tr,fx,slot);
           const int hh=std::min(sh,std::max(1,Y(18)));
-          const COLORREF accent=stripModuleColor(slot);
+          const COLORREF accent=rackStripColor(slot);
           rect(dc,x+4,sy,w-8,hh,on?accent:recess);
           label(dc,spec.title,x+7,sy,w/2-7,hh,font(10),contrastInk(on?accent:recess),false,true);
           if(spec.meter&&on&&apiFXNormalized&&preParam(tr,fx,spec.meter)>=0){
@@ -5145,7 +5177,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
           const bool cue=r==RackCues;const int logical=logicalRouteSlot(r,slot),send=nuageRouteSend(tr,logical);
           const bool exists=auxSendValid(tr,send),on=exists&&auxValue(tr,send,"B_MUTE",0)<.5,pre=exists&&auxValue(tr,send,"I_SENDMODE",0)!=0;
           const auto row=sendRowGeometry(x,w);const int cw=row.preX-row.muteX-1;
-          const COLORREF accent=sendColor(cue,pre);
+          const COLORREF accent=rackSendColor(cue,pre);
           const Param p=sendRead(tr,logical,isAltHeld());
           paintSlotFill(dc,p,x+4,sy,w-8,sh,isAltHeld(),on,accent);
           const COLORREF fg=on?rgb(235,240,242):rgb(177,186,192);
@@ -5339,7 +5371,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
       }
       for(int m=0;m<5;++m){
         const bool on=stripOn(focus,fx,m);
-        const COLORREF c=on?stripModuleColor(m):shade(base,2);
+        const COLORREF c=on?rackStripColor(m):shade(base,2);
         rect(dc,contentX+3,body+hh+m*row,third-6,row-1,c);
         label(dc,stripSpecs[m].title,contentX+7,body+hh+m*row,third-14,row-1,font(10),contrastInk(c));
       }
@@ -5347,10 +5379,10 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
         const int bw=third/2,bx=contentX+third+(band%2)*bw+2,by=body+hh+(band/2)*4*row;
         const bool on=nuageEQBandOn(focus,fx,band)&&nuageEQGlobalOn(focus,fx);
         label(dc,std::to_string(band+1),bx,by,bw-4,row,font(10),ink);
-        paintEQSlider(dc,nuageEQRead(focus,fx,band,false),bx,by+row,bw-4,row-1,true,on,font(10),nuageEQColor(),"Gain");
-        paintEQSlider(dc,nuageEQRead(focus,fx,band,true),bx,by+2*row,bw-4,row-1,false,on,font(10),nuageEQColor(),"Freq");
+        paintEQSlider(dc,nuageEQRead(focus,fx,band,false),bx,by+row,bw-4,row-1,true,on,font(10),rackTint(TintEQ),"Gain");
+        paintEQSlider(dc,nuageEQRead(focus,fx,band,true),bx,by+2*row,bw-4,row-1,false,on,font(10),rackTint(TintEQ),"Freq");
         const auto q=inlinePanParam(focus,fx,nuageEQParam(focus,fx,band,"Q"),"Q");
-        paintEQSlider(dc,q,bx,by+3*row,bw-4,row-1,false,on,font(10),nuageEQColor(),"Q");
+        paintEQSlider(dc,q,bx,by+3*row,bw-4,row-1,false,on,font(10),rackTint(TintEQ),"Q");
       }
       const int pf=surroundPanFX(focus),px=contentX+2*third+3,pw=contentW-2*third-6;
       for(int j=0;j<8;++j){
@@ -5458,6 +5490,7 @@ static LRESULT CALLBACK winProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
       const int panel=(int)GetWindowLongPtr(hwnd,GWLP_USERDATA);
       if(panel<0||panel>1)return 0;
       const DWORD now=GetTickCount();
+      refreshRackPalette();
       const bool menu=g_routeMenu.open&&g_routeMenu.panel==panel;
       auto& refresh=g_panelRefresh[panel];
       const int play=apiPlayState?apiPlayState():0;
@@ -5896,8 +5929,9 @@ static void parameterCard(int i,const Param& p,const Binding& b,const Binding& s
   add(bx,400,97,hasSw?48:77,p.title,p.value,has?600+i:0,false,c);
   if(hasSw)add(bx,449,97,28,switchLabel,"",620+i,active(sw),c);
  }else{
-  add(x,y,190,hasSw?88:118,p.title,p.value,has?600+i:0,false,c);
-  if(hasSw)add(x,y+89,190,29,switchLabel,"",620+i,active(sw),c);
+  const COLORREF rackCol=sub==7?rackPreColor(i):c;
+  add(x,y,190,hasSw?88:118,p.title,p.value,has?600+i:0,false,rackCol);
+  if(hasSw)add(x,y+89,190,29,switchLabel,"",620+i,active(sw),rackCol);
   bottom(i,p.title,p.value,has?600+i:hasSw?620+i:0,false,c);
  }
 }
@@ -6095,20 +6129,20 @@ static void model(){
   if(tr&&sub==0){
    const int fx=channelStripFX(tr);
    add(12,115,330,30,"IN");add(350,115,340,30,"OUT");
-   add(12,149,330,43,"Input Routing",nuageInputRoute(tr));
+   add(12,149,330,43,"Input Routing",nuageInputRoute(tr),0,false,rackTint(TintInput));
    const int ids[]={0,1,4,5};
    for(int i=0;i<4;++i){
     int k=ids[i];const auto& spec=preSpecs[k];Param p=preRead(tr,fx,k);
     Binding b=fxBind(tr,fx,preParam(tr,fx,spec.name),k==5?2:0,1,k==5);
     if(b.kind!=BNone)bindings[600+i]=b;
-    add(12,197+i*44,330,40,p.title,p.value,b.kind!=BNone?600+i:0,false,nuageEQColor());
+    add(12,197+i*44,330,40,p.title,p.value,b.kind!=BNone?600+i:0,false,rackPreColor(k));
     if(k!=5&&spec.press){Binding sw=fxBind(tr,fx,preParam(tr,fx,spec.press),2,1,true);if(sw.kind!=BNone){bindings[620+i]=sw;add(3+i*99,449,97,28,"IN","",620+i,active(sw),nuageEQColor());}}
     add(3+i*99,400,97,48,p.title,p.value,b.kind!=BNone?600+i:0,false,nuageEQColor());
    }
    for(int i=0;i<8;++i){int logical=i+8,send=nuageRouteSend(tr,logical);Binding sw=sendBind(tr,logical,false,true);
     if(sw.kind!=BNone)bindings[700+i]=sw;
-    add(350,149+i*29,45,26,"ON","",sw.kind!=BNone?700+i:0,sw.kind!=BNone&&active(sw));
-    add(398,149+i*29,292,26,std::to_string(i+1)+"  "+(auxSendValid(tr,send)?auxDestinationName(tr,send):"No Bus"),"",!isSurfaceMaster(tr)?OutputPicker+i:0);
+    add(350,149+i*29,45,26,"ON","",sw.kind!=BNone?700+i:0,sw.kind!=BNone&&active(sw),rackTint(TintDirect));
+    add(398,149+i*29,292,26,std::to_string(i+1)+"  "+(auxSendValid(tr,send)?auxDestinationName(tr,send):"No Bus"),"",!isSurfaceMaster(tr)?OutputPicker+i:0,false,rackTint(TintDirect));
    }
    add(699,115,46,30,"M","",41,apiGetVal(tr,"B_MUTE")>.5,rgb(155,125,35));
    add(748,115,46,30,"S","",42,apiGetVal(tr,"I_SOLO")>.5,rgb(158,45,45));
@@ -6174,19 +6208,20 @@ static void model(){
      if(has)bindings[600+i]=b;if(hasSw)bindings[620+i]=sw;
      if(sub==6){
       add(12,rowY,65,30,"I"+std::to_string(processingPage*8+i+1));
-      add(80,rowY,454,30,p.value,"",protectedFX(tr,insertFX(tr,processingPage*8+i))?0:InsertPicker+processingPage*8+i);
-      add(538,rowY,75,30,"IN","",hasSw?620+i:0,hasSw&&active(sw));
+      add(80,rowY,454,30,p.value,"",protectedFX(tr,insertFX(tr,processingPage*8+i))?0:InsertPicker+processingPage*8+i,false,rackTint(TintInsert));
+      add(538,rowY,75,30,"IN","",hasSw?620+i:0,hasSw&&active(sw),rackTint(TintInsert));
       add(617,rowY,75,30,"BYP","",hasSw?620+i:0,hasSw&&!active(sw));
       add(696,rowY,95,30,"e","",has?600+i:0);
      }else{
       const int logical=sub==3?i:16+i/2,send=nuageRouteSend(tr,logical);
       bool pan=sub==3?processingPage==1:i%2!=0;
       add(12,rowY,60,30,sub==3?"S"+std::to_string(i+1):"C"+std::to_string(i/2+1)+(pan?" P":" L"));
-      add(76,rowY,322,30,"",p.value,has?600+i:0,false,col);
-      add(402,rowY,68,30,"ON","",hasSw?620+i:0,hasSw&&active(sw));
+      const COLORREF rackCol=rackSendColor(sub==4,auxSendValid(tr,send)&&auxValue(tr,send,"I_SENDMODE",0)!=0);
+       add(76,rowY,322,30,"",p.value,has?600+i:0,false,rackCol);
+      add(402,rowY,68,30,"ON","",hasSw?620+i:0,hasSw&&active(sw),rackCol);
       Binding pre=sw;pre.preSwitch=true;if(hasSw)bindings[660+i]=pre;
       add(474,rowY,68,30,"PRE","",hasSw?660+i:0,hasSw&&active(pre),rgb(164,95,46));
-      add(546,rowY,245,30,auxSendValid(tr,send)?auxDestinationName(tr,send):"No Bus","",!isSurfaceMaster(tr)?(sub==3?SendPicker+i:CuePicker+i/2):0);
+      add(546,rowY,245,30,auxSendValid(tr,send)?auxDestinationName(tr,send):"No Bus","",!isSurfaceMaster(tr)?(sub==3?SendPicker+i:CuePicker+i/2):0,false,rackCol);
       add(3+i*99,400,97,48,sub==3?"Send "+std::to_string(i+1):"Cue "+std::to_string(i/2+1)+(pan?" Pan":" Level"),p.value,has?600+i:0,false,col);
       if(hasSw){add(3+i*99,449,47,28,"ON","",620+i,active(sw),rgb(35,140,80));add(52+i*99,449,48,28,"PRE","",660+i,active(pre),rgb(164,95,46));}
      }
@@ -6360,7 +6395,8 @@ static void graphSignature(std::string& sig){
 static void refresh(bool force=false){
  if(!window||!IsWindowVisible(window)||IsIconic(window))return;
  if(pickerOpen()&&!pickerValid())closePicker();
- model();std::string sig;if(page==4&&sub==1&&cursor)sig+=std::to_string(cursor(nullptr));if(page==1)for(const auto& id:gridGUIDs){sig+=id;sig+='|';}for(const auto& c:cells){sig+=c.name;sig+='|';sig+=c.value;sig+=c.on?'1':'0';sig+=std::to_string(c.action);sig+=std::to_string(c.color);}
+ refreshRackPalette();
+ model();std::string sig=std::to_string(g_rackTintRevision)+"|";if(page==4&&sub==1&&cursor)sig+=std::to_string(cursor(nullptr));if(page==1)for(const auto& id:gridGUIDs){sig+=id;sig+='|';}for(const auto& c:cells){sig+=c.name;sig+='|';sig+=c.value;sig+=c.on?'1':'0';sig+=std::to_string(c.action);sig+=std::to_string(c.color);}
  graphSignature(sig);
  if(force||sig!=fingerprint){fingerprint=std::move(sig);InvalidateRect(window,nullptr,FALSE);}
 }
@@ -6554,6 +6590,7 @@ static void paint(HDC dc,int w,int h){
   COLORREF bg=c.on?c.color:rgb(17,17,17);if(c.y<110&&c.action)bg=c.on?rgb(176,182,183):rgb(68,70,71);if(c.y>=400&&!c.action&&c.value.empty())bg=rgb(55,57,55);rect(dc,c.x,c.y,c.w,c.h,bg);if(c.y<110&&c.action){for(int k=0;k<c.h;++k){int level=(c.on?190:91)-k*(c.on?40:42)/std::max(1,c.h);line(dc,c.x+1,c.y+k,c.x+c.w-2,c.y+k,rgb(level,level,level));}}
   line(dc,c.x,c.y,c.x+c.w,c.y,c.on?rgb(180,180,180):rgb(100,100,100));line(dc,c.x,c.y,c.x,c.y+c.h,rgb(80,80,80));
   if(((c.y>=140&&c.y<400)||(graphPage()&&c.y==400))&&c.w<=195&&!c.value.empty())rect(dc,c.x,c.y,3,c.h,c.color);
+  if(page==0&&c.y>=115&&c.y<394&&(sub==0||sub==3||sub==4||sub==6||sub==7)&&(!c.value.empty()||pickerAction(c.action)||c.action>=600&&c.action<708))rect(dc,c.x,c.y,3,c.h,c.color);
   COLORREF fg=c.y<110&&c.on?rgb(18,18,18):c.action||c.on?rgb(230,230,230):rgb(177,177,177);
   bool two=!c.value.empty();int ts=c.y<35?10:c.y<80?13:c.y>=400?12:14;
   if(c.y>=400&&c.h>=48&&c.action>=600&&c.action<608){auto it=bindings.find(c.action);if(it!=bindings.end()&&!it->second.sw&&it->second.kind!=BInsert&&valid(it->second)){const int bw=c.w-10;const int yy=c.y+c.h-8;rect(dc,c.x+5,yy,bw,5,rgb(5,5,5));rect(dc,c.x+5,yy,(int)std::lround(bw*norm(it->second)),5,c.color);if(editing&&dragAction==c.action){line(dc,c.x+1,c.y+1,c.x+c.w-2,c.y+1,c.color,2);}}}
