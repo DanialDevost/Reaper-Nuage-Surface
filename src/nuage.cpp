@@ -2843,7 +2843,7 @@ static int channelStripFX(MediaTrack* tr){
   return g_renderStripFX.emplace(tr,scanChannelStripFX(tr)).first->second;
 }
 static int preParam(MediaTrack* tr,int fx,const char* name){
-  return renderParam(tr,fx,name,false);
+  return name?renderParam(tr,fx,name,false):-1;
 }
 // Multi-channel EQ: one page per band, with no Q/type or global bypass
 // assignments. Focus mode retains its independent parameter navigation.
@@ -4274,22 +4274,28 @@ static EncoderSwitch encoderSwitch(MediaTrack* tr,int panel,int strip){
 enum FocusKind {FocusNone,FocusFX,FocusSend,FocusRoute,FocusInsert,FocusGroup,FocusPan};
 struct FocusCell {
   FocusKind kind=FocusNone;int fx=-1,param=-1,toggle=-1,slot=-1,rack=-1,steps=0,dir=1;
-  bool pan=false;std::string title,button;
+  bool pan=false;std::string title,button,fixedValue;
 };
-static const char* focusStripNames[5][6]={
- {"GATE Threshold","GATE Range","GATE Attack","GATE Hold","GATE Release",nullptr},
- {"COMP Threshold","COMP Ratio","COMP Attack","COMP Release","COMP Knee","COMP Makeup"},
- {"TOOLS Frequency","TOOLS Threshold","TOOLS Range","TOOLS Attack","TOOLS Release",nullptr},
- {"SAT Drive","SAT Mix","SAT Output",nullptr,nullptr,nullptr},
- {"LIMIT Input","LIMIT Ceiling","LIMIT Release",nullptr,nullptr,nullptr}
+// Nuage DYN layout; fixed processor types and actual exported parameters.
+struct DynCellSpec {const char* label=nullptr;const char* param=nullptr;const char* toggle=nullptr;const char* button=nullptr;const char* fixed=nullptr;};
+static const DynCellSpec dynCells[5][8]={
+ {{"GATE TYPE",nullptr,"Noise Gate Enabled","IN","Noise Gate"},{"THRESHOLD","GATE Threshold"},{"RELEASE","GATE Release"},{"ATTACK","GATE Attack"},{"RANGE","GATE Range"},{"HOLD","GATE Hold"},{},{}},
+ {{"COMP TYPE",nullptr,"Standard Comp Enabled","IN","Standard Comp"},{"THRESHOLD","COMP Threshold","Comp External Sidechain","SC"},{"RATIO","COMP Ratio","Comp High Ratio","HR"},{"ATTACK","COMP Attack"},{"RELEASE","COMP Release","Comp Auto Release","AR"},{"MAKEUP","COMP Makeup","Comp Auto Makeup","AM"},{"HOLD","COMP Hold"},{"KNEE","COMP Knee","Comp Soft Knee","SK"}},
+ {{"TOOLS TYPE",nullptr,"De-Esser Enabled","IN","De-Esser"},{"REDUCTION","TOOLS Range"},{"RELEASE","TOOLS Release"},{"THRESHOLD","TOOLS Threshold"},{"FREQ","TOOLS Frequency"},{"ATTACK","TOOLS Attack"},{},{}},
+ {{"SAT TYPE",nullptr,"Tube Saturation Enabled","IN","Tube Saturation"},{"DRIVE","SAT Drive"},{"OUTPUT","SAT Output"},{"MIX","SAT Mix"},{},{},{},{}},
+ {{"LIMIT TYPE",nullptr,"TP Brickwall Enabled","IN","TP Brickwall"},{"INPUT","LIMIT Input"},{"CEILING","LIMIT Ceiling"},{"RELEASE","LIMIT Release"},{},{},{},{}}
 };
-static const char* focusStripLabels[5][6]={
- {"THRESHOLD","RANGE","ATTACK","HOLD","RELEASE",nullptr},
- {"THRESHOLD","RATIO","ATTACK","RELEASE","KNEE","MAKEUP"},
- {"FREQUENCY","THRESHOLD","RANGE","ATTACK","RELEASE",nullptr},
- {"DRIVE","MIX","OUTPUT",nullptr,nullptr,nullptr},
- {"INPUT","CEILING","RELEASE",nullptr,nullptr,nullptr}
-};
+static DynCellSpec dynSpec(int mod,int i,bool alt){
+  if(mod<0||mod>=5||i<0||i>=8)return {};
+  if(mod==1&&alt&&i==6)return {"ANALYSIS","COMP Analysis"};
+  if(mod==1&&alt&&i==7)return {"DRY MIX","COMP DryMix"};
+  return dynCells[mod][i];
+}
+static Param dynRead(MediaTrack* tr,int fx,const DynCellSpec& d){
+  if(!d.label)return {"","--",0.};
+  if(d.fixed)return {d.label,preParam(tr,fx,d.toggle)>=0?d.fixed:"--",0.};
+  return inlinePanParam(tr,fx,preParam(tr,fx,d.param),d.label);
+}
 static FocusCell focusCell(MediaTrack* tr,int unit,int index){
   FocusCell c;if(!tr||!unitFocused(unit)||index<0||index>=8)return c;
   const auto& f=g_unitFocus[unit];const int rack=f.rack;
@@ -4317,14 +4323,13 @@ static FocusCell focusCell(MediaTrack* tr,int unit,int index){
     return fxCell(title.c_str(),name.c_str(),toggle.c_str(),k==2?3:0);
   }else if(rack==RackStrip){
     const int page=std::clamp(f.page,0,4);
-    if(index<6&&focusStripNames[page][index]){
-      if(page==1&&(index==3||index==5)){
-        auto v=fxCell(focusStripLabels[page][index],focusStripNames[page][index],compAutoName(index==5));
-        v.button=index==5?"AUTO MK":"AUTO REL";return v;
-      }
-      return fxCell(focusStripLabels[page][index],focusStripNames[page][index],stripSpecs[page].enabled);
+    const auto d=dynSpec(page,index,isAltHeld());
+    if(d.label){
+      c=fxCell(d.label,d.param,d.toggle);
+      if(d.button)c.button=d.button;
+      if(d.fixed)c.fixedValue=d.fixed;
+      return c;
     }
-    if(index==7)return fxCell("MODULE IN",stripSpecs[page].enabled,stripSpecs[page].enabled,2);
   }else if(rack==RackSends||rack==RackCues){
     const int n=(rack==RackCues)?4:8;
     if(rack==RackSends)index+=8*f.page;
@@ -4353,6 +4358,7 @@ static FocusCell focusCell(MediaTrack* tr,int unit,int index){
 static Param focusRead(MediaTrack* tr,const FocusCell& c){
   if(c.kind==FocusPan)return panRead(tr,c.fx,c.slot/2,c.slot%2);
   if(c.kind==FocusFX){
+    if(!c.fixedValue.empty())return {c.title,c.toggle>=0?c.fixedValue:"--",0.};
     // The current plugin's two mid bands are fixed Bell filters. Display
     // their actual fixed shape without inventing an adjustable parameter.
     if(c.param<0&&c.toggle>=0&&c.fx>=0&&
@@ -4651,9 +4657,16 @@ static void paintFocusStrip(HDC dc,MediaTrack* tr,int panel,int active,int x,int
     if(!available){
       label(dc,"NO MODULE",gx,gy,gw,gh,tickFont,muted,true,true);
     }else{
-      double threshold=0,range=0,ratio=1,knee=0,makeup=0,drive=1,mix=1,outGain=1,inputGain=0,ceiling=0;
+      double threshold=0,range=0,ratio=1,knee=0,makeup=0,drive=1,mix=1,outGain=1,inputGain=0,ceiling=0,dry=0;
       if(m==0){threshold=value("GATE Threshold",-45,-80,0);range=value("GATE Range",60,0,80);}
-      else if(m==1){threshold=value("COMP Threshold",-18,-60,0);ratio=value("COMP Ratio",4,1,20,.5);knee=value("COMP Knee",6,0,24);makeup=value("COMP Makeup",0,-12,24);if(compAutoOn(tr,fx,true))makeup+=.5*stripCompReduction(0.,threshold,ratio,knee);}
+      else if(m==1){
+        threshold=value("COMP Threshold",-18,-60,0);ratio=value("COMP Ratio",4,1,20,.5);knee=value("COMP Knee",6,0,24);makeup=value("COMP Makeup",0,-12,24);
+        const int hr=preParam(tr,fx,"Comp High Ratio"),sk=preParam(tr,fx,"Comp Soft Knee");
+        if(hr>=0&&apiFXNormalized&&apiFXNormalized(tr,fx,hr)>=.5)ratio=20.;
+        if(sk>=0&&apiFXNormalized&&apiFXNormalized(tr,fx,sk)<.5)knee=0.;
+        dry=clamp01(value("COMP DryMix",0,0,100)/100.);
+        if(compAutoOn(tr,fx,true))makeup+=.5*stripCompReduction(0.,threshold,ratio,knee);
+      }
       else if(m==2){threshold=value("TOOLS Threshold",-25,-60,0);range=value("TOOLS Range",12,0,24);}
       else if(m==3){drive=std::pow(10.,value("SAT Drive",6,0,30)/20.);mix=clamp01(value("SAT Mix",100,0,100)/100.);outGain=std::pow(10.,value("SAT Output",0,-24,12)/20.);}
       else {inputGain=value("LIMIT Input",0,-12,24);ceiling=value("LIMIT Ceiling",-1,-12,0);}
@@ -4666,7 +4679,10 @@ static void paintFocusStrip(HDC dc,MediaTrack* tr,int panel,int active,int x,int
         const double in=minDB+n*(maxDB-minDB);
         double out=in;
         if(m==0)out=in-(in<threshold?range:0.);
-        else if(m==1)out=in-stripCompReduction(in,threshold,ratio,knee)+makeup;
+        else if(m==1){
+          const double wet=std::pow(10.,(-stripCompReduction(in,threshold,ratio,knee)+makeup)/20.);
+          out=in+20.*std::log10(std::max(1.e-12,dry+(1.-dry)*wet));
+        }
         else if(m==2)out=in-std::min(range,std::max(0.,in-threshold));
         else if(m==4)out=std::min(ceiling,in+inputGain);
         return (out-minDB)/(maxDB-minDB);
@@ -4708,8 +4724,8 @@ static void paintCompAutoSwitch(HDC dc,MediaTrack* tr,int fx,bool makeup,int x,i
 static void paintFocusDynamicsKnobs(HDC dc,MediaTrack* tr,int panel,int x,int y,int w,int h,COLORREF base,COLORREF ink){
   if(w<200||h<100){paintFocusStrip(dc,tr,panel,g_unitFocus[panel].page,x,y,w,h,base,ink);return;}
   const int fx=channelStripFX(tr),active=g_unitFocus[panel].page,controlsH=h*55/100;
-  const int hh=std::max(12,controlsH/9),rowH=(controlsH-hh-3)/3;
-  const int fs=std::clamp(rowH/4,8,11);
+  const int hh=std::max(12,controlsH/9),rowH=std::max(1,(controlsH-hh-3)/4);
+  const int fs=std::clamp(rowH/3,7,11);
   for(int m=0;m<5;++m){
     const int left=x+m*w/5,right=x+(m+1)*w/5,cw=right-left;
     const bool on=stripOn(tr,fx,m)&&(!apiFXGetEnabled||apiFXGetEnabled(tr,fx));
@@ -4717,26 +4733,25 @@ static void paintFocusDynamicsKnobs(HDC dc,MediaTrack* tr,int panel,int x,int y,
     nuageGradient(dc,left+1,y,cw-2,controlsH,shade(base,8),shade(base,-8));
     rect(dc,left+2,y+2,cw-4,hh,head);
     label(dc,stripSpecs[m].title,left+3,y+2,cw-6,hh,fs,contrastInk(head),true,true);
-    const int switchH=m==1?std::max(12,fs+4):0;
-    const int knobRow=std::max(1,(controlsH-hh-3-switchH)/3);
-    for(int j=0;j<6;++j){
-      if(!focusStripNames[m][j])continue;
-      const int param=preParam(tr,fx,focusStripNames[m][j]);
-      if(param<0)continue;
-      const auto p=inlinePanParam(tr,fx,param,focusStripLabels[m][j]);
-      const int k=j%2,cy=y+hh+3+(j/2)*knobRow,cx=left+(2*k+1)*cw/4;
-      const int radius=std::max(0,std::min({cw/5,(knobRow-2*fs-3)/2,16}));
-      if(radius>=4)drawKnob(dc,cx,cy+radius+1,radius,p.norm,on?accent:shade(accent,-45));
-      label(dc,p.title,left+k*cw/2+1,cy+2*std::max(0,radius)+2,cw/2-2,fs,fs,ink,true);
-      label(dc,p.value,left+k*cw/2+1,cy+2*std::max(0,radius)+2+fs,cw/2-2,fs,fs,ink,true);
-    }
-    if(m==1)for(int k=0;k<2;++k){
-      const int sx=left+3+k*(cw-6)/2;
-      paintCompAutoSwitch(dc,tr,fx,k!=0,sx,y+controlsH-switchH-2,(cw-8)/2,switchH,fs,base,accent);
+    for(int j=0;j<8;++j){
+      const auto d=dynSpec(m,j,m==active&&isAltHeld());if(!d.label)continue;
+      const auto p=dynRead(tr,fx,d);
+      const int k=j%2,cy=y+hh+3+(j/2)*rowH,bx=left+k*cw/2+2,bw=cw/2-4;
+      if(bw<4||rowH<4)continue;
+      rect(dc,bx,cy,bw,rowH-1,shade(base,-28));
+      const int th=std::max(1,rowH/3);
+      label(dc,p.title,bx+1,cy,bw-2,th,fs,ink,true,true);
+      if(d.param&&p.value!="--")rect(dc,bx+1,cy+th,std::max(0,(int)std::lround((bw-2)*p.norm)),th,mixColor(base,accent,on?.75:.35));
+      label(dc,p.value,bx+1,cy+th,bw-2,th,fs,ink,true);
+      if(d.toggle){
+        const int sw=preParam(tr,fx,d.toggle);const bool enabled=sw>=0&&apiFXNormalized&&apiFXNormalized(tr,fx,sw)>=.5;
+        const COLORREF lamp=enabled?(j==0?rgb(60,202,53):rgb(226,162,39)):shade(base,-18);
+        rect(dc,bx+1,cy+2*th,bw-2,std::max(1,rowH-2*th-1),lamp);
+        label(dc,d.button?d.button:"IN",bx+1,cy+2*th,bw-2,std::max(1,rowH-2*th-1),fs,sw>=0?contrastInk(lamp):shade(ink,-85),true,true);
+      }
     }
     if(m==active)nuageFrame(dc,left+1,y,cw-2,controlsH,shade(nuageHeader(base),30));
   }
-  // Retain the transfer curves and real plug-in GR meters below the knobs.
   paintFocusStrip(dc,tr,panel,active,x,y+controlsH+2,w,h-controlsH-2,base,ink);
 }
 static double nuageMeterDepth(double db){return 1.0-clamp01((db+60.0)/63.0);}
@@ -5329,7 +5344,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
       label(dc,p.title,x+5,encoder+Y(9),std::max(1,w-10),Y(17),font(11),ink,true,true);
       if(swW>0){
         const int sx=x+5,sy=encoder+Y(49),sh=Y(14);
-        const bool amber=sw.label=="PHASE"||sw.label=="PRE"||sw.label=="POST";
+        const bool amber=sw.label=="PHASE"||sw.label=="PRE"||sw.label=="POST"||sw.label=="SC"||sw.label=="HR"||sw.label=="AR"||sw.label=="AM"||sw.label=="SK"||sw.label=="AUTO REL"||sw.label=="AUTO MK";
         const COLORREF lamp=amber?rgb(226,162,39):rgb(60,202,53);
         const COLORREF sbg=sw.on?lamp:shade(lamp,-95);
         rect(dc,sx,sy,swW,sh,sbg);nuageFrame(dc,sx,sy,swW,sh,edge);
@@ -5790,6 +5805,7 @@ static bool ensureWindows(){
 namespace MasterMFD {
 static HWND window=nullptr;
 static int page=4,sub=0,offset=0,processingPage=0;
+static bool dynAlt=false;
 static bool horizontalDrag=false;static bool overviewTracks=false;
 static bool moving=false;static POINT moveOrigin{};static RECT moveBounds{};
 static double (*cursor)(ReaProject*)=nullptr;
@@ -5970,7 +5986,7 @@ static void parameterCard(int i,const Param& p,const Binding& b,const Binding& s
   // The label pane is the sole parameter editor on graph pages.
   const int bx=3+i*99;
   add(bx,400,97,hasSw?48:77,p.title,p.value,has?600+i:0,false,c);
-  if(hasSw)add(bx,449,97,28,switchLabel,"",620+i,active(sw),c);
+  if(hasSw)add(bx,449,97,28,switchLabel,"",620+i,active(sw),sub==2?(switchLabel=="IN"?rgb(60,202,53):rgb(226,162,39)):c);
  }else{
   const COLORREF rackCol=sub==7?rackPreColor(i):c;
   add(x,y,190,hasSw?88:118,p.title,p.value,has?600+i:0,false,rackCol);
@@ -6167,7 +6183,7 @@ static void model(){
    add(743,75,52,32,"Preset");
   }
   if(sub==1){add(74,75,140,32,"GAIN / FREQ","",240,processingPage==0);add(217,75,140,32,"TYPE / Q","",241,processingPage==1);}
-  if(sub==2){for(int i=0;i<5;++i)add(74+i*114,75,111,32,stripSpecs[i].title,"",240+i,processingPage==i);}
+  if(sub==2){for(int i=0;i<5;++i)add(74+i*114,75,111,32,stripSpecs[i].title,"",240+i,processingPage==i);if(processingPage==1)add(644,75,38,32,"ALT","",245,dynAlt||isAltHeld());}
   if(sub==3||sub==5||sub==6){int count=sub==5?3:2;for(int i=0;i<count;++i)add(74+i*153,75,149,32,sub==3?(i==0?"LEVEL":"PAN"):sub==6?(i==0?"INSERT 1-8":"INSERT 9-16"):"Page "+std::to_string(i+1),"",240+i,processingPage==i);}
   if(tr&&sub==0){
    const int fx=channelStripFX(tr);
@@ -6214,14 +6230,10 @@ static void model(){
      b=fxBind(tr,fx,param,k==2?3:0);sw=fxBind(tr,fx,en,2,1,true);col=nuageEQColor();
     }else if(sub==2){
      int mod=std::clamp(processingPage,0,4);
-     if(i<6&&focusStripNames[mod][i]){
-       int param=preParam(tr,fx,focusStripNames[mod][i]);p=inlinePanParam(tr,fx,param,focusStripLabels[mod][i]);b=fxBind(tr,fx,param);
-       if(mod==1&&(i==3||i==5)){
-        sw=fxBind(tr,fx,compAutoParam(tr,fx,i==5),2,1,true);switchLabel=i==5?"AUTO MK":"AUTO REL";
-       }
-      }
-     else if(i==7){int en=preParam(tr,fx,stripSpecs[mod].enabled);sw=fxBind(tr,fx,en,2,1,true);p={"MODULE IN",sw.kind!=BNone?(active(sw)?"ON":"OFF"):"--",0};}
-     else continue;
+     const auto d=dynSpec(mod,i,dynAlt||isAltHeld());if(!d.label)continue;
+     p=dynRead(tr,fx,d);b=fxBind(tr,fx,preParam(tr,fx,d.param));
+     sw=fxBind(tr,fx,preParam(tr,fx,d.toggle),2,1,true);
+     if(d.button)switchLabel=d.button;
      col=stripColor();
     }else if(sub==3||sub==4){
      int slot=sub==3?i:i/2,logical=(sub==4?16:0)+slot;
@@ -6432,8 +6444,8 @@ static void graphSignature(std::string& sig){
   const int mod=std::clamp(processingPage,0,4);
   append(preParam(tr,fx,stripSpecs[mod].enabled));
   append(preParam(tr,fx,stripSpecs[mod].meter));
-  for(const char* name:focusStripNames[mod])append(preParam(tr,fx,name));
-  if(mod==1){append(compAutoParam(tr,fx,false));append(compAutoParam(tr,fx,true));}
+  for(int layer=0;layer<2;++layer)for(int i=0;i<8;++i){const auto d=dynSpec(mod,i,layer!=0);append(preParam(tr,fx,d.param));append(preParam(tr,fx,d.toggle));}
+
  }else{
   const auto& map=nuagePanMap(16,tr,fx);
   sig+=":"+std::to_string(map.inputs)+":"+std::to_string(map.axes.size());
@@ -6487,9 +6499,10 @@ static void invoke(int a){
    }else if(g_surfaceControl)g_surfaceControl(g_surfaceControlContext,op);
  }
  else if(a==91){ShowWindow(window,IsZoomed(window)?SW_RESTORE:SW_MAXIMIZE);}
- else if(a>=100&&a<111){page=a-100;sub=offset=processingPage=0;}
- else if(a>=200&&a<208){sub=a-200;if(page!=1)offset=0;processingPage=0;}
- else if(a>=240&&a<245){processingPage=a-240;}
+ else if(a>=100&&a<111){page=a-100;sub=offset=processingPage=0;dynAlt=false;}
+ else if(a>=200&&a<208){sub=a-200;if(page!=1)offset=0;processingPage=0;dynAlt=false;}
+ else if(a>=240&&a<245){processingPage=a-240;dynAlt=false;}
+  else if(a==245&&page==0&&sub==2&&processingPage==1){dynAlt=!dynAlt;}
  else if(a==1&&apiStop){AutomationPanel::beforeStop();apiStop();}else if(a==2&&apiPlay)apiPlay();else if(a==3&&apiRecord)apiRecord();
  else if(a==4&&apiRepeat)apiRepeat(apiRepeat(-1)?0:1);
  else if((a==5||a==6)&&apiRewFwd)apiRewFwd(0,a==5?-1:1);
@@ -6734,7 +6747,7 @@ static void open(){
  itemCount=(decltype(itemCount))load("CountSelectedMediaItems");itemAt=(decltype(itemAt))load("GetSelectedMediaItem");itemValue=(decltype(itemValue))load("GetMediaItemInfo_Value");
  WNDCLASSA wc{};wc.hInstance=g_dll;wc.lpfnWndProc=proc;wc.lpszClassName="ReaNuageMasterMFD";wc.hCursor=LoadCursor(nullptr,IDC_ARROW);wc.style=CS_DBLCLKS;
  if(!RegisterClassA(&wc)&&GetLastError()!=ERROR_CLASS_ALREADY_EXISTS)return;
- page=4;sub=offset=processingPage=0;moving=editing=false;pressedAction=0;
+ page=4;sub=offset=processingPage=0;dynAlt=false;moving=editing=false;pressedAction=0;
  window=CreateWindowExA(WS_EX_APPWINDOW,wc.lpszClassName,"ReaNuage Master",WS_POPUP|WS_THICKFRAME|WS_MAXIMIZEBOX|WS_MINIMIZEBOX,160,120,800,480,nullptr,nullptr,g_dll,nullptr);
  if(!window)return;
  auto ini=windowSettingsPath();RECT r{(LONG)GetPrivateProfileIntA("Master","Left",160,ini.c_str()),(LONG)GetPrivateProfileIntA("Master","Top",120,ini.c_str()),(LONG)GetPrivateProfileIntA("Master","Right",960,ini.c_str()),(LONG)GetPrivateProfileIntA("Master","Bottom",600,ini.c_str())};
