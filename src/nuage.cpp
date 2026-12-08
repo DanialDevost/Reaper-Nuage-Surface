@@ -4965,6 +4965,7 @@ static bool paintMeterBars(HDC dc,HWND hwnd,MediaTrack* tr,int left,int top,int 
   const auto& sample=meterSample(tr,ch,now);
   bool signal=false;
   int dirtyTop=bottom,dirtyBottom=top,dirtyLeft=left+width,dirtyRight=left;
+  std::array<RECT,16> changedSlices{};int changedCount=0;
   for(int c=0;c<ch;++c){
     const int bx=left+c*usable/ch+c*gap,barW=(c+1)*usable/ch-c*usable/ch;
     const double peak=sample.peak[c];
@@ -4975,6 +4976,7 @@ static bool paintMeterBars(HDC dc,HWND hwnd,MediaTrack* tr,int left,int top,int 
     if(h>old){if(!paintMeterSlice(dc,bx,bottom,barW,height,old,h))continue;}
     else rect(dc,bx,bottom-old,barW,old-h,bg);
     state.height[c]=h;
+    if(!reset)changedSlices[changedCount++]={bx,bottom-std::max(h,old),bx+barW,bottom-std::min(h,old)};
     dirtyTop=std::min(dirtyTop,bottom-std::max(h,old));
     dirtyBottom=std::max(dirtyBottom,bottom-std::min(h,old));
     dirtyLeft=std::min(dirtyLeft,bx);dirtyRight=std::max(dirtyRight,bx+barW);
@@ -4987,7 +4989,33 @@ static bool paintMeterBars(HDC dc,HWND hwnd,MediaTrack* tr,int left,int top,int 
     meterDirty(hwnd,left,top,width,height);return true;
   }
   if(dirtyBottom>dirtyTop){
-    paintNuageMeterScale(dc,left,top,width,height,scaleFont,bg,scaleInk,dirtyTop,dirtyBottom,dirtyLeft,dirtyRight);
+    // Clip to actual refreshed slices, not their bounding box. Repeated
+    // antialiased text over untouched pixels would accumulate opacity.
+    bool overlaid=false;
+    if(changedCount>1){
+      HRGN region=CreateRectRgn(0,0,0,0),part=CreateRectRgn(0,0,0,0);
+      if(region&&part){
+        bool ok=true;
+        for(int i=0;i<changedCount&&ok;++i){
+          const auto& r=changedSlices[i];
+          ok=SetRectRgn(part,r.left,r.top,r.right,r.bottom)!=0&&CombineRgn(region,region,part,RGN_OR)!=ERROR;
+        }
+        const int saved=ok?SaveDC(dc):0;
+        if(saved){
+          const int clip=ExtSelectClipRgn(dc,region,RGN_AND);
+          if(clip!=ERROR){
+            paintNuageMeterScale(dc,left,top,width,height,scaleFont,bg,scaleInk,dirtyTop,dirtyBottom,dirtyLeft,dirtyRight);
+            overlaid=true;
+          }
+          RestoreDC(dc,saved);
+        }
+      }
+      if(part)DeleteObject(part);if(region)DeleteObject(region);
+    }
+    if(!overlaid)for(int i=0;i<changedCount;++i){
+      const auto& r=changedSlices[i];
+      paintNuageMeterScale(dc,left,top,width,height,scaleFont,bg,scaleInk,r.top,r.bottom,r.left,r.right);
+    }
     meterDirty(hwnd,dirtyLeft,dirtyTop,dirtyRight-dirtyLeft,dirtyBottom-dirtyTop);return true;
   }
   return false;
