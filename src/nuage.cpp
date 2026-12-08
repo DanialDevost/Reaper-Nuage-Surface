@@ -1190,6 +1190,9 @@ static void readMidiSettings(){
 static int channelStripFX(MediaTrack* tr);
 static int surroundPanFX(MediaTrack* tr);
 static bool g_surfaceSelectionBusy=false;
+static COLORREF themeColor(const char* key,COLORREF fallback);
+static COLORREF mixColor(COLORREF a,COLORREF b,double t);
+static COLORREF contrastInk(COLORREF c);
 namespace AutomationPanel {
 static HWND window=nullptr;
 static int (*getMode)()=nullptr;
@@ -1585,68 +1588,63 @@ static void execute(int i){
  for(auto& a:actions)if(a.cmd&&apiJogRefreshToolbar)apiJogRefreshToolbar(a.cmd);}
  if(window)InvalidateRect(window,nullptr,FALSE);
 }
-// N8-inspired original GDI layout. All painting and hit testing share
-// the same logical coordinates; no Steinberg graphics are embedded.
+// Flat modern Nuendo-inspired layout with theme-relative contrast.
+struct AutoPalette {COLORREF bg,ink,face,edge,header,well,active,disabled,muted;};
+static AutoPalette palette(){
+ const COLORREF bg=themeColor("col_main_bg2",RGB(38,40,42)),ink=themeColor("col_main_text2",RGB(222,224,225)),opposite=contrastInk(ink);
+ return {bg,ink,mixColor(bg,ink,.12),mixColor(bg,ink,.23),mixColor(bg,opposite,.28),
+   mixColor(bg,opposite,.15),mixColor(bg,ink,.83),mixColor(bg,ink,.07),mixColor(bg,ink,.40)};
+}
 static RECT logicalRect(int x,int y,int w,int h,int width){
  return RECT{MulDiv(x,width,934),y,MulDiv(x+w,width,934),y+h};
 }
 static RECT buttonRect(int i,int width){
  if(i>=1&&i<=7){
-  const int xs[]={0,16,72,145,225,267,44,100};
-  const int ws[]={0,28,28,80,81,123,28,36};
-  if(i==5)return logicalRect(267,72,123,22,width);
-  return logicalRect(xs[i],15,ws[i],23,width);
+   if(i==5)return logicalRect(160,91,140,21,width);
+   const int xs[]={0,16,49,166,267,0,116,82};
+   const int ws[]={0,31,31,99,104,0,48,32};
+   return logicalRect(xs[i],31,ws[i],24,width);
  }
- if(i>=8&&i<12)return logicalRect(142,72+(i-8)*22,122,22,width);
- if(i==42)return logicalRect(395,15,76,23,width);
- if(i==43)return logicalRect(475,15,94,23,width);
- if(i==44)return logicalRect(573,15,94,23,width);
- if(i==40)return logicalRect(16,72,123,22,width);
- if(i>=36&&i<=38)return logicalRect(267,94+(i-36)*22,123,22,width);
- if(i==39)return logicalRect(267,204,123,22,width);
- if(i==41)return logicalRect(267,252,123,22,width);
+ if(i>=8&&i<12)return logicalRect(16,91+(i-8)*23,140,21,width);
+ if(i==42)return logicalRect(423,31,79,24,width);
+ if(i==43)return logicalRect(506,31,108,24,width);
+ if(i==44)return logicalRect(618,31,108,24,width);
+ if(i==40)return logicalRect(16,229,140,21,width);
+ if(i>=36&&i<=38)return logicalRect(160,114+(i-36)*23,140,21,width);
+ if(i==39)return logicalRect(160,229,140,21,width);
+ if(i==41)return logicalRect(160,206,140,21,width);
  if(i>=12&&i<36){
-  const int group=(i-12)/8,cat=(i-12)%8;
-  const int columns[]={676,551,801};
-  const int rows[]={0,1,6,2,3,4,5,8};
-  return logicalRect(columns[group],72+rows[cat]*22,122,22,width);
+   const int group=(i-12)/8,cat=(i-12)%8;
+   const int columns[]={644,500,788};
+   const int rows[]={0,1,6,2,3,4,5,8};
+   return logicalRect(columns[group],91+rows[cat]*23,130,21,width);
  }
  return RECT{};
 }
 static void fill(HDC dc,RECT r,COLORREF c){HBRUSH b=CreateSolidBrush(c);FillRect(dc,&r,b);DeleteObject(b);}
-static void rounded(HDC dc,RECT r,COLORREF color,COLORREF edge,int radius){
- HBRUSH brush=CreateSolidBrush(color);HPEN pen=CreatePen(PS_SOLID,1,edge);
- auto oldB=SelectObject(dc,brush);auto oldP=SelectObject(dc,pen);
- RoundRect(dc,r.left,r.top,r.right,r.bottom,radius,radius);
- SelectObject(dc,oldB);SelectObject(dc,oldP);DeleteObject(brush);DeleteObject(pen);
-}
 static void centered(HDC dc,RECT r,const char* text,COLORREF color){
  SetTextColor(dc,color);DrawTextA(dc,text,-1,&r,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
 }
-static void topButton(HDC dc,RECT r,bool active,const char* text,bool enabled=true){
- COLORREF c=active?RGB(227,235,240):RGB(148,157,166);
- if(!enabled)c=RGB(104,112,120);
- rounded(dc,r,c,RGB(47,54,61),4);
- RECT shine=r;shine.left+=2;shine.right-=2;shine.top++;shine.bottom=shine.top+1;fill(dc,shine,active?RGB(255,255,255):RGB(179,187,194));
- centered(dc,r,text,enabled?RGB(18,24,30):RGB(66,72,79));
+static void flatButton(HDC dc,RECT r,const char* text,bool active,bool enabled,const AutoPalette& p){
+ const COLORREF bg=!enabled?p.disabled:active?p.active:p.face;
+ fill(dc,r,p.edge);RECT in=r;InflateRect(&in,-1,-1);fill(dc,in,bg);
+ centered(dc,r,text,!enabled?p.muted:active?contrastInk(bg):p.ink);
 }
-static void rowButton(HDC dc,RECT r,const char* text,bool active,bool enabled){
- if(active)fill(dc,r,RGB(76,113,139));
- RECT line=r;line.top=line.bottom-1;line.left+=2;line.right-=2;fill(dc,line,RGB(54,61,68));
- centered(dc,r,text,!enabled?RGB(91,98,105):active?RGB(247,250,252):RGB(218,223,228));
-}
+static void sectionHeader(HDC dc,RECT r,const char* text,const AutoPalette& p){fill(dc,r,p.header);centered(dc,r,text,p.ink);}
+static bool controlEnabled(int i);
+static bool controlOn(int i);
 static LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM w,LPARAM l){
  switch(msg){
  case WM_ERASEBKGND:return 1;
  case WM_TIMER:{ensureNativeActions();static int last=-1;static ReaProject* project=nullptr;auto* now=apiWheelProject?apiWheelProject(-1,nullptr,0):nullptr;int change=apiProjectChangeCount?apiProjectChangeCount(now):-1;if(now!=project||change!=last){project=now;last=change;refreshVisibility();refreshPresets();}InvalidateRect(h,nullptr,FALSE);return 0;}
  case WM_CLOSE:close();return 0;
  case WM_DESTROY:KillTimer(h,1);return 0;
- case WM_GETMINMAXINFO:{auto* m=(MINMAXINFO*)l;m->ptMinTrackSize.x=820;m->ptMinTrackSize.y=355;return 0;}
+ case WM_GETMINMAXINFO:{auto* m=(MINMAXINFO*)l;m->ptMinTrackSize.x=820;m->ptMinTrackSize.y=380;return 0;}
  case WM_MOUSEWHEEL:{presetScroll=std::clamp(presetScroll-(GET_WHEEL_DELTA_WPARAM(w)>0?1:-1),0,std::max(0,(int)occupiedPresets.size()-8));InvalidateRect(h,nullptr,FALSE);return 0;}
  case WM_LBUTTONUP:{RECT r;GetClientRect(h,&r);POINT pt{(short)LOWORD(l),(short)HIWORD(l)};
- for(int i=1;i<count;++i){RECT b=buttonRect(i,r.right);if(PtInRect(&b,pt)){execute(i);return 0;}}
- for(int j=0;j<8&&j+presetScroll<(int)occupiedPresets.size();++j){RECT b=logicalRect(393,72+j*22,155,22,r.right);if(PtInRect(&b,pt)){selectedPreset=occupiedPresets[j+presetScroll];InvalidateRect(h,nullptr,FALSE);return 0;}}
- RECT load=logicalRect(393,252,77,22,r.right),del=logicalRect(471,252,77,22,r.right);
+ for(int i=1;i<count;++i){RECT b=buttonRect(i,r.right);if(PtInRect(&b,pt)){if(controlEnabled(i))execute(i);return 0;}}
+ for(int j=0;j<8&&j+presetScroll<(int)occupiedPresets.size();++j){RECT b=logicalRect(304,91+j*23,192,21,r.right);if(PtInRect(&b,pt)){selectedPreset=occupiedPresets[j+presetScroll];InvalidateRect(h,nullptr,FALSE);return 0;}}
+ RECT load=logicalRect(304,275,95,21,r.right),del=logicalRect(401,275,95,21,r.right);
  if(selectedPreset>=0&&apiJogCommand){
  if(PtInRect(&load,pt)&&presetLoad[selectedPreset]&&previewReady()&&!previewSuspended){apiJogCommand(presetLoad[selectedPreset],0);fillStatus="Native latch preset loaded";}
  if(PtInRect(&del,pt)&&presetClear[selectedPreset]){apiJogCommand(presetClear[selectedPreset],0);refreshPresets();}
@@ -1656,61 +1654,49 @@ static LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM w,LPARAM l){
  PAINTSTRUCT ps;HDC target=BeginPaint(h,&ps);RECT r;GetClientRect(h,&r);int width=r.right;
  if(width<=0||r.bottom<=0){EndPaint(h,&ps);return 0;}
  HDC dc=CreateCompatibleDC(target);HBITMAP bmp=CreateCompatibleBitmap(target,width,r.bottom);auto oldBmp=SelectObject(dc,bmp);
- fill(dc,r,RGB(12,15,17));SetBkMode(dc,TRANSPARENT);
- HFONT font=CreateFontA(-15,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,"Segoe UI");
+ const auto p=palette();
+ fill(dc,r,p.bg);SetBkMode(dc,TRANSPARENT);
+ HFONT font=CreateFontA(-13,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,"Segoe UI");
  HFONT panelSmallFont=CreateFontA(-12,0,0,0,FW_SEMIBOLD,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,"Segoe UI");
  auto oldFont=SelectObject(dc,panelSmallFont);
- rounded(dc,logicalRect(8,7,918,277,width),RGB(45,51,58),RGB(120,129,137),12);
- fill(dc,logicalRect(16,44,906,1,width),RGB(103,111,119));
+ sectionHeader(dc,logicalRect(0,0,934,22,width),"",p);
+ flatButton(dc,logicalRect(5,2,122,20,width),"Operations",true,true,p);
+ centered(dc,logicalRect(132,2,64,20,width),"Passes",p.muted);
+ centered(dc,logicalRect(199,2,80,20,width),"Settings",p.muted);
+ fill(dc,logicalRect(16,64,902,1,width),p.edge);
  const int mode=currentMode();
- topButton(dc,buttonRect(1,width),mode==1,"R");
- topButton(dc,buttonRect(6,width),mode==5,"Off");
- topButton(dc,buttonRect(2,width),mode==3,"W");
- topButton(dc,buttonRect(7,width),mode==-1,"Auto");
- topButton(dc,buttonRect(3,width),mode==2,"Touch");
- topButton(dc,buttonRect(4,width),mode==4,"Auto-Latch");
- topButton(dc,logicalRect(306,15,80,23,width),false,"Cross-Over",false);
- topButton(dc,buttonRect(42,width),mode==0,"Off",setMode!=nullptr);
- topButton(dc,buttonRect(43,width),false,"Trim Sel",trimEnabled(false));
- topButton(dc,buttonRect(44,width),false,"Trim All",trimEnabled(true));
- topButton(dc,logicalRect(673,15,121,23,width),false,"Functions",false);
- topButton(dc,logicalRect(803,15,120,23,width),false,"Passes",false);
- const int x[]={16,142,267,392,551,676,801};
- const int widths[]={123,122,123,157,122,122,122};
- const int heights[]={88,132,110,222,222,222,222};
- const char* heads[]={"Join","Fill","Preview","Punch Log","Suspend Read","Suspend Write","Show"};
+ auto button=[&](int id,const char* title){flatButton(dc,buttonRect(id,width),title,controlOn(id),controlEnabled(id),p);};
+ button(1,"R");button(2,"W");button(7,"A");button(6,"Bypass");button(3,"Touch");button(4,"Auto-Latch");
+ flatButton(dc,logicalRect(373,31,46,24,width),"X-Over",false,false,p);
+ button(42,"Off");button(43,"Trim Sel");button(44,"Trim All");
+ flatButton(dc,logicalRect(730,31,92,24,width),"Write on Play",false,false,p);
+ flatButton(dc,logicalRect(826,31,92,24,width),"Punch Out",false,false,p);
+ const int x[]={16,160,304,500,644,788}, widths[]={140,140,192,130,130,130};
+ const char* heads[]={"Fill","Preview","Punch Log","Suspend Read","Suspend Write","Show"};
+ for(int j=0;j<6;++j)sectionHeader(dc,logicalRect(x[j],70,widths[j],18,width),heads[j],p);
  SelectObject(dc,font);
- for(int j=0;j<7;++j){
-  rounded(dc,logicalRect(x[j],53,widths[j],heights[j],width),RGB(65,72,79),RGB(45,51,58),8);
-  RECT header=logicalRect(x[j],53,widths[j],18,width);fill(dc,header,RGB(97,105,113));centered(dc,header,heads[j],RGB(14,20,25));
+ for(int i=8;i<12;++i)button(i,actions[i].label);
+ flatButton(dc,logicalRect(16,183,140,21,width),"Gaps",false,false,p);
+ sectionHeader(dc,logicalRect(16,206,140,21,width),"Join",p);button(40,"Join Now");
+ flatButton(dc,logicalRect(16,252,140,21,width),"Auto Join",false,false,p);
+ button(5,"Preview");button(36,"Suspend");button(37,"Punch");button(38,"Punch on Play");
+ flatButton(dc,logicalRect(160,183,140,21,width),"Auto Punch",false,false,p);
+ button(41,"Touch Assist");button(39,"Clear Preview");
+ fill(dc,logicalRect(304,91,192,182,width),p.well);
+ for(int j=0;j<8&&j+presetScroll<(int)occupiedPresets.size();++j){
+   int slot=occupiedPresets[j+presetScroll];char name[32];snprintf(name,sizeof(name),"Latch Preset %02d",slot+1);
+   flatButton(dc,logicalRect(304,91+j*23,192,21,width),name,selectedPreset==slot,true,p);
  }
- rowButton(dc,buttonRect(40,width),"Join Now",false,joinReady&&joinProject==currentFillProject()&&presetLoad[62]);
- rowButton(dc,logicalRect(16,94,123,22,width),"Auto Join",false,false);
- for(int i=8;i<12;++i)rowButton(dc,buttonRect(i,width),actions[i].label,false,fillCmd[i-8]!=0);
- rowButton(dc,logicalRect(142,160,122,22,width),"Gaps",false,false);
- rowButton(dc,buttonRect(5,width),"Preview",mode==6||previewSuspended,globalPreviewCmd&&apiJogCommand);
- rowButton(dc,buttonRect(36,width),"Suspend",previewSuspended,(mode==6||(previewSuspended&&mode==1))&&presetSave[63]&&presetLoad[63]&&clearLatchCmd);
- rowButton(dc,buttonRect(37,width),"Punch",false,mode==6&&!previewSuspended);
- rowButton(dc,buttonRect(38,width),"Punch on Play",punchOnPlay,mode==6);
- rounded(dc,logicalRect(267,230,123,45,width),RGB(65,72,79),RGB(45,51,58),8);
- rowButton(dc,logicalRect(267,230,123,22,width),"Auto Punch",false,false);
- rowButton(dc,buttonRect(39,width),"Clear Preview",false,mode==6&&clearLatchCmd&&!previewSuspended);
- rowButton(dc,buttonRect(41,width),"Touch Assist",touchAssistState()==1,touchAssistCommand()>0);
- fill(dc,logicalRect(393,72,155,179,width),RGB(75,82,89));
- for(int j=0;j<8&&j+presetScroll<(int)occupiedPresets.size();++j){int slot=occupiedPresets[j+presetScroll];char name[32];snprintf(name,sizeof(name),"Latch Preset %02d",slot+1);rowButton(dc,logicalRect(393,72+j*22,155,22,width),name,selectedPreset==slot,true);}
- if(!occupancyKnown)centered(dc,logicalRect(393,72,155,44,width),"Slots not exposed",RGB(170,177,183));
- rowButton(dc,logicalRect(393,252,77,22,width),"Load",false,selectedPreset>=0&&mode==6&&!previewSuspended);
- rowButton(dc,logicalRect(471,252,77,22,width),"Delete",false,selectedPreset>=0);
+ if(!occupancyKnown)centered(dc,logicalRect(304,91,192,44,width),"Slots not exposed",p.muted);
+ flatButton(dc,logicalRect(304,275,95,21,width),"Load",false,selectedPreset>=0&&mode==6&&!previewSuspended,p);
+ flatButton(dc,logicalRect(401,275,95,21,width),"Delete",false,selectedPreset>=0,p);
  for(int i=12;i<36;++i){
-  int g=(i-12)/8,k=(i-12)%8;
-  const char* text=k==4?"Dynamics":g==2&&k==7?"All":actions[i].label;
-  bool on=g==2?available[g][k]&&!hidden[g][k]:hidden[g][k];
-  rowButton(dc,buttonRect(i,width),text,on,available[g][k]);
+   int g=(i-12)/8,k=(i-12)%8;
+   button(i,k==4?"Dynamics":k==7?(g==2?"Show / Hide All":"Set All"):actions[i].label);
  }
- for(int j=0;j<2;++j)rowButton(dc,logicalRect(j?676:551,226,122,22,width),"Others",false,false);
- rowButton(dc,logicalRect(801,226,122,22,width),"Used Only",false,false);
- // Keep status visible in the narrow footer without altering the reference geometry.
- SelectObject(dc,panelSmallFont);SetTextColor(dc,RGB(171,180,188));RECT status=logicalRect(16,288,902,22,width);
+ for(int j=0;j<2;++j)flatButton(dc,logicalRect(j?644:500,252,130,21,width),"Others",false,false,p);
+ flatButton(dc,logicalRect(788,252,130,21,width),"Used Only",false,false,p);
+ SelectObject(dc,panelSmallFont);SetTextColor(dc,p.ink);RECT status=logicalRect(16,298,902,20,width);
  DrawTextA(dc,fillStatus.c_str(),-1,&status,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
  BitBlt(target,0,0,width,r.bottom,dc,0,0,SRCCOPY);
  SelectObject(dc,oldFont);DeleteObject(font);DeleteObject(panelSmallFont);SelectObject(dc,oldBmp);DeleteObject(bmp);DeleteDC(dc);EndPaint(h,&ps);return 0;}
@@ -1718,7 +1704,7 @@ static LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM w,LPARAM l){
  return DefWindowProcA(h,msg,w,l);
 }
 static void show(){if(window){close();return;}WNDCLASSA wc{};wc.lpfnWndProc=proc;wc.hInstance=g_dll;wc.lpszClassName="ReaNuageAutomationPanel";wc.hCursor=LoadCursor(nullptr,IDC_ARROW);RegisterClassA(&wc);
- window=CreateWindowExA(WS_EX_TOOLWINDOW,wc.lpszClassName,"ReaNuage Automation Panel",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_THICKFRAME, CW_USEDEFAULT,CW_USEDEFAULT,950,355,g_host->hwnd_main,nullptr,g_dll,nullptr);
+ window=CreateWindowExA(WS_EX_TOOLWINDOW,wc.lpszClassName,"ReaNuage Automation Panel",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_THICKFRAME, CW_USEDEFAULT,CW_USEDEFAULT,950,380,g_host->hwnd_main,nullptr,g_dll,nullptr);
  if(window){ensureNativeActions();refreshVisibility();refreshPresets();if(dockAdd&&dockRemove){dockAdd(window,"Automation Panel",-1,true);docked=true;}ShowWindow(window,SW_SHOW);SetTimer(window,1,150,nullptr);}
 }
 static bool command(int cmd){for(int i=0;i<count;++i)if(actions[i].registered&&actions[i].cmd==cmd){if(i==0)show();else execute(i);return true;}return false;}
@@ -6380,7 +6366,7 @@ static void model(){
   };
   add(6,37,788,23,"Automation");
   button(8,62,57,33,"Auto",7);
-  button(178,62,55,33,"R",1);button(235,62,55,33,"R Off",6);
+  button(178,62,55,33,"R",1);button(235,62,55,33,"Bypass",6);
   button(292,62,55,33,"W",2);add(349,62,55,33,"W Off");
   button(416,62,57,33,"Touch",3);button(475,62,60,33,"Auto Latch",4);
   button(537,62,60,33,"Off",42);button(599,62,91,33,"Trim Sel",43);button(692,62,101,33,"Trim All",44);
@@ -6654,7 +6640,8 @@ static void paint(HDC dc,int w,int h){
  rect(dc,0,0,800,480,rgb(0,0,0));rect(dc,5,36,790,358,rgb(91,91,91));line(dc,5,36,795,36,rgb(149,149,149));rect(dc,3,397,794,83,rgb(46,47,46));line(dc,4,397,796,397,rgb(160,160,160),2);
  paintGraphs(dc);paintMarkerOverview(dc);
  if(page==10&&sub==1){rect(dc,5,77,790,403,rgb(47,49,51));rect(dc,205,79,390,397,rgb(88,90,92));rect(dc,211,83,378,23,rgb(22,24,26));line(dc,218,247,582,247,rgb(27,29,30),2);}
- if(page==2){rect(dc,5,36,790,442,rgb(93,93,93));rect(dc,5,36,790,25,rgb(7,7,7));for(int i=0;i<6;++i){int x=6+i*132;rect(dc,x,97,128,378,rgb(96,96,96));line(dc,x,97,x,475,rgb(10,10,10),2);}}
+ const auto autoPal=page==2?AutomationPanel::palette():AutomationPanel::AutoPalette{};
+ if(page==2){const auto& p=autoPal;rect(dc,5,36,790,442,p.bg);rect(dc,5,36,790,25,p.header);for(int i=0;i<6;++i){int x=6+i*132;rect(dc,x,97,128,378,p.well);rect(dc,x,98,128,24,p.header);}}
  for(const auto& c:cells){
    if(SoftKeys::activePage()&&SoftKeys::pad(c.action)){SoftKeys::paint(dc,c);continue;}
    if(page==10&&sub==1&&c.y>=83){
@@ -6671,13 +6658,14 @@ static void paint(HDC dc,int w,int h){
     continue;
    }
    if(page==2&&c.y>=37){
-   if(c.y==37||c.y==98){label(dc,c.name,c.x,c.y,c.w,c.h,13,rgb(222,222,222),c.y==98,true);continue;}
-   const bool enabled=c.action>=AutomationBase&&c.action<AutomationBase+AutomationPanel::count;
-   COLORREF edge=rgb(12,12,12);rect(dc,c.x,c.y,c.w,c.h,edge);
-   for(int k=1;k<c.h-1;++k){int level=enabled?(c.on?75:195)-k*(c.on?24:49)/std::max(1,c.h):57-k*24/std::max(1,c.h);line(dc,c.x+2,c.y+k,c.x+c.w-2,c.y+k,rgb(level,level,level));}
-   label(dc,c.name,c.x+2,c.y,c.w-4,c.h,12,enabled?(c.on?rgb(240,240,240):rgb(15,15,15)):rgb(126,126,126),true,true);continue;
-  }
-  if(page==1&&!overviewTracks&&c.y>=82&&c.y<398&&c.w==96&&c.h==75){
+      const auto& p=autoPal;
+      if(c.y==37||c.y==98){label(dc,c.name,c.x,c.y,c.w,c.h,13,p.ink,c.y==98,true);continue;}
+      const bool enabled=c.action>=AutomationBase&&c.action<AutomationBase+AutomationPanel::count;
+      const COLORREF bg=!enabled?p.disabled:c.on?p.active:p.face;
+      rect(dc,c.x,c.y,c.w,c.h,p.edge);rect(dc,c.x+1,c.y+1,c.w-2,c.h-2,bg);
+      label(dc,c.name,c.x+2,c.y,c.w-4,c.h,12,!enabled?p.muted:c.on?contrastInk(bg):p.ink,true,true);continue;
+    }
+   if(page==1&&!overviewTracks&&c.y>=82&&c.y<398&&c.w==96&&c.h==75){
    const bool assigned=gridAction(c.action);
    const int mode=std::clamp(sub,0,4);
    const COLORREF lamps[]={rgb(49,161,190),rgb(218,180,49),rgb(209,99,43),rgb(198,43,45),rgb(47,157,90)};
