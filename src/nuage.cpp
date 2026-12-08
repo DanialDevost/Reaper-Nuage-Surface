@@ -4797,7 +4797,51 @@ static void paintFocusDynamicsKnobs(HDC dc,MediaTrack* tr,int panel,int x,int y,
   }
   paintFocusStrip(dc,tr,panel,active,x,y+controlsH+2,w,h-controlsH-2,base,ink);
 }
-static double nuageMeterDepth(double db){return 1.0-clamp01((db+60.0)/63.0);}
+// Nuage meter reference: measured relative tick positions from the
+// supplied display (top line y38, bottom line y313). The unlabeled
+// top is inferred as +12 dB; the bottom is the silent floor.
+struct NuageMeterTick {double db;int offset;const char* label;};
+static constexpr NuageMeterTick nuageMeterTicks[]={
+  {12.,0,nullptr},{6.,36,"6"},{0.,70,"0"},{-6.,104,"6"},
+  {-12.,139,"12"},{-18.,173,"18"},{-24.,203,"24"},
+  {-36.,235,"36"},{-72.,267,"72"},{-90.,275,nullptr}
+};
+static constexpr double nuageMeterSpan=275.;
+static double nuageMeterDepth(double db){
+  if(!std::isfinite(db))return db>0.?0.:1.;
+  if(db>=nuageMeterTicks[0].db)return 0.;
+  for(size_t i=1;i<sizeof(nuageMeterTicks)/sizeof(nuageMeterTicks[0]);++i){
+    const auto& a=nuageMeterTicks[i-1];const auto& b=nuageMeterTicks[i];
+    if(db>=b.db){
+      const double t=(a.db-db)/(a.db-b.db);
+      return (a.offset+t*(b.offset-a.offset))/nuageMeterSpan;
+    }
+  }
+  return 1.;
+}
+// Draw in the existing scale gutter, never over live bar pixels.
+static void paintNuageMeterScale(HDC dc,int x,int top,int w,int h,int font,COLORREF bg,COLORREF ink){
+  if(w<6||h<1)return;
+  const int left=x+1,right=x+w-2,mid=(left+right)/2;
+  const int fs=std::max(5,std::min({font,w-3,std::max(5,h/15)}));
+  const COLORREF ticks=mixColor(bg,ink,.55);
+  const COLORREF marker=mixColor(bg,ink,.95);
+  const int halfGap=std::min((w-4)/2,std::max(4,fs*3/4));
+  for(const auto& t:nuageMeterTicks){
+    const int yy=top+(int)std::lround(h*nuageMeterDepth(t.db));
+    if(!t.label){line(dc,left,yy,right,yy,ticks);continue;}
+    if(mid-halfGap>left)line(dc,left,yy,mid-halfGap,yy,ticks);
+    if(mid+halfGap<right)line(dc,mid+halfGap,yy,right,yy,ticks);
+    label(dc,t.label,mid-halfGap,yy-fs/2,2*halfGap+1,fs+1,fs,ink,true);
+    if(t.db==0.){
+      const int r=std::max(2,std::min(4,w/7));
+      POINT p[]={{right-r,yy},{right,yy-r},{right,yy+r}};
+      auto oldPen=SelectObject(dc,GetStockObject(NULL_PEN));
+      auto oldBrush=SelectObject(dc,cachedBrush(marker));
+      Polygon(dc,p,3);SelectObject(dc,oldBrush);SelectObject(dc,oldPen);
+    }
+  }
+}
 // The bar state belongs to the persistent panel bitmap, not the audio thread.
 struct MeterPixels {
   int channels=0;std::array<int,16> height{};
@@ -4851,13 +4895,14 @@ static const std::array<DWORD,256>& meterRamp(){
   static unsigned long long revision=~0ULL;
   if(revision==g_rackTintRevision)return ramp;
   revision=g_rackTintRevision;
-  // Three theme stops over the existing -60..+3 dB PPM geometry.
-  // The portion above 0 dB uses the theme clip colour.
+  // Keep the theme clip transition exactly at the new 0 dB mark.
+  // Interpolate the normal three-stop gradient below that reference.
+  const double zero=nuageMeterDepth(0.);
   for(int i=0;i<256;++i){
-    const double t=i/255.;
-    const COLORREF c=t<3./63.?rackTint(TintMeterClip):
-      t<.5?mixColor(rackTint(TintMeterTop),rackTint(TintMeterMid),(t-3./63.)/(.5-3./63.)):
-      mixColor(rackTint(TintMeterMid),rackTint(TintMeterBottom),(t-.5)*2.);
+    const double t=i/255.,n=clamp01((t-zero)/(1.-zero));
+    const COLORREF c=t<zero?rackTint(TintMeterClip):
+      n<.5?mixColor(rackTint(TintMeterTop),rackTint(TintMeterMid),n*2.):
+      mixColor(rackTint(TintMeterMid),rackTint(TintMeterBottom),(n-.5)*2.);
     ramp[i]=(DWORD(GetRValue(c))<<16)|(DWORD(GetGValue(c))<<8)|DWORD(GetBValue(c));
   }
   return ramp;
@@ -5350,11 +5395,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
       g_liveMeters[panel][i]={tr,x,right,mTop,mBottom,height,scaleW,faderW,meterBg,meterInk,base};
       if(previousTracks[i]==tr)g_liveMeters[panel][i].pixels=previousPixels[i];
       paintLiveMeter(dc,g_liveMeters[panel][i],panel,i);
-      static constexpr int ticks[]={3,0,-12,-24,-36,-48,-60};
-      for(int db:ticks){
-        const int yy=mTop+(int)std::lround(mH*nuageMeterDepth(db));
-        label(dc,(db>0?"+":"")+std::to_string(db),x+2,yy-Y(6),std::max(1,scaleW-4),Y(12),font(9),meterInk,true);
-      }
+      paintNuageMeterScale(dc,x+1,mTop,scaleW-2,mH,font(10),meterBg,meterInk);
     }
     } // Normal multi-channel rack, panner and meter layer.
     nuageGradient(dc,x+1,encoder,w-2,height-encoder-Y(2),shade(header,-6),shade(base,-12));
@@ -5431,10 +5472,8 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
     g_focusMeter[panel]={focus,barsX,mt,barsW,std::max(1,mb-mt)};
     if(previousFocus.track==focus)g_focusMeter[panel].pixels=previousFocus.pixels;
     paintFocusMeterLive(dc,panel);
-    for(int db:{3,0,-12,-24,-36,-48,-60}){
-      const int yy=mt+(int)std::lround((mb-mt)*nuageMeterDepth(db));
-      label(dc,(db>0?"+":"")+std::to_string(db),mx,yy-Y(6),scaleW-2,Y(12),font(10),ink,true);
-    }
+    const COLORREF scaleBg=shade(base,-38);
+    paintNuageMeterScale(dc,mx,mt,scaleW-1,std::max(1,mb-mt),font(10),scaleBg,themeColor("col_vudbscale",contrastInk(scaleBg)));
     if(focus&&apiGetVal){const double vol=surfaceVolume(focus);char v[32]{};if(vol>0)std::snprintf(v,sizeof(v),"%+.1f dB",ampDB(vol));else std::snprintf(v,sizeof(v),"-inf dB");label(dc,v,mx,mb+Y(5),mr-mx,Y(20),font(11),ink,true);}
     const int top=Y(362),bottom=panelBottom,body=top+Y(23),h=std::max(1,bottom-body);
     rect(dc,contentX,top,contentW,bottom-top,shade(base,-12));
@@ -6590,7 +6629,7 @@ static void masterMeter(HDC dc,MediaTrack* tr,int x,int y,int w,int h){
  const int width=std::max(2,(w-27)/n),top=y+7,bottom=y+h-24,mh=bottom-top;
  const auto& sample=meterSample(tr,n,GetTickCount64());
   for(int c=0;c<n;++c){int xx=x+3+c*width;double db=ampDB(sample.peak[c]);int fill=(int)std::lround(mh*(1.-nuageMeterDepth(db)));paintNuendoMeter(dc,xx,bottom,std::max(1,width-1),fill,mh);}
- for(int db:{0,-6,-12,-18,-24,-36,-60}){int yy=top+(int)std::lround(mh*nuageMeterDepth(db));line(dc,x+w-25,yy,x+w-20,yy,rgb(100,105,109));label(dc,std::to_string(db),x+w-20,yy-6,19,12,9,rgb(166,169,170),true);}
+ paintNuageMeterScale(dc,x+w-24,top,23,mh,9,rgb(12,16,19),themeColor("col_vudbscale",rgb(166,169,170)));
  label(dc,"LEVEL",x,y+h-21,w,20,11,rgb(189,194,198),true,true);
 }
 static void paintGraphs(HDC dc){
