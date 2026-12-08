@@ -1189,6 +1189,7 @@ static void readMidiSettings(){
 
 static int channelStripFX(MediaTrack* tr);
 static int surroundPanFX(MediaTrack* tr);
+static bool g_surfaceSelectionBusy=false;
 namespace AutomationPanel {
 static HWND window=nullptr;
 static int (*getMode)()=nullptr;
@@ -1240,7 +1241,9 @@ static Action actions[]={
  {"REANUAGE_PREVIEW_CANCEL","Clear Preview",503},
  {"REANUAGE_JOIN_NOW","Join Now",600},
  {"REANUAGE_TOUCH_ASSIST","Touch Assist",601},
- {"REANUAGE_AUTO_TRIM","Trim/Read",0}
+ {"REANUAGE_AUTO_TRIM","Automation Off (Trim/Read)",0},
+ {"REANUAGE_TRIM_SWAP_SELECTED","Trim: Swap volume and trim envelopes (selected tracks)",700},
+ {"REANUAGE_TRIM_SWAP_ALL","Trim: Swap volume and trim envelopes (all tracks)",701}
 };
 static constexpr int count=sizeof(actions)/sizeof(actions[0]);
 static std::string names[count];
@@ -1258,7 +1261,7 @@ static int (*joinPointCount)(TrackEnvelope*)=nullptr;
 static bool (*joinPoint)(TrackEnvelope*,int,double*,double*,int*,double*,bool*)=nullptr;
 struct JoinEnvelopeSample{int count;double time,value;};
 static std::map<TrackEnvelope*,JoinEnvelopeSample> joinSamples;
-static int stopCmd=0,playStopCmd=0,pauseCmd=0;
+static int stopCmd=0,playStopCmd=0,pauseCmd=0,trimSwapCmd=0;
 static bool previewSuspended=false,punchOnPlay=false;
 static ReaProject* previewProject=nullptr;
 static bool wasPlaying=false;
@@ -1285,9 +1288,9 @@ static std::vector<std::pair<TrackEnvelope*,int>> collect(){
  for(int t=-1;t<apiCountTracks(nullptr);++t){
   MediaTrack* tr=t<0?(apiGetMasterTrack?apiGetMasterTrack(nullptr):nullptr):apiGetTrack(nullptr,t);if(!tr)continue;
   std::map<TrackEnvelope*,int> categories;
-  const char* keys[]={"<VOLENV","<VOLENV2","<PANENV","<PANENV2","<WIDTHENV","<WIDTHENV2","<MUTEENV"};
-  const int cats[]={0,0,1,1,1,1,2};
-  for(int k=0;k<7;++k)if(auto* e=builtinEnv(tr,keys[k]))categories[e]=cats[k];
+  const char* keys[]={"<VOLENV","<VOLENV2","<VOLENV3","<MASTERVOLENV","<PANENV","<PANENV2","<WIDTHENV","<WIDTHENV2","<MUTEENV"};
+  const int cats[]={0,0,0,0,1,1,1,1,2};
+  for(int k=0;k<9;++k)if(auto* e=builtinEnv(tr,keys[k]))categories[e]=cats[k];
   int strip=channelStripFX(tr),pan=surroundPanFX(tr);
   if(apiFXCount&&apiFXNumParams&&apiFXName)for(int fx=0;fx<apiFXCount(tr);++fx)for(int p=0;p<apiFXNumParams(tr,fx);++p){
    auto* e=fxEnv(tr,fx,p,false);if(!e)continue;
@@ -1504,6 +1507,7 @@ static void resolveFill(){
  if(!strcmp(name,"Transport: Stop"))stopCmd=id;
  if(!strcmp(name,"Transport: Play/stop"))playStopCmd=id;
  if(!strcmp(name,"Transport: Pause"))pauseCmd=id;
+  if(!strcmp(name,"Track: Swap volume envelope and trim envelope"))trimSwapCmd=id;
  int slot=0,n=0;
  const char* savePrefixes[]={"Automation: Save latch preset %d for all tracks%n","Automation: Save latch preset %d%n","Automation: Save current latch state to preset %d%n"};
  const char* loadPrefixes[]={"Automation: Load latch preset %d for all tracks%n","Automation: Load latch preset %d%n","Automation: Restore latch preset %d%n"};
@@ -1516,6 +1520,45 @@ static void resolveFill(){
  {char msg[160];snprintf(msg,sizeof(msg),"[ReaNuage] Preview native commands: save64=%d load64=%d clear=%d\n",presetSave[63],presetLoad[63],clearLatchCmd);OutputDebugStringA(msg);}
  for(int j=0;j<4;++j){char msg[128];std::snprintf(msg,sizeof(msg),"[ReaNuage] Fill %s native command=%d\n",actions[8+j].label,fillCmd[j]);OutputDebugStringA(msg);}
 }
+static bool trimSafe(){
+ return apiPlayState&&apiPlayState()==0&&currentMode()!=6&&!previewSuspended&&!punchOnPlay;
+}
+static bool trimEnabled(bool all){
+ return trimSwapCmd&&apiJogCommand&&trimSafe()&&
+   (all?(apiCountTracks&&apiGetTrack&&apiSetTrackSelected&&apiGetVal&&apiCountTracks(nullptr)>0):
+       (apiGetSelectedTrack&&apiGetSelectedTrack(nullptr,0)!=nullptr));
+}
+// Native action is reversible. Do not fabricate a persistent trim flag.
+static void swapTrim(bool all){
+ if(!trimSwapCmd)resolveFill();
+ if(!trimSafe()){fillStatus="Stop playback and exit Preview before swapping trim envelopes.";refreshAutoActions();return;}
+ if(!trimEnabled(all)){fillStatus=trimSwapCmd?"Trim: select a regular track first":"Native volume/trim swap action unavailable";refreshAutoActions();return;}
+ finishWheelUndo();
+ ReaProject* project=currentFillProject();
+ if(!project){fillStatus="Trim: no current project";refreshAutoActions();return;}
+ std::vector<std::pair<MediaTrack*,bool>> selection;
+ if(all){
+   if(apiGetMasterTrack)if(auto* t=apiGetMasterTrack(project))selection.emplace_back(t,apiGetVal(t,"I_SELECTED")>.5);
+   for(int i=0;i<apiCountTracks(project);++i)if(auto* t=apiGetTrack(project,i))selection.emplace_back(t,apiGetVal(t,"I_SELECTED")>.5);
+ }
+ const bool wasBusy=g_surfaceSelectionBusy;g_surfaceSelectionBusy=true;
+ const bool undo=apiUndoBegin&&apiUndoEnd;if(undo)apiUndoBegin(project);
+ {
+   JogRefreshScope noFlicker;
+   if(all)for(auto& p:selection){
+     const bool master=apiGetMasterTrack&&p.first==apiGetMasterTrack(project);
+     if(p.second==master)apiSetTrackSelected(p.first,!master);
+   }
+   apiJogCommand(trimSwapCmd,0);
+   if(all)for(auto& p:selection)if((apiGetVal(p.first,"I_SELECTED")>.5)!=p.second)apiSetTrackSelected(p.first,p.second);
+ }
+ g_surfaceSelectionBusy=wasBusy;
+ if(undo)apiUndoEnd(project,all?"ReaNuage: Swap volume and trim envelopes (all tracks)":"ReaNuage: Swap volume and trim envelopes (selected tracks)",-1);
+ if(apiJogUpdateArrange)apiJogUpdateArrange();
+ refreshVisibility();
+ fillStatus=all?"Trim: native swap sent for all regular tracks; repeat to swap back.":"Trim: native swap sent for selected tracks; repeat on same selection to swap back.";
+ refreshAutoActions();
+}
 static void close(){if(window){if(docked&&dockRemove)dockRemove(window);docked=false;DestroyWindow(window);window=nullptr;}}
 static void execute(int i){
  if(i==0)return;
@@ -1527,7 +1570,8 @@ static void execute(int i){
   else fillStatus="Native global Latch Preview action unavailable";
   refreshAutoActions();return;
  }
- if(i==42){if(setMode){previewSuspended=false;punchOnPlay=false;setMode(0);refreshAutoActions();}}
+ if(i==43||i==44){swapTrim(i==44);return;}
+ if(i==42){if(setMode){previewSuspended=false;punchOnPlay=false;setMode(currentMode()==0?-1:0);refreshAutoActions();}}
  else if(i==41){const int id=touchAssistCommand();if(id>0&&apiJogCommand){apiJogCommand(id,0);fillStatus=touchAssistState()==1?"Touch Assist enabled":"Touch Assist disabled";}else fillStatus="Touch Assist: SWS action unavailable";refreshAutoActions();}
  else if(i==40){joinNow();}
  else if(i>=36){previewCommand(i);}
@@ -1555,6 +1599,8 @@ static RECT buttonRect(int i,int width){
  }
  if(i>=8&&i<12)return logicalRect(142,72+(i-8)*22,122,22,width);
  if(i==42)return logicalRect(395,15,76,23,width);
+ if(i==43)return logicalRect(475,15,94,23,width);
+ if(i==44)return logicalRect(573,15,94,23,width);
  if(i==40)return logicalRect(16,72,123,22,width);
  if(i>=36&&i<=38)return logicalRect(267,94+(i-36)*22,123,22,width);
  if(i==39)return logicalRect(267,204,123,22,width);
@@ -1624,7 +1670,9 @@ static LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM w,LPARAM l){
  topButton(dc,buttonRect(3,width),mode==2,"Touch");
  topButton(dc,buttonRect(4,width),mode==4,"Auto-Latch");
  topButton(dc,logicalRect(306,15,80,23,width),false,"Cross-Over",false);
- topButton(dc,buttonRect(42,width),mode==0,"Trim",setMode!=nullptr);
+ topButton(dc,buttonRect(42,width),mode==0,"Off",setMode!=nullptr);
+ topButton(dc,buttonRect(43,width),false,"Trim Sel",trimEnabled(false));
+ topButton(dc,buttonRect(44,width),false,"Trim All",trimEnabled(true));
  topButton(dc,logicalRect(673,15,121,23,width),false,"Functions",false);
  topButton(dc,logicalRect(803,15,120,23,width),false,"Passes",false);
  const int x[]={16,142,267,392,551,676,801};
@@ -1674,7 +1722,7 @@ static void show(){if(window){close();return;}WNDCLASSA wc{};wc.lpfnWndProc=proc
  if(window){ensureNativeActions();refreshVisibility();refreshPresets();if(dockAdd&&dockRemove){dockAdd(window,"Automation Panel",-1,true);docked=true;}ShowWindow(window,SW_SHOW);SetTimer(window,1,150,nullptr);}
 }
 static bool command(int cmd){for(int i=0;i<count;++i)if(actions[i].registered&&actions[i].cmd==cmd){if(i==0)show();else execute(i);return true;}return false;}
-static int state(int cmd){for(int i=0;i<count;++i)if(actions[i].registered&&actions[i].cmd==cmd)return i==0?(window!=nullptr):i==42?(getMode&&getMode()==0):i==41?touchAssistState():i>=36?(i==36?(int)previewSuspended:i==38?(int)punchOnPlay:-1):i>=12?(int)hidden[(i-12)/8][(i-12)%8]:i>=8?-1:(currentMode()==actions[i].mode);return -1;}
+static int state(int cmd){for(int i=0;i<count;++i)if(actions[i].registered&&actions[i].cmd==cmd)return i==0?(window!=nullptr):i>=43?-1:i==42?(getMode&&getMode()==0):i==41?touchAssistState():i>=36?(i==36?(int)previewSuspended:i==38?(int)punchOnPlay:-1):i>=12?(int)hidden[(i-12)/8][(i-12)%8]:i>=8?-1:(currentMode()==actions[i].mode);return -1;}
 static void init(){touchAssistLookup=(decltype(touchAssistLookup))g_host->GetFunc("NamedCommandLookup");getMode=(decltype(getMode))g_host->GetFunc("GetGlobalAutomationOverride");setMode=(decltype(setMode))g_host->GetFunc("SetGlobalAutomationOverride");dockAdd=(decltype(dockAdd))g_host->GetFunc("DockWindowAdd");dockRemove=(decltype(dockRemove))g_host->GetFunc("DockWindowRemove");if(!getMode||!setMode)return;
  joinPointCount=(decltype(joinPointCount))g_host->GetFunc("CountEnvelopePoints");joinPoint=(decltype(joinPoint))g_host->GetFunc("GetEnvelopePoint");timeRange=(decltype(timeRange))g_host->GetFunc("GetSet_LoopTimeRange2");envUIState=(decltype(envUIState))g_host->GetFunc("GetEnvelopeUIState");envCount=(decltype(envCount))g_host->GetFunc("CountTrackEnvelopes");envAt=(decltype(envAt))g_host->GetFunc("GetTrackEnvelope");fxEnv=(decltype(fxEnv))g_host->GetFunc("GetFXEnvelope");builtinEnv=(decltype(builtinEnv))g_host->GetFunc("GetTrackEnvelopeByChunkName");envInfo=(decltype(envInfo))g_host->GetFunc("GetEnvelopeInfo_Value");envString=(decltype(envString))g_host->GetFunc("GetSetEnvelopeInfo_String");adjustWindows=(decltype(adjustWindows))g_host->GetFunc("TrackList_AdjustWindows");resolveFill();
  for(int i=0;i<count;++i){auto& a=actions[i];names[i]=std::string("ReaNuage: ")+(i>=36?"":i>=28?"Show/Hide ":i>=20?"Suspend Read ":i>=12?"Suspend Write ":i>=8?"Fill ":"")+a.label;a.cmd=g_host->Register("command_id",(void*)a.id);if(a.cmd){a.accel.accel.cmd=(WORD)a.cmd;a.accel.desc=names[i].c_str();a.registered=g_host->Register("gaccel",&a.accel)!=0;}}
@@ -1700,6 +1748,8 @@ static bool controlEnabled(int i){
  case 40:return joinReady&&joinProject==currentFillProject()&&presetLoad[62];
  case 41:return touchAssistCommand()>0;
  case 42:return setMode!=nullptr;
+ case 43:return trimEnabled(false);
+ case 44:return trimEnabled(true);
  default:return false;
  }
 }
@@ -2101,7 +2151,6 @@ struct SelectionIdentity {
 };
 static SelectionIdentity g_selectionAnchor,g_primarySelection,g_pendingSelectionBank;
 static void requestSelectionBank(MediaTrack* tr){if(g_bankFollowsSelection)g_pendingSelectionBank.set(tr);}
-static bool g_surfaceSelectionBusy=false;
 static bool trackIsSelected(MediaTrack* t){return routeValid(t)&&apiGetVal&&apiGetVal(t,"I_SELECTED")>.5;}
 static int mixerSelectionIndex(MediaTrack* t){
   if(!routeValid(t))return -1;
@@ -6334,7 +6383,7 @@ static void model(){
   button(178,62,55,33,"R",1);button(235,62,55,33,"R Off",6);
   button(292,62,55,33,"W",2);add(349,62,55,33,"W Off");
   button(416,62,57,33,"Touch",3);button(475,62,60,33,"Auto Latch",4);
-  add(537,62,60,33,"Cross Over");button(614,62,60,33,"Trim",42);
+  button(537,62,60,33,"Off",42);button(599,62,91,33,"Trim Sel",43);button(692,62,101,33,"Trim All",44);
   const char* groups[]={"Join","Fill","Preview","Suspend Read","Suspend Write","Show"};
   const char* labels[6][9]={{"Join Now","Auto Join"},{"To Punch","To Start","To End","Loop","Gaps"},{"Preview","Suspend","Punch","Punch on Play"},{"Volume","Pan","EQ","Dynamics","Sends","Inserts","Mute","Others","All"},{"Volume","Pan","EQ","Dynamics","Sends","Inserts","Mute","Others","All"},{"Volume","Pan","EQ","Dynamics","Sends","Inserts","Mute","Used Only","All"}};
   const int ids[6][9]={{40,-1},{8,9,10,11,-1},{5,36,37,38},{20,21,23,24,25,26,22,-1,27},{12,13,15,16,17,18,14,-1,19},{28,29,31,32,33,34,30,-1,35}};
@@ -6993,7 +7042,7 @@ class ILP2Surface final:public IReaperControlSurface{
   }
   static std::string modeText(int mode){
     switch(mode){
-      case 0:return "Trim";
+      case 0:return "Off";
       case 1:return "Read";
       case 2:return "Touch";
       case 3:return "Write";
@@ -7454,7 +7503,7 @@ class ILP2Surface final:public IReaperControlSurface{
     for(int i=0;i<8;++i)deckLight(2,i,false);
     deckLight(2,8,g_qLink);deckLight(2,9,false);deckLight(2,10,false);deckLight(2,11,false);
     deckLight(3,0,g_bank>0);deckLight(3,1,g_channelBankMode);deckLight(3,2,g_bank+1<surfaceTrackCount());
-    const int aa[]={7,4,5,37,36,40,42,41,0};
+    const int aa[]={7,4,5,37,36,40,43,41,0};
     for(int i=0;i<9;++i)deckLight(4,i,AutomationPanel::state(AutomationPanel::actions[aa[i]].cmd)>0);
     bool cr=CRRemote::ready();
     const char* names[]={"CR Dim","CR Main Mute","CR External Active","CR Reference","CR Phones Mute","CR Output Enable"};
@@ -7495,7 +7544,7 @@ class ILP2Surface final:public IReaperControlSurface{
     else if(ch==1&&n<12){const int ops[]={70,71,72,73,74,75,76,77,78,45,-1,46};if(ops[n]>=0)virtualFaderControl(ops[n]);}
     else if(ch==2){if(n==8)qLinkAction(0);else if(n==10)virtualFaderControl(83);else if(n==11)virtualFaderControl(79);}
     else if(ch==3&&n<3)virtualFaderControl(80+n);
-    else if(ch==4&&n<9){const int aa[]={7,4,5,37,36,40,42,41,0};if(n==8)AutomationPanel::show();else AutomationPanel::execute(aa[n]);}
+    else if(ch==4&&n<9){const int aa[]={7,4,5,37,36,40,43,41,0};if(n==8)AutomationPanel::show();else AutomationPanel::execute(n==6&&isAltHeld()?44:aa[n]);}
     else if(ch==5&&CRRemote::ready()){
       const char* names[]={"CR Dim","CR Main Mute","CR External Active","CR Reference","CR Phones Mute","CR Output Enable"};
       if(n<6)CRRemote::toggle(names[n]);
