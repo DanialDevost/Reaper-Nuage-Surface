@@ -3116,6 +3116,17 @@ static Param stripRead(MediaTrack* tr,int fx,int page,bool alt){
   char b[48]{};std::snprintf(b,sizeof(b),k==1&&page==1?"%.1f%s":"%.1f %s",v,sp.units[k]);
   return {title,b,n};
 }
+// Names exported by both Channel Strip VST3 variants. Older builds
+// have no corresponding parameter; never guess an index.
+static const char* compAutoName(bool makeup){return makeup?"Comp Auto Makeup":"Comp Auto Release";}
+static int compAutoParam(MediaTrack* tr,int fx,bool makeup){return preParam(tr,fx,compAutoName(makeup));}
+static bool compAutoOn(MediaTrack* tr,int fx,bool makeup){
+  const int p=compAutoParam(tr,fx,makeup);return p>=0&&apiFXNormalized&&apiFXNormalized(tr,fx,p)>=.5;
+}
+static void toggleCompAuto(MediaTrack* tr,int fx,bool makeup){
+  const int p=compAutoParam(tr,fx,makeup);
+  if(p>=0&&apiFXNormalized&&apiFXSetNormalized)qFXWrite(tr,fx,p,compAutoOn(tr,fx,makeup)?0.:1.,true);
+}
 static Param getInlineStrip(MediaTrack* tr){return stripRead(tr,channelStripFX(tr),g_stripPage,isAltHeld());}
 static void changeInlineStrip(MediaTrack* tr,int ticks){
   const int fx=channelStripFX(tr),p=preParam(tr,fx,stripSpecs[g_stripPage].names[isAltHeld()?1:0]);
@@ -4177,6 +4188,14 @@ static bool beginExtraRack(HWND hwnd,int panel,int px,int py,int width,int heigh
     if(sub<Y(18)){if(apiUndoBegin&&apiUndoEnd)apiUndoBegin(nullptr);toggleStrip(tr,slot);if(apiUndoBegin&&apiUndoEnd)apiUndoEnd(nullptr,"ReaNuage strip enable",-1);redrawNuageRacks();return true;}
     if(!g_stripMode||slot!=g_stripPage)return true;
     const bool alt=px>=x+w/2;
+    // Same design-coordinate edges as the expanded compressor switches.
+    if(slot==1){
+      const int rowTop=top+rackRowTop(rack,slot),pitch=rackRowHeight(rack,slot);
+      const int bottom=Y(rowTop+pitch-2);
+      if(py>=bottom-Y(19)&&py<bottom-Y(3)){
+        toggleCompAuto(tr,fx,alt);redrawNuageRacks();return true;
+      }
+    }
     const int p=preParam(tr,fx,stripSpecs[slot].names[alt?1:0]);if(p<0||!apiFXNormalized||!apiFXSetNormalized)return true;
     finishEQDrag();g_eqDrag={hwnd,tr,panel,strip,fx,slot,px,alt,false,clamp01(apiFXNormalized(tr,fx,p)),rack,nullptr};
     SetCapture(hwnd);return true;
@@ -4213,6 +4232,10 @@ static EncoderSwitch encoderSwitch(MediaTrack* tr,int panel,int strip){
   }
   if(g_stripMode){
     const int fx=channelStripFX(tr);
+    if(g_stripPage==1&&isShiftHeld()){
+      const bool makeup=isAltHeld();
+      return {makeup?"AUTO MK":"AUTO REL",compAutoParam(tr,fx,makeup)>=0,compAutoOn(tr,fx,makeup)};
+    }
     return {"IN",preParam(tr,fx,stripSpecs[g_stripPage].enabled)>=0,stripOn(tr,fx,g_stripPage)};
   }
   if(g_auxMode){
@@ -4294,7 +4317,13 @@ static FocusCell focusCell(MediaTrack* tr,int unit,int index){
     return fxCell(title.c_str(),name.c_str(),toggle.c_str(),k==2?3:0);
   }else if(rack==RackStrip){
     const int page=std::clamp(f.page,0,4);
-    if(index<6&&focusStripNames[page][index])return fxCell(focusStripLabels[page][index],focusStripNames[page][index],stripSpecs[page].enabled);
+    if(index<6&&focusStripNames[page][index]){
+      if(page==1&&(index==3||index==5)){
+        auto v=fxCell(focusStripLabels[page][index],focusStripNames[page][index],compAutoName(index==5));
+        v.button=index==5?"AUTO MK":"AUTO REL";return v;
+      }
+      return fxCell(focusStripLabels[page][index],focusStripNames[page][index],stripSpecs[page].enabled);
+    }
     if(index==7)return fxCell("MODULE IN",stripSpecs[page].enabled,stripSpecs[page].enabled,2);
   }else if(rack==RackSends||rack==RackCues){
     const int n=(rack==RackCues)?4:8;
@@ -4624,7 +4653,7 @@ static void paintFocusStrip(HDC dc,MediaTrack* tr,int panel,int active,int x,int
     }else{
       double threshold=0,range=0,ratio=1,knee=0,makeup=0,drive=1,mix=1,outGain=1,inputGain=0,ceiling=0;
       if(m==0){threshold=value("GATE Threshold",-45,-80,0);range=value("GATE Range",60,0,80);}
-      else if(m==1){threshold=value("COMP Threshold",-18,-60,0);ratio=value("COMP Ratio",4,1,20,.5);knee=value("COMP Knee",6,0,24);makeup=value("COMP Makeup",0,-12,24);}
+      else if(m==1){threshold=value("COMP Threshold",-18,-60,0);ratio=value("COMP Ratio",4,1,20,.5);knee=value("COMP Knee",6,0,24);makeup=value("COMP Makeup",0,-12,24);if(compAutoOn(tr,fx,true))makeup+=.5*stripCompReduction(0.,threshold,ratio,knee);}
       else if(m==2){threshold=value("TOOLS Threshold",-25,-60,0);range=value("TOOLS Range",12,0,24);}
       else if(m==3){drive=std::pow(10.,value("SAT Drive",6,0,30)/20.);mix=clamp01(value("SAT Mix",100,0,100)/100.);outGain=std::pow(10.,value("SAT Output",0,-24,12)/20.);}
       else {inputGain=value("LIMIT Input",0,-12,24);ceiling=value("LIMIT Ceiling",-1,-12,0);}
@@ -4669,6 +4698,13 @@ static void paintFocusStrip(HDC dc,MediaTrack* tr,int panel,int active,int x,int
   }
 }
 // ILP2 focused dynamics: physical encoder assignments are unchanged.
+static void paintCompAutoSwitch(HDC dc,MediaTrack* tr,int fx,bool makeup,int x,int y,int w,int h,int font,COLORREF base,COLORREF accent){
+  if(w<4||h<4)return;
+  const bool available=compAutoParam(tr,fx,makeup)>=0,on=available&&compAutoOn(tr,fx,makeup);
+  const COLORREF bg=on?accent:shade(base,-28);
+  rect(dc,x,y,w,h,bg);nuageFrame(dc,x,y,w,h,shade(base,-12));
+  label(dc,makeup?"AUTO MK":"AUTO REL",x+1,y,w-2,h,font,available?contrastInk(bg):shade(contrastInk(bg),-85),true,true);
+}
 static void paintFocusDynamicsKnobs(HDC dc,MediaTrack* tr,int panel,int x,int y,int w,int h,COLORREF base,COLORREF ink){
   if(w<200||h<100){paintFocusStrip(dc,tr,panel,g_unitFocus[panel].page,x,y,w,h,base,ink);return;}
   const int fx=channelStripFX(tr),active=g_unitFocus[panel].page,controlsH=h*55/100;
@@ -4681,16 +4717,22 @@ static void paintFocusDynamicsKnobs(HDC dc,MediaTrack* tr,int panel,int x,int y,
     nuageGradient(dc,left+1,y,cw-2,controlsH,shade(base,8),shade(base,-8));
     rect(dc,left+2,y+2,cw-4,hh,head);
     label(dc,stripSpecs[m].title,left+3,y+2,cw-6,hh,fs,contrastInk(head),true,true);
+    const int switchH=m==1?std::max(12,fs+4):0;
+    const int knobRow=std::max(1,(controlsH-hh-3-switchH)/3);
     for(int j=0;j<6;++j){
       if(!focusStripNames[m][j])continue;
       const int param=preParam(tr,fx,focusStripNames[m][j]);
       if(param<0)continue;
       const auto p=inlinePanParam(tr,fx,param,focusStripLabels[m][j]);
-      const int k=j%2,cy=y+hh+3+(j/2)*rowH,cx=left+(2*k+1)*cw/4;
-      const int radius=std::min({cw/5,(rowH-2*fs-3)/2,16});
+      const int k=j%2,cy=y+hh+3+(j/2)*knobRow,cx=left+(2*k+1)*cw/4;
+      const int radius=std::max(0,std::min({cw/5,(knobRow-2*fs-3)/2,16}));
       if(radius>=4)drawKnob(dc,cx,cy+radius+1,radius,p.norm,on?accent:shade(accent,-45));
       label(dc,p.title,left+k*cw/2+1,cy+2*std::max(0,radius)+2,cw/2-2,fs,fs,ink,true);
       label(dc,p.value,left+k*cw/2+1,cy+2*std::max(0,radius)+2+fs,cw/2-2,fs,fs,ink,true);
+    }
+    if(m==1)for(int k=0;k<2;++k){
+      const int sx=left+3+k*(cw-6)/2;
+      paintCompAutoSwitch(dc,tr,fx,k!=0,sx,y+controlsH-switchH-2,(cw-8)/2,switchH,fs,base,accent);
     }
     if(m==active)nuageFrame(dc,left+1,y,cw-2,controlsH,shade(nuageHeader(base),30));
   }
@@ -5167,10 +5209,11 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
             for(int k=0;k<2;++k){
               const auto p=stripRead(tr,fx,slot,k!=0);
               const int bx=x+4+k*(half+2),cx=bx+half/2;
-              const int radius=std::min({Y(19),half/2-3,bh/4});
+              const int radius=std::min({Y(slot==1?12:19),half/2-3,bh/4});
               if(radius>=5)drawKnob(dc,cx,body+radius+Y(3),radius,p.norm,on?accent:shade(accent,-35));
               label(dc,spec.labels[k],bx,body+2*radius+Y(5),half,Y(16),font(10),ink,true);
-              paintEQSlider(dc,p,bx,sy+sh-Y(22),half,Y(18),false,on,font(10),accent);
+              paintEQSlider(dc,p,bx,sy+sh-Y(slot==1?40:22),half,Y(18),false,on,font(10),accent);
+              if(slot==1)paintCompAutoSwitch(dc,tr,fx,k!=0,bx,sy+sh-Y(19),half,Y(16),font(9),base,accent);
             }
           }
         }else if(r==RackSends||r==RackCues){
@@ -6171,7 +6214,12 @@ static void model(){
      b=fxBind(tr,fx,param,k==2?3:0);sw=fxBind(tr,fx,en,2,1,true);col=nuageEQColor();
     }else if(sub==2){
      int mod=std::clamp(processingPage,0,4);
-     if(i<6&&focusStripNames[mod][i]){int param=preParam(tr,fx,focusStripNames[mod][i]);p=inlinePanParam(tr,fx,param,focusStripLabels[mod][i]);b=fxBind(tr,fx,param);}
+     if(i<6&&focusStripNames[mod][i]){
+       int param=preParam(tr,fx,focusStripNames[mod][i]);p=inlinePanParam(tr,fx,param,focusStripLabels[mod][i]);b=fxBind(tr,fx,param);
+       if(mod==1&&(i==3||i==5)){
+        sw=fxBind(tr,fx,compAutoParam(tr,fx,i==5),2,1,true);switchLabel=i==5?"AUTO MK":"AUTO REL";
+       }
+      }
      else if(i==7){int en=preParam(tr,fx,stripSpecs[mod].enabled);sw=fxBind(tr,fx,en,2,1,true);p={"MODULE IN",sw.kind!=BNone?(active(sw)?"ON":"OFF"):"--",0};}
      else continue;
      col=stripColor();
@@ -6385,6 +6433,7 @@ static void graphSignature(std::string& sig){
   append(preParam(tr,fx,stripSpecs[mod].enabled));
   append(preParam(tr,fx,stripSpecs[mod].meter));
   for(const char* name:focusStripNames[mod])append(preParam(tr,fx,name));
+  if(mod==1){append(compAutoParam(tr,fx,false));append(compAutoParam(tr,fx,true));}
  }else{
   const auto& map=nuagePanMap(16,tr,fx);
   sig+=":"+std::to_string(map.inputs)+":"+std::to_string(map.axes.size());
@@ -7580,7 +7629,9 @@ class ILP2Surface final:public IReaperControlSurface{
       }
       if(g_rackPreviewMode)return;
       if(status==0x90&&m[2]!=0&&g_stripMode){
-        toggleStrip(trackAt(g_bank+unit*8+strip),g_stripPage);
+        auto* tr=trackAt(g_bank+unit*8+strip);
+        if(g_stripPage==1&&isShiftHeld())toggleCompAuto(tr,channelStripFX(tr),isAltHeld());
+        else toggleStrip(tr,g_stripPage);
         redrawNuageRacks();
       }else if(status==0x90&&m[2]!=0&&g_auxMode){
         MediaTrack* track=trackAt(g_bank+unit*8+strip);
