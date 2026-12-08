@@ -1539,6 +1539,14 @@ static void swapTrim(bool all){
  finishWheelUndo();
  ReaProject* project=currentFillProject();
  if(!project){fillStatus="Trim: no current project";refreshAutoActions();return;}
+ if(currentMode()==-1&&apiGetAutoMode&&apiCountTracks&&apiGetTrack&&apiGetVal){
+   for(int i=0;i<apiCountTracks(project);++i){
+     auto* tr=apiGetTrack(project,i);
+     if(tr&&(all||apiGetVal(tr,"I_SELECTED")>.5)&&apiGetAutoMode(tr)==5){
+       fillStatus="Trim: leave track Latch Preview before swapping envelopes.";refreshAutoActions();return;
+     }
+   }
+ }
  std::vector<std::pair<MediaTrack*,bool>> selection;
  if(all){
    if(apiGetMasterTrack)if(auto* t=apiGetMasterTrack(project))selection.emplace_back(t,apiGetVal(t,"I_SELECTED")>.5);
@@ -1574,7 +1582,7 @@ static void execute(int i){
   refreshAutoActions();return;
  }
  if(i==43||i==44){swapTrim(i==44);return;}
- if(i==42){if(setMode){previewSuspended=false;punchOnPlay=false;setMode(currentMode()==0?-1:0);refreshAutoActions();}}
+ if(i==42){if(setMode){previewSuspended=false;punchOnPlay=false;setMode(0);refreshAutoActions();}}
  else if(i==41){const int id=touchAssistCommand();if(id>0&&apiJogCommand){apiJogCommand(id,0);fillStatus=touchAssistState()==1?"Touch Assist enabled":"Touch Assist disabled";}else fillStatus="Touch Assist: SWS action unavailable";refreshAutoActions();}
  else if(i==40){joinNow();}
  else if(i>=36){previewCommand(i);}
@@ -6492,7 +6500,7 @@ static void refresh(bool force=false){
  if(!window||!IsWindowVisible(window)||IsIconic(window))return;
  if(pickerOpen()&&!pickerValid())closePicker();
  refreshRackPalette();
- model();std::string sig=std::to_string(g_rackTintRevision)+"|";if(page==4&&sub==1&&cursor)sig+=std::to_string(cursor(nullptr));if(page==1)for(const auto& id:gridGUIDs){sig+=id;sig+='|';}for(const auto& c:cells){sig+=c.name;sig+='|';sig+=c.value;sig+=c.on?'1':'0';sig+=std::to_string(c.action);sig+=std::to_string(c.color);}
+ model();std::string sig=std::to_string(g_rackTintRevision)+"|";if(page==2){const auto p=AutomationPanel::palette();sig+=std::to_string(p.bg)+":"+std::to_string(p.ink)+"|";}if(page==4&&sub==1&&cursor)sig+=std::to_string(cursor(nullptr));if(page==1)for(const auto& id:gridGUIDs){sig+=id;sig+='|';}for(const auto& c:cells){sig+=c.name;sig+='|';sig+=c.value;sig+=c.on?'1':'0';sig+=std::to_string(c.action);sig+=std::to_string(c.color);}
  graphSignature(sig);
  if(force||sig!=fingerprint){fingerprint=std::move(sig);InvalidateRect(window,nullptr,FALSE);}
 }
