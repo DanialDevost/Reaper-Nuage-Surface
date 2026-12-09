@@ -3563,6 +3563,7 @@ static void openVCAMenu(int panel,int strip){
   m.selected=current;
   g_routeMenu=std::move(m);redrawNuageRacks();
 }
+static bool insertProtected(MediaTrack* tr,int fx);
 static void openInsertMenu(int panel,int strip,int slot,bool replace=false){
   closeRouteMenu();
   MediaTrack* tr=unitFocused(panel)?unitFocusTrack(panel):trackAt(g_bank+panel*8+strip);
@@ -3571,7 +3572,9 @@ static void openInsertMenu(int panel,int strip,int slot,bool replace=false){
   m.state=apiProjectChangeCount?apiProjectChangeCount(nullptr):-1;
   const int fx=insertFX(tr,slot);
   if(replace&&fx<0)return;
-  m.options.push_back({fx>=0?"Keep "+insertName(tr,fx):"Cancel / No Effect",-1,nullptr});
+  m.options.push_back({fx>=0?"Keep "+insertName(tr,fx):"Cancel",-1,nullptr});
+  if(fx<0||(!insertProtected(tr,fx)&&apiFXDelete&&apiFXGUID))m.options.push_back({"No Effect",-8,nullptr});
+  const auto pinned=m.options.size();
   if(fx>=0&&!replace){
     m.options.push_back({"Open plug-in editor",-2,nullptr});
     m.options.push_back({"Select in FX chain",-3,nullptr});
@@ -3583,7 +3586,7 @@ static void openInsertMenu(int panel,int strip,int slot,bool replace=false){
       if(!apiEnumFX(i,&name,&ident))break;
       if(name&&*name)m.options.push_back({name,replace?-7:-5,nullptr,name});
     }
-    std::stable_sort(m.options.begin()+1,m.options.end(),[](const RouteOption& a,const RouteOption& b){return a.name<b.name;});
+    std::stable_sort(m.options.begin()+pinned,m.options.end(),[](const RouteOption& a,const RouteOption& b){return a.name<b.name;});
   }
   g_routeMenu=std::move(m);redrawNuageRacks();
 }
@@ -3793,6 +3796,58 @@ static void replaceInsert(MediaTrack* tr,int slot,const std::string& name){
   if(apiUndoBegin&&apiUndoEnd)apiUndoEnd(nullptr,peers.empty()?"ReaNuage replace insert":"ReaNuage Q-Link replace inserts",-1);
   redrawNuageRacks();
 }
+// Remove only the requested instance. Preserve sparse slot hints for
+// surviving FX by GUID rather than relying on old compact chain indices.
+static bool removeInsertOne(MediaTrack* tr,int slot,bool& slotShift){
+  if(!routeValid(tr)||!apiFXDelete||!apiFXCount||!apiFXGUID)return false;
+  const int fx=insertFX(tr,slot);if(fx<0)return true;
+  if(insertProtected(tr,fx))return false;
+  struct SavedSlot{GUID guid;int slot;};
+  std::vector<SavedSlot> keep;
+  for(int i=0,n=apiFXCount(tr);i<n;++i){
+    if(i==fx)continue;
+    const GUID* id=apiFXGUID(tr,i);if(!id)return false;
+    keep.push_back({*id,insertSlot(tr,i)});
+  }
+  for(int u=0;u<2;++u)if(PluginEdit::active(u)&&PluginEdit::units[u].track==tr&&PluginEdit::resolve(u)==fx)PluginEdit::close(u,true);
+  if(!apiFXDelete(tr,fx))return false;
+  auto find=[&](const GUID& guid){
+    for(int i=0,n=apiFXCount(tr);i<n;++i){const GUID* id=apiFXGUID(tr,i);if(id&&!std::memcmp(id,&guid,sizeof(GUID)))return i;}
+    return -1;
+  };
+  if(apiFXSetConfig)for(auto it=keep.rbegin();it!=keep.rend();++it){
+    const int i=find(it->guid);
+    if(i>=0&&it->slot>=0&&insertSlot(tr,i)!=it->slot)
+      apiFXSetConfig(tr,i,"slot_hint",std::to_string(it->slot).c_str());
+  }
+  for(const auto& k:keep){const int i=find(k.guid);if(i<0||insertSlot(tr,i)!=k.slot)slotShift=true;}
+  return true;
+}
+static void removeInsert(MediaTrack* tr,int slot){
+  if(!routeValid(tr))return;
+  const int old=insertFX(tr,slot);if(old<0)return;
+  if(insertProtected(tr,old)){routeNotice("Channel Strip / Surround Panner is protected");return;}
+  const auto identity=insertIdentity(tr,old);
+  const auto peers=qStructuralTargets(tr);
+  const bool undo=apiUndoBegin&&apiUndoEnd;if(undo)apiUndoBegin(nullptr);
+  bool shifted=false;
+  const bool success=removeInsertOne(tr,slot,shifted);
+  if(success){
+    int done=1,skipped=0;
+    for(auto* t:peers){
+      if(!routeValid(t)){++skipped;continue;}
+      const int fx=insertFX(t,slot);
+      if(fx<0){++done;continue;}
+      if(!insertProtected(t,fx)&&!identity.empty()&&insertIdentity(t,fx)==identity&&removeInsertOne(t,slot,shifted))++done;
+      else ++skipped;
+    }
+    qStructuralNotice("remove inserts",done,skipped);
+  }
+  if(undo)apiUndoEnd(nullptr,peers.empty()?"ReaNuage remove insert":"ReaNuage Q-Link remove inserts",-1);
+  if(!success)routeNotice("Could not remove insert");
+  else if(shifted)routeNotice("FX removed; host changed surviving slots. Undo to restore.");
+  redrawNuageRacks();
+}
 static int logicalRouteSlot(int rack,int slot){return rack==RackRouting?slot+7:rack==RackCues?slot+16:slot;}
 static void openRouteMenu(int panel,int strip,int slot,int rack=RackRouting){
   closeRouteMenu();
@@ -3919,6 +3974,7 @@ static void confirmRouteMenu(){
     else if(choice.input==-5)addInsert(tr,slot,choice.fxName);
     else if(choice.input==-6)openInsertMenu(panel,strip,slot,true);
     else if(choice.input==-7)replaceInsert(tr,slot,choice.fxName);
+    else if(choice.input==-8)removeInsert(tr,slot);
     return;
   }
   if(apiUndoBegin&&apiUndoEnd)apiUndoBegin(nullptr);
@@ -4809,9 +4865,11 @@ static void paintNuageMeterScale(HDC dc,int x,int top,int w,int h,int font,COLOR
   if(clipped==NULLREGION||clipped==ERROR){RestoreDC(dc,saved);return;}
   const int left=x+1,right=x+w-1,mid=x+w/2;
   const int fs=std::max(5,std::min({font,w-2,std::max(5,h/15)}));
-  const COLORREF tick=mixColor(bg,ink,.36);
-  const COLORREF number=mixColor(bg,ink,.85);
-  const COLORREF shadow=mixColor(bg,RGB(0,0,0),.75);
+  // Preserve theme tint, but enforce readable contrast on dark meter wells.
+  const double lum=.2126*GetRValue(ink)+.7152*GetGValue(ink)+.0722*GetBValue(ink);
+  const COLORREF number=lum<190.?mixColor(ink,RGB(255,255,255),(190.-lum)/(255.-lum)):ink;
+  const COLORREF tick=mixColor(bg,number,.73);
+  const COLORREF shadow=RGB(12,12,12);
   const int halfGap=std::min((w-2)/2,std::max(3,fs*3/4));
   for(int db=0;db>=-60;db-=6){
     const int yy=std::clamp(top+(int)std::lround(h*nuageMeterDepth(db)),top,top+h-1);
@@ -6109,7 +6167,7 @@ static void parameterCard(int i,const Param& p,const Binding& b,const Binding& s
 // Mutations go through the shared, slot-aware routing / FX helpers.
 static constexpr int OutputPicker=900,SendPicker=920,CuePicker=940,InsertPicker=960;
 enum class PickerKind{None,Route,Insert};
-struct PickerEntry {std::string label,identifier;SelectionIdentity destination;bool cancel=false,current=false;};
+struct PickerEntry {std::string label,identifier;SelectionIdentity destination;bool cancel=false,current=false,remove=false;};
 struct PickerState {
  PickerKind kind=PickerKind::None;SelectionIdentity source;
  int slot=-1,state=-1,first=0,x=0,y=0,w=0;
@@ -6140,7 +6198,7 @@ static void filterPicker(bool showCurrent=false){
  picker.shown.clear();const std::string search=lowerParam(picker.query);
  for(int i=0;i<(int)picker.options.size();++i){
   const auto& e=picker.options[i];
-  if(e.cancel||search.empty()||lowerParam(e.label).find(search)!=std::string::npos)picker.shown.push_back(i);
+  if(e.cancel||e.remove||search.empty()||lowerParam(e.label).find(search)!=std::string::npos)picker.shown.push_back(i);
  }
  picker.first=0;
  if(showCurrent)for(int i=0;i<(int)picker.shown.size();++i)if(picker.options[picker.shown[i]].current){picker.first=std::max(0,i-PickerRows/2);break;}
@@ -6164,12 +6222,13 @@ static void openPicker(int action,const Cell& anchor){
   // alter signal order. Earlier indexed slots remain available.
   const int pan=surroundPanFX(tr);
   if(!next.replacing&&pan>=0&&insertSlot(tr,pan)<next.slot){routeNotice("Insert must precede the surround panner");return;}
-  next.options.push_back({next.replacing?"Keep "+insertName(tr,fx):"Cancel / No Effect","",{},true,true});
+  next.options.push_back({next.replacing?"Keep "+insertName(tr,fx):"Cancel","",{},true,next.replacing});
+   next.options.push_back({"No Effect","",{},false,!next.replacing,true});
   for(int i=0;i<16384;++i){
    const char* name=nullptr;const char* ident=nullptr;if(!apiEnumFX(i,&name,&ident))break;
    if(name&&*name)next.options.push_back({name,name,{},false,false});
   }
-  std::stable_sort(next.options.begin()+1,next.options.end(),[](const PickerEntry& a,const PickerEntry& b){return lowerParam(a.label)<lowerParam(b.label);});
+  std::stable_sort(next.options.begin()+2,next.options.end(),[](const PickerEntry& a,const PickerEntry& b){return lowerParam(a.label)<lowerParam(b.label);});
  }else{
   if(isSurfaceMaster(tr))return;
   next.kind=PickerKind::Route;
@@ -6201,7 +6260,8 @@ static void choosePicker(int row){
  if(e.cancel||!routeValid(tr))return;
  if(kind==PickerKind::Insert){
   if(protectedFX(tr,insertFX(tr,slot)))return;
-  if(replacing)replaceInsert(tr,slot,e.identifier);else addInsert(tr,slot,e.identifier);
+  if(e.remove)removeInsert(tr,slot);
+   else if(replacing)replaceInsert(tr,slot,e.identifier);else addInsert(tr,slot,e.identifier);
  }else{
   MediaTrack* dest=e.destination.get();if(!e.destination.guid.empty()&&!dest){routeNotice("Destination no longer available");return;}
   if(dest&&routeWouldLoop(tr,dest)&&pickerRouteGUID(tr,slot)!=focusGuid(dest)){routeNotice("Feedback route blocked");return;}
