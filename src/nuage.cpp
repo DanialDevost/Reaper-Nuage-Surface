@@ -6993,8 +6993,14 @@ class ILP2Surface final:public IReaperControlSurface{
   Unit units[2];
   midi_Input* deckInput=nullptr;
   midi_Output* deckOutput=nullptr;
-  int deckCache[6][128]{};
-  bool deckHeld[6][128]{};
+  int deckCache[8][128]{};
+  bool deckHeld[8][128]{};
+  bool deckScrub=false;
+  int deckWheelHeld=-1;
+  WheelMode deckWheelPrevious=WheelMode::Jog;
+  unsigned deckWheelRevision=0;
+  DWORD deckWheelDownAt=0;
+  bool deckWheelUsed=false;
   DWORD deckPress[8]{};
   bool deckDownmix=false;
   midi_Input* transportInput=nullptr;
@@ -7073,9 +7079,10 @@ class ILP2Surface final:public IReaperControlSurface{
     markAltUsed();
     if(jogSeenRevision!=g_wheelRevision){jogSeenRevision=g_wheelRevision;resetJogAcceleration();}
     if(jogZoomHeld)jogZoomUsed=true;
+    if(deckWheelHeld>=0)deckWheelUsed=true;
     if(g_wheelMode==WheelMode::Zoom){applyZoomBatch(ticks);return;}
     if(g_wheelMode==WheelMode::Scroll){applyScrollBatch(ticks);return;}
-    if(g_wheelMode==WheelMode::Shuttle){
+    if(g_wheelMode==WheelMode::Shuttle||(deckScrub&&g_wheelMode==WheelMode::Jog)){
       if(apiScrubAmt&&apiPlayState&&(apiPlayState()&4)==0)
         for(const auto& t:ticks)apiScrubAmt((double)std::clamp(t.delta,-8,8));
       return;
@@ -7603,6 +7610,96 @@ class ILP2Surface final:public IReaperControlSurface{
     if(down)for(HWND w:g_windows)if(w)InvalidateRect(w,nullptr,FALSE);
     return true;
   }
+  // Nuage Master Edit (MIDI ch 7) and Jog Wheel (ch 8).
+  // Use the existing wheel/selection functions, not a second editing engine.
+  static constexpr int DeckAutoScrollAction=40036;
+  void deckEditSync(){
+    deckLight(6,0,!g_wheelRangeTool);deckLight(6,1,g_wheelRangeTool);
+    deckLight(6,2,g_wheelMode==WheelMode::Move);
+    for(int n=3;n<=5;++n)deckLight(6,n,false);
+    deckLight(6,6,apiJogToggle&&apiJogToggle(JogSnapAction)==1);
+    deckLight(6,7,apiJogToggle&&apiJogToggle(DeckAutoScrollAction)==1);
+    deckLight(6,8,g_wheelAutoSelect);
+    deckLight(7,0,g_wheelMode==WheelMode::Shuttle);
+    deckLight(7,1,g_wheelMode==WheelMode::Scroll);
+    deckLight(7,2,g_wheelMode==WheelMode::Shuttle||(deckScrub&&g_wheelMode==WheelMode::Jog));
+    deckLight(7,3,g_wheelMode==WheelMode::Select);
+    deckLight(7,4,g_wheelMode==WheelMode::Zoom);
+    deckLight(7,5,g_wheelMode==WheelMode::FadeIn);
+    deckLight(7,6,g_wheelMode==WheelMode::Volume);
+    deckLight(7,7,g_wheelMode==WheelMode::FadeOut);
+    deckLight(7,8,g_wheelMode==WheelMode::TrimHead);
+    deckLight(7,9,false);deckLight(7,10,g_wheelMode==WheelMode::TrimTail);
+    deckLight(7,11,quickZoomActive());
+    deckLight(7,12,false);deckLight(7,13,false);
+  }
+  void deckWheelModeButton(int id,WheelMode mode,bool down){
+    if(down){
+      // A tap latches; holding restores the previous wheel mode on release.
+      // Finish the previous press logically if a second selector supersedes it.
+      markAltUsed();finishWheelUndo();
+      deckWheelHeld=id;deckWheelPrevious=g_wheelMode;
+      deckWheelUsed=false;deckWheelDownAt=GetTickCount();
+      setWheelMode(g_wheelMode==mode?WheelMode::Jog:mode);
+      deckWheelRevision=g_wheelRevision;resetJogAcceleration();
+    }else if(deckWheelHeld==id){
+      if(deckWheelRevision==g_wheelRevision&&
+          (deckWheelUsed||GetTickCount()-deckWheelDownAt>=JogZoomHoldMs)){
+        // An active range selection cannot be reconstructed after a mode
+        // switch: do not restore a Select mode whose range was finalized.
+        setWheelMode(deckWheelPrevious==WheelMode::Select?WheelMode::Jog:deckWheelPrevious);
+      }
+      deckWheelHeld=-1;deckWheelUsed=false;resetJogAcceleration();
+    }
+  }
+  void deckEditProcess(int ch,int n,bool down){
+    if(ch==6&&n==2){deckWheelModeButton(128+n,WheelMode::Move,down);return;}
+    if(ch==7){
+      switch(n){
+        case 0:deckWheelModeButton(n,WheelMode::Shuttle,down);return;
+        case 1:deckWheelModeButton(n,WheelMode::Scroll,down);return;
+        case 4:deckWheelModeButton(n,WheelMode::Zoom,down);return;
+        case 5:deckWheelModeButton(n,WheelMode::FadeIn,down);return;
+        case 6:deckWheelModeButton(n,WheelMode::Volume,down);return;
+        case 7:deckWheelModeButton(n,WheelMode::FadeOut,down);return;
+        case 8:deckWheelModeButton(n,WheelMode::TrimHead,down);return;
+        case 10:deckWheelModeButton(n,WheelMode::TrimTail,down);return;
+        case 12:case 13:
+          if(down){resetJogAcceleration();applyJogBatch({{n==12?-1:1,0}});}
+          return;
+      }
+    }
+    if(!down)return;
+    markAltUsed();finishWheelUndo();
+    if(ch==6){
+      switch(n){
+        case 0:setWheelSelectionTool(false);break;
+        case 1:setWheelSelectionTool(true);break;
+        // Native main-section clipboard actions, including REAPER's
+        // existing item/track/envelope focus and razor-edit behavior.
+        case 3:if(apiJogCommand)apiJogCommand(40059,0);break;
+        case 4:if(apiJogCommand)apiJogCommand(40057,0);break;
+        case 5:if(apiJogCommand)apiJogCommand(40058,0);break;
+        case 6:if(apiJogCommand)apiJogCommand(JogSnapAction,0);break;
+        case 7:if(apiJogCommand)apiJogCommand(DeckAutoScrollAction,0);break;
+        case 8:toggleWheelAutoSelect();break;
+      }
+    }else if(ch==7){
+      switch(n){
+        case 2:
+          if(apiScrubAmt&&apiPlayState&&(apiPlayState()&4)==0){
+            if(g_wheelMode==WheelMode::Shuttle){setWheelMode(WheelMode::Jog);deckScrub=false;}
+            else if(g_wheelMode!=WheelMode::Jog){setWheelMode(WheelMode::Jog);deckScrub=true;}
+            else deckScrub=!deckScrub;
+          }
+          break;
+        case 3:activateWheelSelect();break;
+        case 9:splitWheelObjects();break;
+        case 11:toggleQuickZoom();break;
+      }
+    }
+    resetJogAcceleration();
+  }
   void deckLight(int ch,int note,bool on){
     if(!deckOutput)return;
     int v=on?127:0;
@@ -7635,11 +7732,12 @@ class ILP2Surface final:public IReaperControlSurface{
     deckLight(5,7,cr&&deckDownmix);
     deckLight(5,8,false);
     deckLight(5,20,cr&&CRRemote::on("CR Main Mute"));deckLight(5,21,cr&&CRRemote::on("CR Phones Mute"));deckLight(5,22,cr&&deckDownmix);
+    deckEditSync();
   }
   void deckProcess(MIDI_event_t* e){
     if(!e||e->size<3)return;
     int status=e->midi_message[0],ch=status&15,n=e->midi_message[1],v=e->midi_message[2];
-    if(ch>=6||n>=128||v>=128)return;
+    if(ch>=8||n>=128||v>=128)return;
     if((status&0xF0)==0xB0){
       if(ch!=5)return;
       int delta=(v&64)?-(v&63):(v&63);
@@ -7655,6 +7753,7 @@ class ILP2Surface final:public IReaperControlSurface{
     bool down=(status&0xF0)==0x90&&v>0;
     if(deckHeld[ch][n]==down)return;
     deckHeld[ch][n]=down;
+    if(ch==6||ch==7){deckEditProcess(ch,n,down);return;}
     if(ch==2&&n<8){
       if(down){deckPress[n]=GetTickCount();return;}
       bool save=GetTickCount()-deckPress[n]>=650;
@@ -7972,7 +8071,7 @@ public:
     // must not be interpreted as track volume changes on shutdown.
     for(auto& u:units)if(u.input)u.input->stop();
     if(deckInput){deckInput->stop();delete deckInput;deckInput=nullptr;}
-    if(deckOutput){for(int ch=0;ch<6;++ch)for(int n=0;n<128;++n)if(deckCache[ch][n]>=0)deckOutput->Send(0x90+ch,n,0,-1);delete deckOutput;deckOutput=nullptr;}
+    if(deckOutput){for(int ch=0;ch<8;++ch)for(int n=0;n<128;++n)if(deckCache[ch][n]>=0)deckOutput->Send(0x90+ch,n,0,-1);delete deckOutput;deckOutput=nullptr;}
     if(transportInput)transportInput->stop();
     for(int i=0;i<2;++i)resetUnit(i);
     resetTransport();
