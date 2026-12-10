@@ -3204,7 +3204,20 @@ static void nuageFrame(HDC dc,int x,int y,int w,int h,COLORREF edge){
   line(dc,x+w-1,y,x+w-1,y+h-1,edge);line(dc,x,y+h-1,x+w,y+h-1,edge);
 }
 static COLORREF nuageHeader(COLORREF base){
-  return mixColor(base,themeColor("col_main_text2",rgb(174,190,202)),.32);
+  return mixColor(base,themeColor("col_main_text2",rgb(174,190,202)),.36);
+}
+// Shared Nuage-style bevels, derived from the active theme rather than art.
+static void consoleBevel(HDC dc,int x,int y,int w,int h,COLORREF base){
+  if(w<4||h<4)return;
+  nuageFrame(dc,x,y,w,h,shade(base,-23));
+  line(dc,x+1,y+1,x+w-2,y+1,shade(base,18));
+  line(dc,x+1,y+1,x+1,y+h-2,shade(base,9));
+  line(dc,x+1,y+h-2,x+w-2,y+h-2,shade(base,-32));
+}
+static void consoleRackHeader(HDC dc,int x,int y,int w,int h,COLORREF head,bool active){
+  if(w<4||h<4)return;
+  nuageGradient(dc,x,y,w,h,shade(head,active?22:15),shade(head,-19));
+  consoleBevel(dc,x,y,w,h,head);
 }
 static COLORREF stripModuleColor(int slot){
   return slot==0?rgb(48,128,75):slot==1||slot==2?rgb(49,116,151):rgb(142,58,65);
@@ -4875,7 +4888,7 @@ static void paintNuageMeterScale(HDC dc,int x,int top,int w,int h,int font,COLOR
     const int yy=std::clamp(top+(int)std::lround(h*nuageMeterDepth(db)),top,top+h-1);
     const bool named=w>=12&&(db==0||h*6./63.>=fs+1||db%12==0);
     const int ty=std::clamp(yy-fs/2,top,std::max(top,top+h-fs-1));
-    const int radius=db==0?std::min(4,std::max(2,w/7)):0;
+    const int radius=0;
     if(yy+radius<dirtyTop&&(!named||ty+fs+2<=dirtyTop))continue;
     if(yy-radius>=dirtyBottom&&(!named||ty>=dirtyBottom))continue;
     if(named){
@@ -4885,12 +4898,6 @@ static void paintNuageMeterScale(HDC dc,int x,int top,int w,int h,int font,COLOR
       label(dc,name,mid-halfGap,ty+1,2*halfGap+1,fs+1,fs,shadow,true);
       label(dc,name,mid-halfGap,ty,2*halfGap+1,fs+1,fs,number,true);
     }else line(dc,left,yy,right,yy,tick);
-    if(db==0&&w>=9){
-      POINT p[]={{right-radius,yy},{right,yy-radius},{right,yy+radius}};
-      auto oldPen=SelectObject(dc,GetStockObject(NULL_PEN));
-      auto oldBrush=SelectObject(dc,cachedBrush(number));
-      Polygon(dc,p,3);SelectObject(dc,oldBrush);SelectObject(dc,oldPen);
-    }
   }
   RestoreDC(dc,saved);
 }
@@ -4914,13 +4921,15 @@ static const MeterSample& meterSample(MediaTrack* tr,int count,ULONGLONG now){
   for(int c=0;c<count;++c){sample.peak[c]=apiGetTrackUIPeak?apiGetTrackUIPeak(tr,c):0.;if(apiGetTrackUIPeak)++g_meterPerf.peakQueries;}
   return sample;
 }
+struct MeterSideState {int arrowY=-1,grPixels=-1;};
 struct LiveMeterLayout {
   MediaTrack* tr=nullptr;int x=0,right=0,top=0,bottom=0,height=0,scaleW=0,faderW=0;
   COLORREF bg=0,ink=0,base=0;
-  MeterPixels pixels{};int capY=-1;std::string gain;
+  MeterPixels pixels{};MeterSideState side{};std::string gain;
+  COLORREF grInk=0,grBg=0;
 };
 static LiveMeterLayout g_liveMeters[2][8]{};
-struct FocusMeter {MediaTrack* track=nullptr;int x=0,y=0,w=0,h=0;MeterPixels pixels{};COLORREF ink=0;int font=10;};
+struct FocusMeter {MediaTrack* track=nullptr;int x=0,y=0,w=0,h=0;MeterPixels pixels{};COLORREF ink=0;int font=10;MeterSideState side{};int grW=0,arrowW=0;COLORREF bg=0,grInk=0,grBg=0;};
 static FocusMeter g_focusMeter[2]{};
 
 // Cache the actual destination-size PPM gradient, with colours anchored to
@@ -5078,23 +5087,66 @@ static bool paintMeterBars(HDC dc,HWND hwnd,MediaTrack* tr,int left,int top,int 
   }
   return false;
 }
+// Actual per-module attenuation from the Channel Strip. The sum is a
+// useful channel-wide indication, not a claim of sample-aligned DSP gain.
+static double channelGR(MediaTrack* tr){
+  const int fx=channelStripFX(tr);
+  if(fx<0||!apiFXNormalized||(apiFXGetEnabled&&!apiFXGetEnabled(tr,fx)))return 0.;
+  double db=0.;
+  for(int m:{0,1,2,4}){
+    if(!stripOn(tr,fx,m))continue;
+    const int p=preParam(tr,fx,stripSpecs[m].meter);
+    if(p>=0)db+=clamp01(apiFXNormalized(tr,fx,p))*(m==0?80.:24.);
+  }
+  return std::min(db,24.);
+}
+static bool paintMeterSides(HDC dc,HWND hwnd,MediaTrack* tr,int left,int top,int width,int height,
+                            int grW,int arrowW,COLORREF bg,COLORREF ink,COLORREF grInk,COLORREF grBg,
+                            MeterSideState& state,double depth,bool full){
+  if(width<1||height<1)return false;
+  bool dirty=false;
+  const int arrowX=left+width;
+  const int radius=std::max(1,std::min({4,arrowW-1,std::max(1,(height-1)/2)}));
+  const int yy=std::clamp(top+(int)std::lround(clamp01(depth)*(height-1)),top+radius,std::max(top+radius,top+height-1-radius));
+  if(arrowW>=3&&(full||yy!=state.arrowY)){
+    const int old=state.arrowY;
+    if(full)rect(dc,arrowX,top,arrowW,height,bg);
+    else if(old>=0)rect(dc,arrowX,std::max(top,old-radius),arrowW,std::min(top+height,old+radius+1)-std::max(top,old-radius),bg);
+    const COLORREF marker=mixColor(ink,contrastInk(bg),.80);
+    POINT p[]={{arrowX,yy},{arrowX+arrowW-1,yy-radius},{arrowX+arrowW-1,yy+radius}};
+    auto pen=SelectObject(dc,GetStockObject(NULL_PEN));auto brush=SelectObject(dc,cachedBrush(marker));
+    Polygon(dc,p,3);SelectObject(dc,brush);SelectObject(dc,pen);
+    state.arrowY=yy;
+    if(full||old<0)meterDirty(hwnd,arrowX,top,arrowW,height);
+    else{const int lo=std::max(top,std::min(old,yy)-radius),hi=std::min(top+height,std::max(old,yy)+radius+1);meterDirty(hwnd,arrowX,lo,arrowW,hi-lo);}
+    dirty=true;
+  }
+  if(grW>=2){
+    const int gx=left-grW,inner=std::max(1,grW-2);
+    const int pixels=(int)std::lround(height*channelGR(tr)/24.);
+    if(full||pixels!=state.grPixels){
+      // GR grows downward from the top, with a fine segmented treatment.
+      rect(dc,gx,top,grW,height,grBg);
+      if(pixels>0){
+        nuageGradient(dc,gx+1,top,inner,pixels,shade(grInk,-30),grInk);
+        for(int y=top+4;y<top+pixels;y+=4)line(dc,gx+1,y,gx+1+inner,y,mixColor(grInk,grBg,.35));
+      }
+      state.grPixels=pixels;meterDirty(hwnd,gx,top,grW,height);dirty=true;
+      ++g_meterPerf.grDraws;
+    }else ++g_meterPerf.grSkips;
+  }
+  return dirty;
+}
 static bool paintMeterFader(HDC dc,HWND hwnd,LiveMeterLayout& l,int panel,int strip,bool full){
   auto Y=[&](int v){return (int)std::lround(v*l.height/768.);};
-  const int x=l.x,right=l.right,w=right-x,mH=l.bottom-l.top,meterRight=right-l.faderW;
+  const int x=l.x,right=l.right,w=right-x,mH=l.bottom-l.top;
   const double vol=surfaceVolume(l.tr),db=ampDB(vol);
   const auto b=g_flip?flipBinding(panel,strip):FlipBinding{};
-  const double pos=g_flip?flipNorm(b):vol<=0?0.:apiDB2Slider?clamp01(apiDB2Slider(db)/1000.):clamp01((db+72.)/84.);
-  const int fx=meterRight+l.faderW/2,fy=l.bottom-(int)std::lround(pos*mH);
-  const int capHalf=std::max(2,std::min(7,(l.faderW-4)/2));
-  const int capY=std::clamp(fy-Y(2),l.top,l.bottom);
-  bool dirty=false;
-  if(full||capY!=l.capY){
-    const int h=mH+std::max(2,Y(5));
-    rect(dc,meterRight,l.top,std::max(1,right-2-meterRight),h,l.bg);
-    rect(dc,fx-1,l.top,3,mH,shade(l.bg,-12));
-    rect(dc,fx-capHalf,capY,2*capHalf+1,std::max(2,Y(5)),shade(l.base,75));
-    l.capY=capY;meterDirty(hwnd,meterRight,l.top,std::max(1,right-meterRight),h);dirty=true;
-  }
+  // The arrow shares the peak scale in normal mode, so unity is at 0 dB.
+  // In Flip it continues to represent the assigned fader parameter.
+  const double depth=g_flip?1.-flipNorm(b):nuageMeterDepth(db);
+  const int left=x+l.scaleW,width=right-l.faderW-left;
+  bool dirty=paintMeterSides(dc,hwnd,l.tr,left,l.top,width,mH,l.scaleW-3,l.faderW-3,l.bg,l.ink,l.grInk,l.grBg,l.side,depth,full);
   char gain[24]{};
   if(g_flip)std::snprintf(gain,sizeof(gain),"%s",flipValue(b).c_str());
   else if(vol>0)std::snprintf(gain,sizeof(gain),"%+.1f dB",db);else std::snprintf(gain,sizeof(gain),"-inf dB");
@@ -5106,6 +5158,10 @@ static bool paintMeterFader(HDC dc,HWND hwnd,LiveMeterLayout& l,int panel,int st
   }
   return dirty;
 }
+static bool paintFocusSides(HDC dc,HWND hwnd,FocusMeter& m,bool full){
+  return paintMeterSides(dc,hwnd,m.track,m.x,m.y,m.w,m.h,m.grW,m.arrowW,m.bg,m.ink,m.grInk,m.grBg,m.side,
+                         nuageMeterDepth(ampDB(surfaceVolume(m.track))),full);
+}
 static void paintLiveMeter(HDC dc,LiveMeterLayout& l,int panel,int strip){
   if(!routeValid(l.tr)||l.bottom<=l.top)return;
   const int left=l.x+l.scaleW,width=l.right-l.faderW-left;
@@ -5115,7 +5171,8 @@ static void paintLiveMeter(HDC dc,LiveMeterLayout& l,int panel,int strip){
 static void paintFocusMeterLive(HDC dc,int panel){
   auto& m=g_focusMeter[panel];
   if(!m.track||m.track!=unitFocusTrack(panel)||!routeValid(m.track)||m.w<1||m.h<1)return;
-  paintMeterBars(dc,nullptr,m.track,m.x,m.y,m.w,m.h,rgb(17,21,24),m.pixels,true,true,m.ink,m.font);
+  paintMeterBars(dc,nullptr,m.track,m.x,m.y,m.w,m.h,m.bg,m.pixels,true,true,m.ink,m.font);
+  paintFocusSides(dc,nullptr,m,true);
 }
 // Fast ticks modify the persistent bitmap directly, then request only
 // the changed rectangles. WM_PAINT simply copies those pixels to the screen.
@@ -5124,7 +5181,7 @@ static bool updateLivePanel(HWND hwnd,int panel,bool controls){
   if(unitFocused(panel)){
     auto& m=g_focusMeter[panel];
     if(m.track&&m.track==unitFocusTrack(panel)&&routeValid(m.track))
-      dirty|=paintMeterBars(dc,hwnd,m.track,m.x,m.y,m.w,m.h,rgb(17,21,24),m.pixels,false,true,m.ink,m.font);
+      dirty|=paintMeterBars(dc,hwnd,m.track,m.x,m.y,m.w,m.h,m.bg,m.pixels,false,true,m.ink,m.font);
   }else for(int i=0;i<8;++i){
     auto& l=g_liveMeters[panel][i];
     if(!l.tr||l.tr!=trackAt(g_bank+panel*8+i)||!routeValid(l.tr))continue;
@@ -5135,7 +5192,9 @@ static bool updateLivePanel(HWND hwnd,int panel,bool controls){
   // Avoid the FX/render-cache traversal on the 60 Hz peak-only ticks.
   if(controls){
     RenderCacheScope scope;
-    if(!unitFocused(panel))for(int i=0;i<8;++i){
+    if(unitFocused(panel)){
+      auto& m=g_focusMeter[panel];if(m.track&&m.track==unitFocusTrack(panel)&&routeValid(m.track)&&m.w>0&&m.h>0)dirty|=paintFocusSides(dc,hwnd,m,false);
+    }else for(int i=0;i<8;++i){
       auto& l=g_liveMeters[panel][i];
       if(l.tr&&l.tr==trackAt(g_bank+panel*8+i)&&routeValid(l.tr))
         dirty|=paintMeterFader(dc,hwnd,l,panel,i,false);
@@ -5158,13 +5217,14 @@ static void paintChannelOverview(HDC dc,MediaTrack* tr,int panel,int x,int y,int
   const int selected=g_unitFocus[panel].rack;
   const int columns[]={RackRouting,RackPre,RackInserts,RackSends,RackCues,RackVCA};
   const char* names[]={"ROUTING","PRE","INSERTS","SENDS","CUES","VCA"};
-  const COLORREF recess=shade(base,-28),head=shade(base,8);
+  const COLORREF recess=shade(base,-30),head=nuageHeader(base);
   rect(dc,x,y,w,h,recess);
+  consoleBevel(dc,x,y,w,h,base);
   for(int col=0;col<6;++col){
     const int rack=columns[col],left=x+col*w/6,right=x+(col+1)*w/6,cw=right-left;
     if(cw<10)continue;
-    rect(dc,left+1,y+1,cw-2,hh,head);
-    label(dc,names[col],left+2,y+1,cw-4,hh,font,ink,true,true);
+    consoleRackHeader(dc,left+1,y+1,cw-2,hh,head,rack==selected);
+    label(dc,names[col],left+2,y+1,cw-4,hh,font,contrastInk(head),true,true);
     
     for(int row=0;row<9;++row){
       const int sy=y+hh+3+row*pitch,sh=std::max(1,pitch-2);
@@ -5263,7 +5323,8 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
   auto font=[&](int px){return std::max(8,Y(px));};
   const COLORREF base=themeColor("col_main_bg2",rgb(52,57,63));
   const COLORREF ink=themeColor("col_main_text2",contrastInk(base));
-  const COLORREF edge=shade(base,-20),recess=shade(base,-28),header=nuageHeader(base);
+  const COLORREF edge=shade(base,-26),recess=shade(base,-30),header=nuageHeader(base);
+  const COLORREF grInk=themeColor("vu_gr_fgcol",rgb(208,45,49)),grBg=themeColor("vu_gr_bgcol",shade(recess,-10));
   static COLORREF prevBase=CLR_INVALID,prevInk=CLR_INVALID;
   if(base!=prevBase||ink!=prevInk){releaseDrawObjects();prevBase=base;prevInk=ink;}
   // No overview bar. Reclaim 26 design pixels for the meter area.
@@ -5293,8 +5354,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
       const int designTop=rackHeaderTop(r),top=Y(designTop);
       const bool expanded=g_openRack==r;
       const int hh=std::max(1,Y(designTop+18)-top);
-      nuageGradient(dc,x+1,top,w-2,hh,shade(header,expanded?22:14),shade(header,-12));
-      nuageFrame(dc,x+1,top,w-2,hh,edge);
+      consoleRackHeader(dc,x+1,top,w-2,hh,header,expanded);
       const COLORREF hi=contrastInk(header);
       const int lamp=std::max(3,Y(7)),ly=top+(hh-lamp)/2;
       auto ob=SelectObject(dc,cachedBrush(expanded?rgb(127,190,222):shade(header,34)));
@@ -5427,13 +5487,15 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
     }
     const int native=tr&&apiGetTrackColor?apiGetTrackColor(tr):0;
     const COLORREF trackCol=native?(COLORREF)(native&0xffffff):shade(base,25);
-    rect(dc,x+2,names,w-4,std::max(1,meters-names-Y(2)),tr?trackCol:header);
+    const int nameH=std::max(1,meters-names-Y(4));
+    nuageGradient(dc,x+3,names+Y(1),w-6,nameH,shade(trackCol,12),shade(trackCol,-12));
+    consoleBevel(dc,x+3,names+Y(1),w-6,nameH,trackCol);
     if(tr)label(dc,trackName(tr,index),x+6,names,w-12,meters-names,font(12),contrastInk(trackCol),false,true);
     const int graphSide=std::max(10,std::min(w-14,Y(88))),gx=x+(w-graphSide)/2,gy=meters+Y(5);
     const int mTop=gy+graphSide+Y(12),mBottom=encoder-Y(25),mH=std::max(1,mBottom-mTop);
     // Shared, theme-tinted dark palette for the pan and meter wells.
     const int meterMax=std::max({1,(int)GetRValue(recess),(int)GetGValue(recess),(int)GetBValue(recess)});
-    const double meterTint=std::min(1.0,55.0/meterMax);
+    const double meterTint=std::min(1.0,30.0/meterMax);
     const COLORREF meterBg=rgb((int)std::lround(GetRValue(recess)*meterTint),
                              (int)std::lround(GetGValue(recess)*meterTint),
                              (int)std::lround(GetBValue(recess)*meterTint));
@@ -5441,9 +5503,9 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
     const int wellTop=mTop-Y(6);
     const int panTop=meters+Y(2),panBottom=wellTop-Y(2);
     rect(dc,x+2,panTop,w-4,std::max(1,panBottom-panTop),meterBg);
-    nuageFrame(dc,x+2,panTop,w-4,std::max(1,panBottom-panTop),shade(base,10));
+    consoleBevel(dc,x+2,panTop,w-4,std::max(1,panBottom-panTop),base);
     rect(dc,x+2,wellTop,w-4,std::max(1,encoder-Y(3)-wellTop),meterBg);
-    nuageFrame(dc,x+2,wellTop,w-4,std::max(1,encoder-Y(3)-wellTop),shade(base,10));
+    consoleBevel(dc,x+2,wellTop,w-4,std::max(1,encoder-Y(3)-wellTop),base);
     // Draw the spatial grid directly over the full-width pan well.
     for(int j=1;j<5;++j){
       const int d=j*graphSide/5;
@@ -5478,8 +5540,9 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
         const double lr=apiGetVal?clamp01((apiGetVal(tr,"D_PAN")+1.0)*0.5):0.5;
         nuagePanDot(dc,gx,gy,graphSide,lr,0.5,meterInk);
       }
-      const int scaleW=std::min(4,w/4),faderW=std::min(23,w/4); // no separate scale gutter
+      const int scaleW=std::min(std::max(7,Y(12)),std::max(1,w/5)),faderW=std::min(std::max(7,Y(10)),std::max(1,w/5)); // slim GR and arrow gutters only
       g_liveMeters[panel][i]={tr,x,right,mTop,mBottom,height,scaleW,faderW,meterBg,meterInk,base};
+      g_liveMeters[panel][i].grInk=grInk;g_liveMeters[panel][i].grBg=mixColor(meterBg,grBg,.35);
       if(previousTracks[i]==tr)g_liveMeters[panel][i].pixels=previousPixels[i];
       paintLiveMeter(dc,g_liveMeters[panel][i],panel,i);
     }
@@ -5547,18 +5610,20 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
     const int rack=g_unitFocus[panel].rack;
     const int panelTop=Y(52),panelBottom=encoder-Y(35);
     rect(dc,contentX-3,panelTop-3,contentW+6,panelBottom-panelTop+6,recess);
-    nuageFrame(dc,contentX-3,panelTop-3,contentW+6,panelBottom-panelTop+6,shade(base,22));
+    consoleBevel(dc,contentX-3,panelTop-3,contentW+6,panelBottom-panelTop+6,base);
     label(dc,std::string("Channel: ")+(focus?trackName(focus,0):"No channel selected"),contentX,Y(12),contentW,Y(34),font(22),contrastInk(shade(base,-38)),true,true);
     paintChannelOverview(dc,focus,panel,contentX,panelTop,contentW,Y(218),base,ink);
     paintChannelMiniGraphs(dc,focus,panel,contentX,Y(274),contentW,Y(83),base,ink);
-    const int mt=Y(75),mb=panelBottom-Y(28),mx=contentRight+Y(12),mr=std::min(width-Y(2),mx+Y(64)),scaleW=Y(3);
-    const int barsX=mx+scaleW,barsW=std::max(1,mr-barsX-Y(3));
+    const int mt=Y(75),mb=panelBottom-Y(28),mx=contentRight+Y(12),mr=std::min(width-Y(2),mx+Y(78)),scaleW=std::max(5,Y(10)),arrowW=std::max(4,Y(7));
+    const int barsX=mx+scaleW+Y(2),barsW=std::max(1,mr-barsX-arrowW-Y(3));
     rect(dc,mx,Y(52),mr-mx,panelBottom-Y(52),shade(base,-38));
     label(dc,"LEVEL",mx,Y(52),mr-mx,Y(21),font(10),contrastInk(shade(base,-38)),true,true);
     g_focusMeter[panel]={focus,barsX,mt,barsW,std::max(1,mb-mt)};
     if(previousFocus.track==focus)g_focusMeter[panel].pixels=previousFocus.pixels;
     g_focusMeter[panel].ink=themeColor("col_vudbscale",contrastInk(rgb(17,21,24)));
     g_focusMeter[panel].font=font(10);
+    g_focusMeter[panel].grW=scaleW;g_focusMeter[panel].arrowW=arrowW;
+    g_focusMeter[panel].bg=shade(recess,-10);g_focusMeter[panel].grInk=grInk;g_focusMeter[panel].grBg=mixColor(g_focusMeter[panel].bg,grBg,.35);
     paintFocusMeterLive(dc,panel);
     if(focus&&apiGetVal){const double vol=surfaceVolume(focus);char v[32]{};if(vol>0)std::snprintf(v,sizeof(v),"%+.1f dB",ampDB(vol));else std::snprintf(v,sizeof(v),"-inf dB");label(dc,v,mx,mb+Y(5),mr-mx,Y(20),font(11),ink,true);}
     const int top=Y(362),bottom=panelBottom,body=top+Y(23),h=std::max(1,bottom-body);
@@ -5643,12 +5708,12 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
     // All colours follow the current REAPER theme, like populated strips.
     for(int i=0;i<8;++i)if(!assigned[i]){
       const int x=i*width/8,right=(i+1)*width/8,w=right-x;
-      const COLORREF blank=shade(base,-13),slab=shade(base,-5);
+      const COLORREF blank=shade(base,-18),slab=shade(base,-9);
       const int gutter=std::max(2,w/28),inner=std::max(1,w-2*gutter);
       rect(dc,x,0,w,pluginEditing?encoder:height,blank);
       rect(dc,x+gutter,Y(3),inner,std::max(1,names-Y(9)),slab);
       for(int r=0;r<RackCount;++r){if(!rackHeaderVisible(r))continue;const int top=Y(rackHeaderTop(r)),hh=std::max(1,Y(rackHeaderTop(r)+18)-top);
-        nuageGradient(dc,x+1,top,w-2,hh,shade(header,14),shade(header,-12));nuageFrame(dc,x+1,top,w-2,hh,edge);
+        consoleRackHeader(dc,x+1,top,w-2,hh,header,false);
         if(g_openRack==r){const int sy=Y(rackHeaderTop(r)+20);rect(dc,x+1,sy,w-2,Y(rackHeaderTop(r)+20+rackContentHeight(r))-sy,shade(base,i%2?-35:-29));
           for(int j=0;j<rackSlots(r);++j){const int yy=Y(rackHeaderTop(r)+20+(r==RackEQ?NuageEQGraphH:0)+rackRowTop(r,j)+rackRowHeight(r,j)-2);line(dc,x+1,yy,right-1,yy,shade(base,-15));}}
       }
