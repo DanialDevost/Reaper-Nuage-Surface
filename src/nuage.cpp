@@ -5488,8 +5488,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
     const int native=tr&&apiGetTrackColor?apiGetTrackColor(tr):0;
     const COLORREF trackCol=native?(COLORREF)(native&0xffffff):shade(base,25);
     const int nameH=std::max(1,meters-names-Y(4));
-    nuageGradient(dc,x+3,names+Y(1),w-6,nameH,shade(trackCol,12),shade(trackCol,-12));
-    consoleBevel(dc,x+3,names+Y(1),w-6,nameH,trackCol);
+    rect(dc,x+3,names+Y(1),w-6,nameH,trackCol);
     if(tr)label(dc,trackName(tr,index),x+6,names,w-12,meters-names,font(12),contrastInk(trackCol),false,true);
     const int graphSide=std::max(10,std::min(w-14,Y(88))),gx=x+(w-graphSide)/2,gy=meters+Y(5);
     const int mTop=gy+graphSide+Y(12),mBottom=encoder-Y(25),mH=std::max(1,mBottom-mTop);
