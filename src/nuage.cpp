@@ -4314,7 +4314,8 @@ static void updateEQDrag(int px){
   if(px==g_eqDrag.x&&!g_eqDrag.undo)return;
   if(!g_eqDrag.undo&&apiUndoBegin&&apiUndoEnd){apiUndoBegin(nullptr);g_eqDrag.undo=true;}
   const double span=(GetKeyState(VK_SHIFT)&0x8000)?800.:160.;
-  const double v=clamp01(g_eqDrag.start+(px-g_eqDrag.x)/span);
+  double v=clamp01(g_eqDrag.start+(px-g_eqDrag.x)/span);
+  if(g_eqDrag.rack==RackStrip)if(auto p=stripInlineProfile(g_eqDrag.track,g_eqDrag.band,g_eqDrag.freq))if(p->choices>1)v=std::clamp((int)std::lround(v*(p->choices-1)),p->minChoice,p->choices-1)/(double)(p->choices-1);
   if(sendMode)sendSetNormalized(g_eqDrag.track,logicalRouteSlot(g_eqDrag.rack,g_eqDrag.band),g_eqDrag.freq,v);
   else qFXWrite(g_eqDrag.track,g_eqDrag.fx,p,v);
   redrawNuageRacks();
@@ -4358,7 +4359,7 @@ static bool beginExtraRack(HWND hwnd,int panel,int px,int py,int width,int heigh
     if(!g_stripMode||slot!=g_stripPage)return true;
     const bool alt=px>=x+w/2;
     // Same design-coordinate edges as the expanded compressor switches.
-    if(slot==1){
+    if(slot==1||stripInlineSwitch(tr,slot,alt)){
       const int rowTop=top+rackRowTop(rack,slot),pitch=rackRowHeight(rack,slot);
       const int bottom=Y(rowTop+pitch-2);
       if(py>=bottom-Y(19)&&py<bottom-Y(3)){
@@ -4953,11 +4954,11 @@ static void paintFocusDynamicsKnobs(HDC dc,MediaTrack* tr,int panel,int x,int y,
       label(dc,p.title,bx+1,cy,bw-2,th,fs,ink,true,true);
       if(d.param&&p.value!="--")rect(dc,bx+1,cy+th,std::max(0,(int)std::lround((bw-2)*p.norm)),th,mixColor(base,accent,on?.75:.35));
       label(dc,p.value,bx+1,cy+th,bw-2,th,fs,ink,true);
-      if(d.toggle){
+      if(d.toggle||(j==0&&stripModel(tr,m))){
         const int sw=dynParam(tr,fx,m,d.toggle);const bool enabled=j==0&&stripModel(tr,m)?on:sw>=0&&apiFXNormalized&&apiFXNormalized(tr,fx,sw)>=.5;
         const COLORREF lamp=enabled?(j==0?rgb(60,202,53):rgb(226,162,39)):shade(base,-18);
         rect(dc,bx+1,cy+2*th,bw-2,std::max(1,rowH-2*th-1),lamp);
-        label(dc,d.button?d.button:"IN",bx+1,cy+2*th,bw-2,std::max(1,rowH-2*th-1),fs,sw>=0?contrastInk(lamp):shade(ink,-85),true,true);
+        label(dc,d.button?d.button:"IN",bx+1,cy+2*th,bw-2,std::max(1,rowH-2*th-1),fs,(sw>=0||(j==0&&stripModel(tr,m)))?contrastInk(lamp):shade(ink,-85),true,true);
       }
     }
     if(m==active)nuageFrame(dc,left+1,y,cw-2,controlsH,shade(nuageHeader(base),30));
@@ -5541,7 +5542,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
           label(dc,stripTitle(tr,slot),x+7,sy,stripGR(tr,slot)>=0?w*2/3-10:w-30,hh,font(10),contrastInk(on?accent:recess),false,true);
           label(dc,"v",right-22,sy,18,hh,font(10),contrastInk(on?accent:recess),true);
           if(on&&stripGR(tr,slot)>=0){
-            const int mw=std::max(1,w/2-9),mx=right-5-mw,mh=std::max(1,hh-4);
+            const int mw=std::max(1,w/3-12),mx=right-25-mw,mh=std::max(1,hh-4);
             LiveGR m{tr,slot,mx,sy+2,mw,mh,false,0,0,0,0,10,recess,rgb(224,189,55),0,0};
             paintLiveGR(dc,m);g_liveGR[panel].push_back(m);
           }
