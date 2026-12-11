@@ -37,7 +37,7 @@ struct Model {
   std::string id,name,original,identity,meter,meterKey,meterIdent,meterName;
   int role=-1;
   std::map<std::string,Parameter> params;
-  std::array<std::string,2> in;
+  std::array<std::string,2> in,inSwitch;
   std::array<Encoder,8> normal,alt;
   const Parameter* param(const std::string& id)const{auto i=params.find(id);return i==params.end()?nullptr:&i->second;}
 };
@@ -74,6 +74,7 @@ inline std::vector<Model> parse(const std::string& text){
       if(k.name=="Knob"){int r=integer(k.get("row"),1,32),c=integer(k.get("column"),1,2);need(knobs.emplace(std::make_pair(r,c),id).second);if(r==row)m.in[c-1]=id;}
       else if(k.name=="Switch")need(m.param(k.get("anchor"))!=nullptr&&m.param(id)->kind=="toggle");else need(false);}
     need(!m.in[0].empty()&&!m.in[1].empty());
+    for(auto& k:cs->children)if(k.name=="Switch")for(int i=0;i<2;++i)if(k.get("anchor")==m.in[i]){need(m.inSwitch[i].empty());m.inSwitch[i]=k.get("param");}
     bool type=false;
     for(auto& e:f->children){need(e.name=="Encoder");int i=integer(e.get("slot"),1,8)-1;auto layer=e.get("layer");need(layer.empty()||layer=="alt");
       if(i==0){need(!type&&layer.empty()&&e.get("turn")=="module_type"&&e.get("press")=="module_bypass");type=true;continue;}
