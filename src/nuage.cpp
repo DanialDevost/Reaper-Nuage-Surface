@@ -4781,13 +4781,11 @@ struct LiveGR {
 };
 static std::vector<LiveGR> g_liveGR[2];
 static bool paintLiveGR(HDC dc,LiveGR& m){
-  const int fx=routeValid(m.tr)?channelStripFX(m.tr):-1;
-  const int p=preParam(m.tr,fx,stripSpecs[m.module].meter);
-  const bool available=p>=0&&apiFXNormalized;
-  const bool on=available&&stripOn(m.tr,fx,m.module)&&(!apiFXGetEnabled||apiFXGetEnabled(m.tr,fx));
-  const double n=on?clamp01(apiFXNormalized(m.tr,fx,p)):0.;
+  const double db=routeValid(m.tr)?stripGR(m.tr,m.module):-1.;
+  const bool available=db>=0.;
+  const double n=available?clamp01(db/(m.module==0?80.:24.)):0.;
   const int pixels=(int)std::lround((m.vertical?m.h:m.w)*n);
-  const int tenth=available?(int)std::lround(n*(m.module==0?800.:240.)):-1;
+  const int tenth=available?(int)std::lround(db*10.):-1;
   const bool barChanged=pixels!=m.lastPixels,textChanged=m.vertical&&tenth!=m.lastText;
   if(!barChanged&&!textChanged){++g_meterPerf.grSkips;return false;}
   if(barChanged){
@@ -4828,15 +4826,16 @@ static void paintFocusStrip(HDC dc,MediaTrack* tr,int panel,int active,int x,int
     if(cw<12)continue;
     const int cx=left+2,cy=y+2+row*(h/2),ch=(large?h/2:h)-4;
     const COLORREF accent=rackStripColor(m);
-    const bool selected=m==active,available=fx>=0&&preParam(tr,fx,stripSpecs[m].enabled)>=0;
-    const bool enabled=available&&stripOn(tr,fx,m)&&(!apiFXGetEnabled||apiFXGetEnabled(tr,fx));
+    const int moduleFX=stripModuleFX(tr,m);const auto* model=stripModel(tr,m);
+    const bool selected=m==active,available=stripAvailable(tr,moduleFX,m);
+    const bool enabled=available&&stripOn(tr,moduleFX,m)&&(!apiFXGetEnabled||apiFXGetEnabled(tr,moduleFX));
     rect(dc,cx,cy,cw,ch,shade(base,-8));
     rect(dc,cx,cy,cw,2,selected?accent:shade(base,12));
     rect(dc,cx+1,cy+3,cw-2,titleH,enabled?accent:shade(base,8));
     const int lamp=std::max(5,std::min(10,titleH-5));
     rect(dc,cx+5,cy+3+(titleH-lamp)/2,lamp,lamp,enabled?accent:bg);
-    label(dc,titles[m],cx+lamp+9,cy+3,cw-lamp-12,titleH,tickFont,ink,true,selected);
-    const bool sat=m==3,hasGR=stripSpecs[m].meter!=nullptr;
+    label(dc,model?model->name:titles[m],cx+lamp+9,cy+3,cw-lamp-12,titleH,tickFont,ink,true,selected);
+    const bool sat=m==3,hasGR=model?stripGR(tr,m)>=0:fx>=0&&stripSpecs[m].meter!=nullptr;
     const int labelW=cw>=100?26:15;
     const int meterW=hasGR?std::clamp(cw/7,9,27):0;
     const int gx=cx+labelW,gy=cy+titleH+10;
@@ -4862,6 +4861,8 @@ static void paintFocusStrip(HDC dc,MediaTrack* tr,int panel,int active,int x,int
     line(dc,gx,gy+gh-1,gx+gw-1,gy,axis);
     if(!available){
       label(dc,"NO MODULE",gx,gy,gw,gh,tickFont,muted,true,true);
+    }else if(model){
+      rect(dc,gx,gy,gw,gh,bg);label(dc,"PLUGIN CURVE UNAVAILABLE",gx,gy,gw,gh,tickFont,muted,true,true);
     }else{
       double threshold=0,range=0,ratio=1,knee=0,makeup=0,drive=1,mix=1,outGain=1,inputGain=0,ceiling=0,dry=0;
       if(m==0){threshold=value("GATE Threshold",-45,-80,0);range=value("GATE Range",60,0,80);}
@@ -4916,7 +4917,7 @@ static void paintFocusStrip(HDC dc,MediaTrack* tr,int panel,int active,int x,int
         const int yy=gy+(gh-1)*i/4;
         line(dc,mx+mw,yy,mx+mw+3,yy,muted);
       }
-    }else label(dc,"TRANSFER CURVE",cx+3,cy+ch-footH,cw-6,footH,tickFont,muted,true);
+    }else label(dc,model?"": "TRANSFER CURVE",cx+3,cy+ch-footH,cw-6,footH,tickFont,muted,true);
   }
 }
 // ILP2 focused dynamics: physical encoder assignments are unchanged.
@@ -4929,19 +4930,19 @@ static void paintCompAutoSwitch(HDC dc,MediaTrack* tr,int fx,bool makeup,int x,i
 }
 static void paintFocusDynamicsKnobs(HDC dc,MediaTrack* tr,int panel,int x,int y,int w,int h,COLORREF base,COLORREF ink){
   if(w<200||h<100){paintFocusStrip(dc,tr,panel,g_unitFocus[panel].page,x,y,w,h,base,ink);return;}
-  const int fx=channelStripFX(tr),active=g_unitFocus[panel].page,controlsH=h*55/100;
+  const int active=g_unitFocus[panel].page,controlsH=h*55/100;
   const int hh=std::max(12,controlsH/9),rowH=std::max(1,(controlsH-hh-3)/4);
   const int fs=std::clamp(rowH/3,7,11);
   for(int m=0;m<5;++m){
     const int left=x+m*w/5,right=x+(m+1)*w/5,cw=right-left;
-    const bool on=stripOn(tr,fx,m)&&(!apiFXGetEnabled||apiFXGetEnabled(tr,fx));
+    const int fx=stripModuleFX(tr,m);const bool on=stripOn(tr,fx,m)&&(!apiFXGetEnabled||apiFXGetEnabled(tr,fx));
     const COLORREF accent=rackStripColor(m),head=on?accent:shade(base,7);
     nuageGradient(dc,left+1,y,cw-2,controlsH,shade(base,8),shade(base,-8));
     rect(dc,left+2,y+2,cw-4,hh,head);
     label(dc,stripSpecs[m].title,left+3,y+2,cw-6,hh,fs,contrastInk(head),true,true);
     for(int j=0;j<8;++j){
-      const auto d=dynSpec(m,j,m==active&&isAltHeld());if(!d.label)continue;
-      const auto p=dynRead(tr,fx,d);
+      const auto d=mappedDynSpec(tr,m,j,m==active&&isAltHeld());if(!d.label)continue;
+      const auto p=stripResolved(tr).legacy<0?mappedDynRead(tr,fx,m,d):dynRead(tr,fx,d);
       const int k=j%2,cy=y+hh+3+(j/2)*rowH,bx=left+k*cw/2+2,bw=cw/2-4;
       if(bw<4||rowH<4)continue;
       rect(dc,bx,cy,bw,rowH-1,shade(base,-28));
@@ -4950,7 +4951,7 @@ static void paintFocusDynamicsKnobs(HDC dc,MediaTrack* tr,int panel,int x,int y,
       if(d.param&&p.value!="--")rect(dc,bx+1,cy+th,std::max(0,(int)std::lround((bw-2)*p.norm)),th,mixColor(base,accent,on?.75:.35));
       label(dc,p.value,bx+1,cy+th,bw-2,th,fs,ink,true);
       if(d.toggle){
-        const int sw=preParam(tr,fx,d.toggle);const bool enabled=sw>=0&&apiFXNormalized&&apiFXNormalized(tr,fx,sw)>=.5;
+        const int sw=dynParam(tr,fx,m,d.toggle);const bool enabled=sw>=0&&apiFXNormalized&&apiFXNormalized(tr,fx,sw)>=.5;
         const COLORREF lamp=enabled?(j==0?rgb(60,202,53):rgb(226,162,39)):shade(base,-18);
         rect(dc,bx+1,cy+2*th,bw-2,std::max(1,rowH-2*th-1),lamp);
         label(dc,d.button?d.button:"IN",bx+1,cy+2*th,bw-2,std::max(1,rowH-2*th-1),fs,sw>=0?contrastInk(lamp):shade(ink,-85),true,true);
@@ -5184,14 +5185,7 @@ static bool paintMeterBars(HDC dc,HWND hwnd,MediaTrack* tr,int left,int top,int 
 // Actual per-module attenuation from the Channel Strip. The sum is a
 // useful channel-wide indication, not a claim of sample-aligned DSP gain.
 static double channelGR(MediaTrack* tr){
-  const int fx=channelStripFX(tr);
-  if(fx<0||!apiFXNormalized||(apiFXGetEnabled&&!apiFXGetEnabled(tr,fx)))return 0.;
-  double db=0.;
-  for(int m:{0,1,2,4}){
-    if(!stripOn(tr,fx,m))continue;
-    const int p=preParam(tr,fx,stripSpecs[m].meter);
-    if(p>=0)db+=clamp01(apiFXNormalized(tr,fx,p))*(m==0?80.:24.);
-  }
+  double db=0.;for(int m:{0,1,2,4}){double v=stripGR(tr,m);if(v>=0.)db+=v;}
   return std::min(db,24.);
 }
 static bool paintMeterSides(HDC dc,HWND hwnd,MediaTrack* tr,int left,int top,int width,int height,
@@ -5394,7 +5388,7 @@ static void paintChannelMiniGraphs(HDC dc,MediaTrack* tr,int panel,int x,int y,i
         const int bx=left+6+m*cellW;const bool on=stripOn(tr,fx,m);
         rect(dc,bx+1,gy,cellW-2,gh,bg);
         label(dc,stripSpecs[m].title,bx+1,gy,cellW-2,std::max(10,gh/3),font,on?rackStripColor(m):ink,true,true);
-        if(stripSpecs[m].meter&&gh>16){
+        if(stripGR(tr,m)>=0&&gh>16){
           LiveGR meter{tr,m,bx+3,gy+gh/2,std::max(1,cellW-6),std::max(2,gh/3),false,0,0,0,0,font,bg,rgb(224,189,55),0,0};
           paintLiveGR(dc,meter);g_liveGR[panel].push_back(meter);
         }else label(dc,on?"ON":"OFF",bx+1,gy+gh/2,cellW-2,gh/2,font,ink,true);
@@ -5537,12 +5531,12 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
           if(fx>=0)label(dc,"E",right-22,sy,18,sh,font(10),contrastInk(shade(accent,-65)),true,true);
           if(g_insertMode&&!focused&&g_insertPage==logical)rect(dc,x+4,sy+sh-2,w-8,2,accent);
         }else if(r==RackStrip){
-          const int fx=channelStripFX(tr);const auto& spec=stripSpecs[slot];const bool on=stripOn(tr,fx,slot);
+          const int fx=stripModuleFX(tr,slot);const auto& spec=stripSpecs[slot];const bool on=stripOn(tr,fx,slot);
           const int hh=std::min(sh,std::max(1,Y(18)));
           const COLORREF accent=rackStripColor(slot);
           rect(dc,x+4,sy,w-8,hh,on?accent:recess);
-          label(dc,spec.title,x+7,sy,w/2-7,hh,font(10),contrastInk(on?accent:recess),false,true);
-          if(spec.meter&&on&&apiFXNormalized&&preParam(tr,fx,spec.meter)>=0){
+          label(dc,stripTitle(tr,slot),x+7,sy,w-30,hh,font(10),contrastInk(on?accent:recess),false,true);
+          if(on&&stripGR(tr,slot)>=0){
             const int mw=std::max(1,w/2-9),mx=right-5-mw,mh=std::max(1,hh-4);
             LiveGR m{tr,slot,mx,sy+2,mw,mh,false,0,0,0,0,10,recess,rgb(224,189,55),0,0};
             paintLiveGR(dc,m);g_liveGR[panel].push_back(m);
@@ -5555,7 +5549,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
               const int bx=x+4+k*(half+2),cx=bx+half/2;
               const int radius=std::min({Y(slot==1?12:19),half/2-3,bh/4});
               if(radius>=5)drawKnob(dc,cx,body+radius+Y(3),radius,p.norm,on?accent:shade(accent,-35));
-              label(dc,spec.labels[k],bx,body+2*radius+Y(5),half,Y(16),font(10),ink,true);
+              label(dc,stripModel(tr,slot)?p.title:spec.labels[k],bx,body+2*radius+Y(5),half,Y(16),font(10),ink,true);
               paintEQSlider(dc,p,bx,sy+sh-Y(slot==1?40:22),half,Y(18),false,on,font(10),accent);
               if(slot==1)paintCompAutoSwitch(dc,tr,fx,k!=0,bx,sy+sh-Y(19),half,Y(16),font(9),base,accent);
             }
@@ -6189,10 +6183,10 @@ static void card(int i,const std::string& n,const std::string& v,int a=0,bool on
 }
 
 // Independent Master assignments; do not change the QCon knobset or focus owner.
-enum BindKind {BNone,BFX,BSend,BVolume,BPan,BInsert,BCR,BPanInput,BPanLFE,BPanReset};
+enum BindKind {BNone,BFX,BSend,BVolume,BPan,BInsert,BCR,BPanInput,BPanLFE,BPanReset,BModule};
 struct Binding {
  BindKind kind=BNone; MediaTrack* track=nullptr; std::string trackGuid,destGuid;
- int fx=-1,param=-1,logical=-1,steps=0,dir=1; bool pan=false,sw=false,preSwitch=false,hasFXGuid=false; GUID fxGuid{};
+ int fx=-1,param=-1,logical=-1,steps=0,dir=1; bool pan=false,sw=false,preSwitch=false,hasFXGuid=false; GUID fxGuid{};int minChoice=0;
 };
 static std::map<int,Binding> bindings;
 static Binding dragBinding;static int dragAction=0,dragY=0;static double dragNorm=0.;static bool editing=false,changed=false;
@@ -6214,6 +6208,7 @@ static Binding sendBind(MediaTrack* tr,int logical,bool pan,bool sw=false){
  MediaTrack* d=nuageSendDest(tr,send);if(!routeValid(d))return {};
  Binding b=base(tr,BSend);b.logical=logical;b.pan=pan;b.sw=sw;b.destGuid=focusGuid(d);return b;
 }
+static Binding moduleBind(MediaTrack* tr,int role){Binding b=base(tr,BModule);b.fx=stripModuleFX(tr,role);b.logical=role;b.sw=true;if(b.fx<0||!apiFXGUID)return {};if(auto g=apiFXGUID(tr,b.fx)){b.fxGuid=*g;b.hasFXGuid=true;return b;}return {};}
 static Binding insertBind(MediaTrack* tr,int slot,bool sw){
  int fx=insertFX(tr,slot);if(fx<0||!apiFXGUID)return {};
  Binding b=base(tr,BInsert);b.fx=fx;b.logical=slot;b.sw=sw;
@@ -6227,11 +6222,12 @@ static bool valid(const Binding& b){
  }
   if(b.kind==BCR)return CRRemote::ready()&&b.track==CRRemote::cached.track&&b.fx==CRRemote::cached.fx&&b.hasFXGuid&&!std::memcmp(&b.fxGuid,&CRRemote::cached.guid,sizeof(GUID))&&b.param>=0&&b.param<apiFXNumParams(b.track,b.fx);
  if(b.kind==BNone||!routeValid(b.track)||selected()!=b.track||b.trackGuid.empty()||focusGuid(b.track)!=b.trackGuid)return false;
- if(b.kind==BFX||b.kind==BInsert){
+ if(b.kind==BFX||b.kind==BInsert||b.kind==BModule){
   if(!b.hasFXGuid||!apiFXGUID||!apiFXCount||b.fx<0||b.fx>=apiFXCount(b.track))return false;
   const GUID* g=apiFXGUID(b.track,b.fx);if(!g||std::memcmp(g,&b.fxGuid,sizeof(GUID)))return false;
   if(b.kind==BFX&&(!apiFXNumParams||b.param<0||b.param>=apiFXNumParams(b.track,b.fx)))return false;
   if(b.kind==BInsert&&insertFX(b.track,b.logical)!=b.fx)return false;
+   if(b.kind==BModule&&stripModuleFX(b.track,b.logical)!=b.fx)return false;
  }
  if(b.kind==BSend){int send=nuageRouteSend(b.track,b.logical);if(!auxSendValid(b.track,send))return false;MediaTrack* d=nuageSendDest(b.track,send);if(!routeValid(d)||b.destGuid.empty()||focusGuid(d)!=b.destGuid)return false;}
  return true;
@@ -6249,12 +6245,13 @@ static double norm(const Binding& b){
 static bool active(const Binding& b){
  if(b.kind==BFX)return norm(b)>=.5;
  if(b.kind==BSend)return b.preSwitch?auxValue(b.track,nuageRouteSend(b.track,b.logical),"I_SENDMODE",0)!=0:auxValue(b.track,nuageRouteSend(b.track,b.logical),"B_MUTE",1)<.5;
+ if(b.kind==BModule)return stripOn(b.track,b.fx,b.logical);
  if(b.kind==BInsert)return apiFXGetEnabled&&apiFXGetEnabled(b.track,b.fx);
  return false;
 }
 static void write(const Binding& b,double n){
  if(!valid(b))return;n=clamp01(n);
- if(b.steps>1)n=std::round(n*(b.steps-1))/(b.steps-1);
+ if(b.steps>1)n=std::clamp((int)std::lround(n*(b.steps-1)),b.minChoice,b.steps-1)/(double)(b.steps-1);
  if(b.kind==BPanInput){int i=(int)std::lround(n*64);setPanConfig(b.track,b.fx,false,i==0?1:2*i);}
  else if(b.kind==BPanLFE){const double delta=n-norm(b);for(int p:panLFEParams(b.track,b.fx))apiFXSetNormalized(b.track,b.fx,p,clamp01(apiFXNormalized(b.track,b.fx,p)+delta));}
  else if(b.kind==BFX)qFXWrite(b.track,b.fx,b.param,n,b.sw||b.steps==2);
@@ -6267,6 +6264,7 @@ static void write(const Binding& b,double n){
 static void clickBinding(const Binding& b){
  if(!valid(b))return;
  if(b.kind==BPanReset)resetPanInputs(b.track,b.fx);
+ else if(b.kind==BModule)toggleStrip(b.track,b.logical);
  else if(b.kind==BFX&&b.sw)write(b,active(b)?0.:1.);
  else if(b.kind==BSend&&b.sw){if(b.preSwitch||isShiftHeld()||(GetKeyState(VK_SHIFT)&0x8000))toggleSendPre(b.track,b.logical);else toggleRouteMute(b.track,b.logical);}
  else if(b.kind==BInsert){if(b.sw)toggleInsert(b.track,b.logical);else openInsertEditor(b.track,b.logical);}
@@ -6504,14 +6502,14 @@ static void model(){
   for(int i=0;i<8;++i)add(171+i*78,39,76,32,tabs[i],"",200+i,sub==i);
   add(5,75,62,32,"REAPER","",tr?43:0,g_channelSettings);
   if(tr&&(sub==1||sub==2||sub==5)){
-   int fx=sub==5?surroundPanFX(tr):sub==1?channelEQFX(tr):channelStripFX(tr);
+   int fx=sub==5?surroundPanFX(tr):sub==1?channelEQFX(tr):stripModuleFX(tr,std::clamp(processingPage,0,4));
    int param=sub==1?preParam(tr,fx,"EQ Enabled"):sub==2?preParam(tr,fx,stripSpecs[std::clamp(processingPage,0,4)].enabled):exactPanParam(tr,fx,"pan defeat");
-   Binding b=fxBind(tr,fx,param,2,1,true);
+   Binding b=sub==2&&stripModel(tr,processingPage)?moduleBind(tr,processingPage):fxBind(tr,fx,param,2,1,true);
    if(b.kind!=BNone){bindings[690]=b;add(684,75,56,32,"BYP","",690,sub==5?active(b):!active(b));}
    add(743,75,52,32,"Preset");
   }
   if(sub==1){add(74,75,140,32,"GAIN / FREQ","",240,processingPage==0);add(217,75,140,32,"TYPE / Q","",241,processingPage==1);}
-  if(sub==2){for(int i=0;i<5;++i)add(74+i*114,75,111,32,stripSpecs[i].title,"",240+i,processingPage==i);if(processingPage==1)add(644,75,38,32,"ALT","",245,dynAlt||isAltHeld());}
+  if(sub==2){for(int i=0;i<5;++i)add(74+i*114,75,111,32,stripSpecs[i].title,"",240+i,processingPage==i);add(644,75,38,32,"ALT","",245,dynAlt||isAltHeld());}
   if(sub==3||sub==5||sub==6){int count=sub==5?3:2;for(int i=0;i<count;++i)add(74+i*153,75,149,32,sub==3?(i==0?"LEVEL":"PAN"):sub==6?(i==0?"INSERT 1-8":"INSERT 9-16"):"Page "+std::to_string(i+1),"",240+i,processingPage==i);}
   if(tr&&sub==0){
    const int fx=channelEQFX(tr);
@@ -6558,9 +6556,10 @@ static void model(){
      b=fxBind(tr,fx,param,k==2?3:0);sw=fxBind(tr,fx,en,2,1,true);col=nuageEQColor();
     }else if(sub==2){
      int mod=std::clamp(processingPage,0,4);
-     const auto d=dynSpec(mod,i,dynAlt||isAltHeld());if(!d.label)continue;
-     p=dynRead(tr,fx,d);b=fxBind(tr,fx,preParam(tr,fx,d.param));
-     sw=fxBind(tr,fx,preParam(tr,fx,d.toggle),2,1,true);
+     if(i==0&&stripResolved(tr).legacy<0){add(3,400,97,48,"TYPE",stripTitle(tr,mod),29100,false,stripColor());sw=moduleBind(tr,mod);if(sw.kind!=BNone){bindings[620]=sw;add(3,449,97,28,"IN","",620,active(sw),stripColor());}continue;}
+     const auto d=mappedDynSpec(tr,mod,i,dynAlt||isAltHeld());if(!d.label)continue;
+     p=stripModel(tr,mod)?mappedDynRead(tr,fx,mod,d):dynRead(tr,fx,d);const auto* profile=dynProfile(tr,mod,d.param);b=fxBind(tr,fx,dynParam(tr,fx,mod,d.param),profile?profile->choices:0);if(profile)b.minChoice=profile->minChoice;
+     sw=fxBind(tr,fx,dynParam(tr,fx,mod,d.toggle),2,1,true);
      if(d.button)switchLabel=d.button;
      col=stripColor();
     }else if(sub==3||sub==4){
@@ -6757,7 +6756,7 @@ static void graphSignature(std::string& sig){
  RenderCacheScope cache;
  MediaTrack* tr=selected();sig+="|graph:"+std::to_string(sub)+":"+std::to_string(processingPage)+":"+focusGuid(tr);
  if(!routeValid(tr)||!apiFXNormalized)return;
- const int fx=sub==5?surroundPanFX(tr):sub==1?channelEQFX(tr):channelStripFX(tr);
+ const int fx=sub==5?surroundPanFX(tr):sub==1?channelEQFX(tr):stripModuleFX(tr,std::clamp(processingPage,0,4));
  sig+=":"+std::to_string(fx);
  if(fx<0)return;
  if(apiFXGUID){if(const GUID* id=apiFXGUID(tr,fx))sig.append(reinterpret_cast<const char*>(id),sizeof(GUID));}
@@ -6772,7 +6771,8 @@ static void graphSignature(std::string& sig){
   const int mod=std::clamp(processingPage,0,4);
   append(preParam(tr,fx,stripSpecs[mod].enabled));
   append(preParam(tr,fx,stripSpecs[mod].meter));
-  for(int layer=0;layer<2;++layer)for(int i=0;i<8;++i){const auto d=dynSpec(mod,i,layer!=0);append(preParam(tr,fx,d.param));append(preParam(tr,fx,d.toggle));}
+  for(int layer=0;layer<2;++layer)for(int i=0;i<8;++i){const auto d=mappedDynSpec(tr,mod,i,layer!=0);append(dynParam(tr,fx,mod,d.param));append(dynParam(tr,fx,mod,d.toggle));}
+  sig+=":gr:"+std::to_string((int)std::lround(stripGR(tr,mod)*10));
 
  }else{
   const auto& map=nuagePanMap(16,tr,fx);
@@ -6790,6 +6790,7 @@ static void refresh(bool force=false){
  if(force||sig!=fingerprint){fingerprint=std::move(sig);InvalidateRect(window,nullptr,FALSE);}
 }
 static void invoke(int a){
+ if(a==29100&&page==0&&sub==2){MediaTrack* tr=selected();if(!routeValid(tr)||channelStripFX(tr)>=0)return;int role=std::clamp(processingPage,0,4);SelectionIdentity sel;sel.set(tr);const int state=apiProjectChangeCount?apiProjectChangeCount(nullptr):-1;HMENU menu=CreatePopupMenu();if(!menu)return;std::vector<std::string> ids{""};AppendMenuA(menu,MF_STRING,1,"No Module");auto cur=stripModel(tr,role);for(auto& m:g_stripModels)if(m.role==role){ids.push_back(m.id);AppendMenuA(menu,MF_STRING|(cur==&m?MF_CHECKED:0),(UINT_PTR)ids.size(),m.name.c_str());}POINT pt{};GetCursorPos(&pt);int pick=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY,pt.x,pt.y,0,window,nullptr);DestroyMenu(menu);if(pick>0&&pick<=(int)ids.size()&&sel.get()==selected()&&(!apiProjectChangeCount||state==apiProjectChangeCount(nullptr)))selectStrip(tr,role,ids[pick-1]);refresh(true);return;}
  if(page==0&&sub==5&&a>=29000&&a<29042){
   MediaTrack* tr=selected();const int fx=surroundPanFX(tr);
   if(fx<0||!routeValid(tr))return;
@@ -6830,7 +6831,7 @@ static void invoke(int a){
  else if(a>=100&&a<111){page=a-100;sub=offset=processingPage=0;dynAlt=false;}
  else if(a>=200&&a<208){sub=a-200;if(page!=1)offset=0;processingPage=0;dynAlt=false;}
  else if(a>=240&&a<245){processingPage=a-240;dynAlt=false;}
-  else if(a==245&&page==0&&sub==2&&processingPage==1){dynAlt=!dynAlt;}
+  else if(a==245&&page==0&&sub==2){dynAlt=!dynAlt;}
  else if(a==1&&apiStop){AutomationPanel::beforeStop();apiStop();}else if(a==2&&apiPlay)apiPlay();else if(a==3&&apiRecord)apiRecord();
  else if(a==4&&apiRepeat)apiRepeat(apiRepeat(-1)?0:1);
  else if((a==5||a==6)&&apiRewFwd)apiRewFwd(0,a==5?-1:1);
