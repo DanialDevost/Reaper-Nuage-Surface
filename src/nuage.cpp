@@ -3204,7 +3204,10 @@ static void nuageFrame(HDC dc,int x,int y,int w,int h,COLORREF edge){
   line(dc,x+w-1,y,x+w-1,y+h-1,edge);line(dc,x,y+h-1,x+w,y+h-1,edge);
 }
 static COLORREF nuageHeader(COLORREF base){
-  return mixColor(base,themeColor("col_main_text2",rgb(174,190,202)),.36);
+  // The track-name fallback is a useful theme-derived cool console tint.
+  const COLORREF ink=themeColor("col_main_text2",rgb(174,190,202));
+  const COLORREF tint=themeColor("col_tr1_bg",base);
+  return mixColor(mixColor(base,tint,.30),ink,.57);
 }
 // Shared Nuage-style bevels, derived from the active theme rather than art.
 static void consoleBevel(HDC dc,int x,int y,int w,int h,COLORREF base){
@@ -3216,8 +3219,23 @@ static void consoleBevel(HDC dc,int x,int y,int w,int h,COLORREF base){
 }
 static void consoleRackHeader(HDC dc,int x,int y,int w,int h,COLORREF head,bool active){
   if(w<4||h<4)return;
-  nuageGradient(dc,x,y,w,h,shade(head,active?22:15),shade(head,-19));
-  consoleBevel(dc,x,y,w,h,head);
+  nuageGradient(dc,x,y,w,h,shade(head,active?13:9),shade(head,-13));
+  line(dc,x,y,x+w,y,shade(head,15));
+  line(dc,x,y+h-1,x+w,y+h-1,shade(head,-23));
+}
+static void consoleOutline(HDC dc,int x,int y,int w,int h,COLORREF color,int radius=5){
+  if(w<4||h<4)return;
+  auto pen=SelectObject(dc,cachedPen(color,1));
+  auto brush=SelectObject(dc,GetStockObject(NULL_BRUSH));
+  RoundRect(dc,x,y,x+w,y+h,radius,radius);
+  SelectObject(dc,brush);SelectObject(dc,pen);
+}
+static void consoleSlot(HDC dc,int x,int y,int w,int h,COLORREF bg,COLORREF edge,int radius=3){
+  if(w<3||h<3)return;
+  auto pen=SelectObject(dc,cachedPen(edge,1));
+  auto brush=SelectObject(dc,cachedBrush(bg));
+  RoundRect(dc,x,y,x+w,y+h,radius,radius);
+  SelectObject(dc,brush);SelectObject(dc,pen);
 }
 static COLORREF stripModuleColor(int slot){
   return slot==0?rgb(48,128,75):slot==1||slot==2?rgb(49,116,151):rgb(142,58,65);
@@ -4186,19 +4204,20 @@ static void slotText(HDC dc,const std::string& value,int x,int y,int w,int h,int
 }
 static void paintSlotFill(HDC dc,const Param& p,int x,int y,int w,int h,bool bipolar,bool on,COLORREF accent){
   if(w<2||h<2)return;
-  const COLORREF base=themeColor("col_main_bg2",rgb(52,57,63)),bg=shade(base,-27);
-  rect(dc,x,y,w,h,bg);
+  const COLORREF base=themeColor("col_main_bg2",rgb(52,57,63)),bg=shade(base,-20);
+  consoleSlot(dc,x,y,w,h,bg,shade(base,-31));
   if(p.value!="--"){
     const int pos=std::clamp((int)std::lround(clamp01(p.norm)*(w-2)),0,w-2),origin=bipolar?(w-2)/2:0;
-    const COLORREF fill=mixColor(bg,accent,on?.73:.25);
+    const COLORREF fill=mixColor(bg,accent,on?.82:.10);
     rect(dc,x+1+std::min(pos,origin),y+1,std::abs(pos-origin),h-2,fill);
     if(bipolar)line(dc,x+1+origin,y+1,x+1+origin,y+h-1,shade(bg,45));
   }
-  nuageFrame(dc,x,y,w,h,shade(base,-7));
+  consoleOutline(dc,x,y,w,h,shade(base,-9),3);
 }
 static void paintEQSlider(HDC dc,const Param& p,int x,int y,int w,int h,bool bipolar,bool on,int fontSize,COLORREF accent=rgb(35,140,35),const std::string& name=""){
   paintSlotFill(dc,p,x,y,w,h,bipolar,on,accent);
-  const COLORREF ink=on?rgb(235,240,242):rgb(177,186,192);
+  const COLORREF base=themeColor("col_main_bg2",rgb(52,57,63)),inkBase=themeColor("col_main_text2",contrastInk(base));
+  const COLORREF ink=on?inkBase:mixColor(inkBase,base,.27);
   if(name.empty())slotText(dc,p.value,x+3,y,w-6,h,fontSize,ink,true);
   else{
     const int valueW=std::min(w-6,std::max(w*42/100,(int)p.value.size()*fontSize*55/100+4));
@@ -4208,7 +4227,22 @@ static void paintEQSlider(HDC dc,const Param& p,int x,int y,int w,int h,bool bip
 }
 static int eqFieldTop(int field){return field*NuageEQFieldH;}
 static int eqFieldHeight(int field){return field==0?NuageEQFieldH:NuageEQFieldH-1;}
-struct EQSliderDrag {HWND hwnd=nullptr;MediaTrack* track=nullptr;int panel=0,strip=0,fx=-1,band=0,x=0;bool freq=false,undo=false;double start=0;int rack=RackEQ;MediaTrack* dest=nullptr;bool q=false;};
+// The first two cells retain the existing Inline encoder assignments.
+static const char* stripDetailName(int module,int cell){
+  static const char* extra[5][2]={{"GATE Attack","GATE Range"},{"COMP Attack","COMP Release"},{"TOOLS Frequency","TOOLS Release"},{"SAT Mix",nullptr},{"LIMIT Release",nullptr}};
+  if(module<0||module>=5||cell<0||cell>=4)return nullptr;
+  return cell<2?stripSpecs[module].names[cell]:extra[module][cell-2];
+}
+static const char* stripDetailLabel(int module,int cell){
+  static const char* extra[5][2]={{"ATT","RANGE"},{"ATT","REL"},{"FREQ","REL"},{"MIX",nullptr},{"REL",nullptr}};
+  return cell<2?stripSpecs[module].labels[cell]:extra[module][cell-2];
+}
+struct StripDetailGeometry {int top,split,bottom;};
+static StripDetailGeometry stripDetailGeometry(int sy,int sh,int hh,int module,int switchH){
+  const int top=sy+hh+2,bottom=std::max(top,sy+sh-switchH);
+  return {top,top+(bottom-top)/2,bottom};
+}
+struct EQSliderDrag {HWND hwnd=nullptr;MediaTrack* track=nullptr;int panel=0,strip=0,fx=-1,band=0,x=0;bool freq=false,undo=false;double start=0;int rack=RackEQ;MediaTrack* dest=nullptr;bool q=false;int stripParam=-1;};
 static EQSliderDrag g_eqDrag;
 static void finishEQDrag(bool release=true){
   if(!g_eqDrag.hwnd)return;
@@ -4254,7 +4288,7 @@ static bool beginEQSlider(HWND hwnd,int panel,int px,int py,int width,int height
 static void updateEQDrag(int px){
   if(!eqDragValid()){finishEQDrag();return;}
   const bool sendMode=g_eqDrag.rack==RackSends||g_eqDrag.rack==RackCues;
-  const int p=sendMode?-1:g_eqDrag.rack==RackStrip?preParam(g_eqDrag.track,g_eqDrag.fx,stripSpecs[g_eqDrag.band].names[g_eqDrag.freq?1:0]):nuageEQParam(g_eqDrag.track,g_eqDrag.fx,g_eqDrag.band,g_eqDrag.q?"Q":g_eqDrag.freq?"Frequency":"Gain");
+  const int p=sendMode?-1:g_eqDrag.rack==RackStrip?g_eqDrag.stripParam:nuageEQParam(g_eqDrag.track,g_eqDrag.fx,g_eqDrag.band,g_eqDrag.q?"Q":g_eqDrag.freq?"Frequency":"Gain");
   if(!sendMode&&p<0){finishEQDrag();return;}
   if(px==g_eqDrag.x&&!g_eqDrag.undo)return;
   if(!g_eqDrag.undo&&apiUndoBegin&&apiUndoEnd){apiUndoBegin(nullptr);g_eqDrag.undo=true;}
@@ -4308,8 +4342,12 @@ static bool beginExtraRack(HWND hwnd,int panel,int px,int py,int width,int heigh
         toggleCompAuto(tr,fx,alt);redrawNuageRacks();return true;
       }
     }
-    const int p=preParam(tr,fx,stripSpecs[slot].names[alt?1:0]);if(p<0||!apiFXNormalized||!apiFXSetNormalized)return true;
-    finishEQDrag();g_eqDrag={hwnd,tr,panel,strip,fx,slot,px,alt,false,clamp01(apiFXNormalized(tr,fx,p)),rack,nullptr};
+    const int sy=Y(top+rackRowTop(rack,slot)),sh=std::max(1,Y(top+rackRowTop(rack,slot)+rackRowHeight(rack,slot)-2)-sy);
+    const auto geom=stripDetailGeometry(sy,sh,std::min(sh,std::max(1,Y(18))),slot,slot==1?Y(21):0);
+    if(py<geom.top||py>=geom.bottom)return true;
+    const int cell=(py>=geom.split?2:0)+(alt?1:0);
+    const int p=preParam(tr,fx,stripDetailName(slot,cell));if(p<0||!apiFXNormalized||!apiFXSetNormalized)return true;
+    finishEQDrag();g_eqDrag={hwnd,tr,panel,strip,fx,slot,px,alt,false,clamp01(apiFXNormalized(tr,fx,p)),rack,nullptr};g_eqDrag.stripParam=p;
     SetCapture(hwnd);return true;
   }
   const auto row=sendRowGeometry(x,w);const int logical=logicalRouteSlot(rack,slot);
@@ -5153,7 +5191,7 @@ static bool paintMeterFader(HDC dc,HWND hwnd,LiveMeterLayout& l,int panel,int st
   if(full||l.gain!=gain){
     l.gain=gain;
     rect(dc,x+3,l.bottom+Y(3),w-6,Y(17),l.bg);
-    label(dc,l.gain,x+3,l.bottom+Y(3),w-6,Y(17),std::max(8,Y(11)),l.ink,true);
+    label(dc,l.gain,x+3,l.bottom+Y(3),w-6,Y(17),std::max(8,Y(11)),mixColor(l.ink,contrastInk(l.bg),.86),true);
     meterDirty(hwnd,x+3,l.bottom+Y(3),w-6,Y(17));dirty=true;
   }
   return dirty;
@@ -5348,7 +5386,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
     // to the banked tracks. Keep those cells, but omit empty channel UI.
     if(!focused&&!pluginEditing&&tr){
     const bool selected=tr&&apiGetVal&&apiGetVal(tr,"I_SELECTED")>0.5;
-    rect(dc,x+1,overview,w-2,height-overview,selected?shade(base,10):shade(base,i%2?-7:0));
+    rect(dc,x+1,overview,w-2,height-overview,selected?shade(base,8):shade(base,i%2?-7:0));
     for(int r=0;r<RackCount;++r){
       if(!rackHeaderVisible(r))continue;
       const int designTop=rackHeaderTop(r),top=Y(designTop);
@@ -5356,20 +5394,21 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
       const int hh=std::max(1,Y(designTop+18)-top);
       consoleRackHeader(dc,x+1,top,w-2,hh,header,expanded);
       const COLORREF hi=contrastInk(header);
-      const int lamp=std::max(3,Y(7)),ly=top+(hh-lamp)/2;
-      auto ob=SelectObject(dc,cachedBrush(expanded?rgb(127,190,222):shade(header,34)));
+      const int lamp=std::max(5,Y(10)),ly=top+(hh-lamp)/2;
+      const COLORREF lampColor=expanded?mixColor(header,rackTint(TintEQ),.65):mixColor(header,contrastInk(hi),.65);
+      auto ob=SelectObject(dc,cachedBrush(lampColor));
       auto op=SelectObject(dc,GetStockObject(NULL_PEN));
       Ellipse(dc,x+7,ly,x+7+lamp,ly+lamp);SelectObject(dc,op);SelectObject(dc,ob);
       std::string rn=g_rackNames[r];for(char& c:rn)if(c>='a'&&c<='z')c-=32;
-      label(dc,rn,x+16,top,w-20,hh,font(10),hi,true,true);
+      label(dc,rn,x+7+lamp+5,top,w-7-lamp-9,hh,font(10),hi,false,true);
       if(!expanded)continue;
       const int start=designTop+20+(r==RackEQ?NuageEQGraphH:0);
-      rect(dc,x+1,Y(designTop+20),w-2,Y(designTop+20+rackContentHeight(r))-Y(designTop+20),shade(base,i%2?-35:-29));
+      rect(dc,x+1,Y(designTop+20),w-2,Y(designTop+20+rackContentHeight(r))-Y(designTop+20),shade(base,i%2?-19:-12));
       if(r==RackEQ)paintNuageEQGraph(dc,tr,channelStripFX(tr),x+4,Y(designTop+20),w-8,Y(NuageEQGraphH-3));
       for(int slot=0;slot<rackSlots(r);++slot){
         const int pitch=rackRowHeight(r,slot),rowTop=start+rackRowTop(r,slot);
         const int sy=Y(rowTop),sh=std::max(1,Y(rowTop+pitch-2)-sy);
-        line(dc,x+1,sy+sh+(r==RackEQ?1:0),right-1,sy+sh+(r==RackEQ?1:0),shade(base,-15));
+        line(dc,x+1,sy+sh+(r==RackEQ?1:0),right-1,sy+sh+(r==RackEQ?1:0),shade(base,3));
         COLORREF bg=recess,fg=ink;
         std::string value;
         if(r==RackRouting){
@@ -5389,13 +5428,13 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
             }
           }
           const bool current=g_routingMode&&g_routingPage==slot;
-          rect(dc,x+4,sy,w-8,sh,bg);
-          if(current)rect(dc,x+4,sy,2,sh,rackTint(slot==0?TintInput:TintDirect));
-          const std::string title=slot==0?"IN":"O"+std::to_string(slot);
-          const COLORREF slotInk=contrastInk(bg);
-          label(dc,title,x+7,sy,22,sh,font(10),slotInk,false,true);
-          label(dc,value,x+30,sy,w-49,sh,font(11),value.empty()?slotInk:(value=="No Bus"?slotInk:fg));
-          if(tr)label(dc,"v",right-18,sy,12,sh,font(10),slotInk,true);
+          const bool exists=!value.empty()&&value!="No Bus";
+          if(exists||current){
+            consoleSlot(dc,x+5,sy+1,w-10,std::max(1,sh-2),exists?mixColor(recess,bg,.75):recess,current?mixColor(header,ink,.5):shade(base,-15));
+            const COLORREF slotInk=contrastInk(exists?mixColor(recess,bg,.75):recess);
+            label(dc,value,x+10,sy,w-32,sh,font(11),slotInk);
+            if(current)label(dc,"v",right-19,sy,12,sh,font(10),slotInk,true);
+          }
         }else if(r==RackPre){
           const int fx=channelStripFX(tr);const Param p=preRead(tr,fx,slot);
           const COLORREF accent=rackPreColor(slot);
@@ -5435,36 +5474,41 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
           const int logical=(g_insertPage/8)*8+slot,fx=insertFX(tr,logical);
           const bool on=fx>=0&&apiFXGetEnabled&&apiFXGetEnabled(tr,fx);
           const COLORREF accent=rackTint(TintInsert),color=on?accent:recess;
-          rect(dc,x+4,sy,18,sh,color);
-          label(dc,std::to_string(logical+1),x+4,sy,18,sh,font(10),contrastInk(color),true,true);
-          rect(dc,x+24,sy,std::max(1,w-48),sh,fx>=0?shade(accent,on?-65:-100):recess);
-          label(dc,insertName(tr,fx),x+26,sy,std::max(1,w-52),sh,font(10),themeColor(on?"mcp_fx_normal":"mcp_fx_bypassed",rgb(230,235,232)));
-          rect(dc,right-22,sy,18,sh,fx>=0?shade(accent,-65):recess);
-          if(fx>=0)label(dc,"E",right-22,sy,18,sh,font(10),contrastInk(shade(accent,-65)),true,true);
-          if(g_insertMode&&!focused&&g_insertPage==logical)rect(dc,x+4,sy+sh-2,w-8,2,accent);
+          const bool current=g_insertMode&&!focused&&g_insertPage==logical;
+          const COLORREF slotBg=fx>=0?mixColor(recess,accent,on?.66:.20):shade(base,-22);
+          consoleSlot(dc,x+5,sy+1,w-10,std::max(1,sh-2),slotBg,current?mixColor(header,ink,.55):shade(base,-35));
+          if(fx>=0){
+            if(current){label(dc,on?"IN":"OFF",x+5,sy,19,sh,font(9),contrastInk(slotBg),true);label(dc,"E",right-23,sy,18,sh,font(10),contrastInk(slotBg),true);}
+            label(dc,insertName(tr,fx),x+(current?26:9),sy,std::max(1,w-(current?52:18)),sh,font(10),contrastInk(slotBg));
+          }else if(current)label(dc,"v",right-23,sy,18,sh,font(10),contrastInk(slotBg),true);
         }else if(r==RackStrip){
           const int fx=channelStripFX(tr);const auto& spec=stripSpecs[slot];const bool on=stripOn(tr,fx,slot);
           const int hh=std::min(sh,std::max(1,Y(18)));
           const COLORREF accent=rackStripColor(slot);
-          rect(dc,x+4,sy,w-8,hh,on?accent:recess);
-          label(dc,spec.title,x+7,sy,w/2-7,hh,font(10),contrastInk(on?accent:recess),false,true);
+          const COLORREF moduleBg=on?mixColor(recess,accent,.86):mixColor(base,header,.30);
+          consoleSlot(dc,x+5,sy+1,w-10,std::max(1,hh-2),moduleBg,mixColor(moduleBg,ink,.35),7);
+          label(dc,spec.title,x+10,sy,w/2-9,hh,font(10),contrastInk(moduleBg),false,true);
           if(spec.meter&&on&&apiFXNormalized&&preParam(tr,fx,spec.meter)>=0){
             const int mw=std::max(1,w/2-9),mx=right-5-mw,mh=std::max(1,hh-4);
             LiveGR m{tr,slot,mx,sy+2,mw,mh,false,0,0,0,0,10,recess,rgb(224,189,55),0,0};
             paintLiveGR(dc,m);g_liveGR[panel].push_back(m);
           }
           if(g_stripMode&&g_stripPage==slot){
-            const int half=(w-10)/2,body=sy+hh+Y(4),bh=sh-hh-Y(7);
-            nuageFrame(dc,x+3,sy,w-6,sh,shade(header,20));
-            for(int k=0;k<2;++k){
-              const auto p=stripRead(tr,fx,slot,k!=0);
-              const int bx=x+4+k*(half+2),cx=bx+half/2;
-              const int radius=std::min({Y(slot==1?12:19),half/2-3,bh/4});
-              if(radius>=5)drawKnob(dc,cx,body+radius+Y(3),radius,p.norm,on?accent:shade(accent,-35));
-              label(dc,spec.labels[k],bx,body+2*radius+Y(5),half,Y(16),font(10),ink,true);
-              paintEQSlider(dc,p,bx,sy+sh-Y(slot==1?40:22),half,Y(18),false,on,font(10),accent);
-              if(slot==1)paintCompAutoSwitch(dc,tr,fx,k!=0,bx,sy+sh-Y(19),half,Y(16),font(9),base,accent);
+            const int half=(w-10)/2;
+            const auto geom=stripDetailGeometry(sy,sh,hh,slot,slot==1?Y(21):0);
+            // Compact two-by-two processor view; the first row is the
+            // actual inline encoder pair. Other cells are mouse editable.
+            for(int k=0;k<4;++k){
+              const char* name=stripDetailName(slot,k);if(!name)continue;
+              const int param=preParam(tr,fx,name);if(param<0)continue;
+              const auto p=inlinePanParam(tr,fx,param,stripDetailLabel(slot,k));
+              const int bx=x+5+(k%2)*(half+1),cx=bx+half/2;
+              const int y0=k<2?geom.top:geom.split,y1=k<2?geom.split:geom.bottom;
+              const int radius=std::min({Y(13),half/2-3,(y1-y0-Y(12))/2});
+              if(radius>=4)drawKnob(dc,cx,y0+radius,radius,p.norm,k<2?accent:mixColor(accent,header,.42));
+              label(dc,std::string(stripDetailLabel(slot,k))+" "+p.value,bx,y1-Y(12),half,Y(12),font(9),ink,true);
             }
+            if(slot==1)for(int k=0;k<2;++k)paintCompAutoSwitch(dc,tr,fx,k!=0,x+5+k*(half+1),sy+sh-Y(19),half,Y(16),font(9),base,accent);
           }
         }else if(r==RackSends||r==RackCues){
           const bool cue=r==RackCues;const int logical=logicalRouteSlot(r,slot),send=nuageRouteSend(tr,logical);
@@ -5472,13 +5516,16 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
           const auto row=sendRowGeometry(x,w);const int cw=row.preX-row.muteX-1;
           const COLORREF accent=rackSendColor(cue,pre);
           const Param p=sendRead(tr,logical,isAltHeld());
-          paintSlotFill(dc,p,x+4,sy,w-8,sh,isAltHeld(),on,accent);
-          const COLORREF fg=on?rgb(235,240,242):rgb(177,186,192);
-          slotText(dc,std::to_string(slot+1),row.muteX+2,sy,cw-2,sh,font(10),on?rgb(225,245,227):fg);
-          slotText(dc,pre?"P":"F",row.preX+1,sy,cw-2,sh,font(10),pre?rgb(245,206,121):fg);
-          slotText(dc,exists?auxDestinationName(tr,send):"No Bus",row.nameX+2,sy,row.nameW-2,sh,font(10),themeColor(on?"mcp_sends_normal":"mcp_sends_muted",fg));
-          slotText(dc,exists?p.value:"",row.levelX,sy,row.levelW-2,sh,font(10),fg,true);
-          if(g_auxMode&&!focused&&g_cueMode==cue&&g_auxPage==slot)nuageFrame(dc,x+4,sy,w-8,sh,shade(accent,25));
+          const bool current=g_auxMode&&!focused&&g_cueMode==cue&&g_auxPage==slot;
+          if(exists){
+            paintSlotFill(dc,p,x+4,sy+1,w-8,std::max(1,sh-2),isAltHeld(),on,accent);
+            const COLORREF fg=on?ink:mixColor(ink,base,.35);
+            slotText(dc,on?"ON":"OFF",row.muteX,sy,cw,sh,font(8),fg);
+            slotText(dc,pre?"P":"F",row.preX+1,sy,cw-2,sh,font(10),fg);
+            slotText(dc,auxDestinationName(tr,send),row.nameX+2,sy,row.nameW-2,sh,font(10),fg);
+            slotText(dc,p.value,row.levelX,sy,row.levelW-2,sh,font(10),fg,true);
+          }else consoleSlot(dc,x+4,sy+1,w-8,std::max(1,sh-2),shade(base,-22),shade(base,-35));
+          if(current)consoleOutline(dc,x+4,sy+1,w-8,std::max(1,sh-2),mixColor(header,ink,.55),3);
         }else{
           rect(dc,x+4,sy,w-8,sh,recess);
           label(dc,"Not implemented",x+8,sy,w-16,sh,font(10),contrastInk(recess),true);
@@ -5494,7 +5541,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
     const int mTop=gy+graphSide+Y(12),mBottom=encoder-Y(25),mH=std::max(1,mBottom-mTop);
     // Shared, theme-tinted dark palette for the pan and meter wells.
     const int meterMax=std::max({1,(int)GetRValue(recess),(int)GetGValue(recess),(int)GetBValue(recess)});
-    const double meterTint=std::min(1.0,30.0/meterMax);
+    const double meterTint=std::min(1.0,42.0/meterMax);
     const COLORREF meterBg=rgb((int)std::lround(GetRValue(recess)*meterTint),
                              (int)std::lround(GetGValue(recess)*meterTint),
                              (int)std::lround(GetBValue(recess)*meterTint));
@@ -5502,9 +5549,9 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
     const int wellTop=mTop-Y(6);
     const int panTop=meters+Y(2),panBottom=wellTop-Y(2);
     rect(dc,x+2,panTop,w-4,std::max(1,panBottom-panTop),meterBg);
-    consoleBevel(dc,x+2,panTop,w-4,std::max(1,panBottom-panTop),base);
+    consoleOutline(dc,x+2,panTop,w-4,std::max(1,panBottom-panTop),shade(base,-9),5);
     rect(dc,x+2,wellTop,w-4,std::max(1,encoder-Y(3)-wellTop),meterBg);
-    consoleBevel(dc,x+2,wellTop,w-4,std::max(1,encoder-Y(3)-wellTop),base);
+    consoleOutline(dc,x+2,wellTop,w-4,std::max(1,encoder-Y(3)-wellTop),shade(base,-9),5);
     // Draw the spatial grid directly over the full-width pan well.
     for(int j=1;j<5;++j){
       const int d=j*graphSide/5;
@@ -5544,6 +5591,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
       g_liveMeters[panel][i].grInk=grInk;g_liveMeters[panel][i].grBg=mixColor(meterBg,grBg,.35);
       if(previousTracks[i]==tr)g_liveMeters[panel][i].pixels=previousPixels[i];
       paintLiveMeter(dc,g_liveMeters[panel][i],panel,i);
+      if(selected){const COLORREF outline=mixColor(header,ink,.55);consoleOutline(dc,x+1,panTop-1,w-2,encoder-panTop-2,outline,5);}
     }
     } // Normal multi-channel rack, panner and meter layer.
     nuageGradient(dc,x+1,encoder,w-2,height-encoder-Y(2),shade(header,-6),shade(base,-12));
@@ -5569,8 +5617,8 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
         if(b.valid())p={std::string("F: ")+b.title,flipValue(b),flipNorm(b)};
         else p={"F: --","--",0.};
       }
-      rect(dc,x+w/7,encoder+Y(4),w*5/7,std::max(2,Y(4)),shade(accent,-20));
-      nuageFrame(dc,x+w/7,encoder+Y(4),w*5/7,std::max(2,Y(4)),shade(base,-35));
+      rect(dc,x+5,encoder+Y(5),w-10,std::max(2,Y(3)),accent);
+      rect(dc,x+5,encoder+Y(9),w-10,Y(17),shade(base,-12));
       const auto sw=PluginEdit::active(panel)?EncoderSwitch{"ON",PluginEdit::isToggle(panel,i),p.norm>=.5}:focused?focusSwitch(focus,focusCell(focus,panel,i),panel,i):encoderSwitch(tr,panel,i);
       const int swW=sw.available?std::min(w-10,std::max(w/2,Y(42))):0;
       label(dc,p.title,x+5,encoder+Y(9),std::max(1,w-10),Y(17),font(11),ink,true,true);
@@ -5730,6 +5778,13 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
         line(dc,x,encoder,x,height,edge);
       }
     }
+    // Continuous console chassis rails across the whole bank. Do not
+    // inset the channel grid: hardware and mouse geometry remain aligned.
+    const COLORREF rail=mixColor(base,header,.60);
+    consoleOutline(dc,0,0,width,names,rail,7);
+    consoleOutline(dc,0,names,width,meters-names,rail,5);
+    consoleOutline(dc,0,meters,width,encoder-meters,rail,7);
+    consoleOutline(dc,0,encoder,width,height-encoder,rail,5);
   }
   if(g_routeMenu.open&&g_routeMenu.panel==panel&&routeMenuValid()){
     const auto l=routeMenuLayout(width,height);
