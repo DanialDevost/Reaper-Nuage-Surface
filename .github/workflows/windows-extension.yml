@@ -3,9 +3,11 @@ name: Build ReaNuage Surface (Windows x64)
 on:
   workflow_dispatch:
   push:
-    branches: [main, master, plugin-edit-knobsets]
+    branches: [main, master, plugin-edit-knobsets, standalone-channel-eq]
     paths:
       - 'src/**'
+      - 'maps/**'
+      - 'tests/**'
       - 'CMakeLists.txt'
       - '.github/workflows/windows-extension.yml'
 
@@ -37,6 +39,12 @@ jobs:
           cmake --build build --config Release --parallel 4
           if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
 
+      - name: Validate channel strip XML
+        shell: pwsh
+        run: |
+          ctest --test-dir build -C Release --output-on-failure
+          if ($LASTEXITCODE -ne 0) { throw 'XML smoke test failed' }
+
       - name: Package REAPER extension DLL
         shell: pwsh
         run: |
@@ -44,6 +52,8 @@ jobs:
           if (-not (Test-Path $dll)) { throw "Extension DLL missing: $dll" }
           New-Item -ItemType Directory -Force 'distribution' | Out-Null
           Copy-Item $dll 'distribution/'
+          New-Item -ItemType Directory -Force 'distribution/ReaNuage/Maps' | Out-Null
+          Copy-Item 'maps/Channel Strip.xml' 'distribution/ReaNuage/Maps/'
           Compress-Archive -Path 'distribution/*' -DestinationPath 'Reaper-Nuage-Surface-Windows-x64.zip' -Force
 
       - name: Upload compiled DLL
