@@ -1,0 +1,1315 @@
+{
+  "schema_version": 1,
+  "description": "ReaNuage UI mapping draft; derived from Nuendo Channel Settings and focus screenshots and REAPER 7.86 module probe. Parameter references are host parameter identifiers, not FX chain indices. Model order matches strip_profiles.h.",
+  "rules": {
+    "inline": "Same first two controls as channel_settings row 0; alternate is second control.",
+    "focus": "First encoder selects model; seven remaining cells in order, unused cells blank. Alternate layer only where assigned. A model selector press/bypass gesture is pending integration.",
+    "settings": "Two staggered columns; top pair always visible inline. Native bypass on module header. Meter after first row only when supported. Preserve existing theme palette.",
+    "unsupported": "No fabricated GR, sidechain switches, filter controls or Nuendo-specific parameters. Never expose meter parameters as writable.",
+    "colors": "Use semantic theme-derived accents, not baked screenshot colors."
+  },
+  "models": [
+    {
+      "role": "Gate",
+      "display_name": "Noise Gate",
+      "original_name": "VST: ReaGate (Cockos)",
+      "fx_identity_suffix": "reagate.dll<1919248244",
+      "controls": [
+        {
+          "label": "THRESHOLD",
+          "ident": "0:_Threshold",
+          "name": "Threshold",
+          "index": 0,
+          "choices": 0,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "RELEASE",
+          "ident": "2:_Release",
+          "name": "Release",
+          "index": 2,
+          "choices": 0,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "ATTACK",
+          "ident": "1:_Attack",
+          "name": "Attack",
+          "index": 1,
+          "choices": 0,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "DRY",
+          "ident": "9:_Dry",
+          "name": "Dry",
+          "index": 9,
+          "choices": 0,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "HPF",
+          "ident": "6:_Hipass",
+          "name": "Hipass",
+          "index": 6,
+          "choices": 0,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "LPF",
+          "ident": "5:_Lowpass",
+          "name": "Lowpass",
+          "index": 5,
+          "choices": 0,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "HOLD",
+          "ident": "4:_Hold",
+          "name": "Hold",
+          "index": 4,
+          "choices": 0,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "HYST",
+          "ident": "12:_Hysteresis",
+          "name": "Hysteresis",
+          "index": 12,
+          "choices": 0,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "RMS",
+          "ident": "14:_RMS_size",
+          "name": "RMS size",
+          "index": 14,
+          "choices": 0,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "PRE-OPEN",
+          "ident": "3:_Pre_open",
+          "name": "Pre-open",
+          "index": 3,
+          "choices": 0,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "WET",
+          "ident": "10:_Wet",
+          "name": "Wet",
+          "index": 10,
+          "choices": 0,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "FILTER PREVIEW",
+          "ident": "13:_Preview_Filter",
+          "name": "Preview Filter",
+          "index": 13,
+          "choices": 2,
+          "toggle": true,
+          "minChoice": 0
+        }
+      ],
+      "inline": {
+        "turn": "0:_Threshold",
+        "alt_turn": "2:_Release",
+        "press": "module_bypass",
+        "switches": []
+      },
+      "focus": {
+        "encoder_1": "module_type",
+        "normal": [
+          "0:_Threshold",
+          "2:_Release",
+          "1:_Attack",
+          "9:_Dry",
+          "6:_Hipass",
+          "5:_Lowpass",
+          "4:_Hold"
+        ],
+        "alternate": [
+          "12:_Hysteresis",
+          "14:_RMS_size",
+          "3:_Pre_open",
+          "10:_Wet",
+          "13:_Preview_Filter"
+        ],
+        "push_switches": [
+          {
+            "control": "13:_Preview_Filter",
+            "anchor": "6:_Hipass"
+          }
+        ]
+      },
+      "channel_settings": {
+        "columns": 2,
+        "staggered": true,
+        "rows": [
+          [
+            "0:_Threshold",
+            "2:_Release"
+          ],
+          [
+            "1:_Attack",
+            "9:_Dry"
+          ],
+          [
+            "6:_Hipass",
+            "5:_Lowpass"
+          ],
+          [
+            "4:_Hold",
+            "12:_Hysteresis"
+          ],
+          [
+            "14:_RMS_size",
+            "3:_Pre_open"
+          ],
+          [
+            "10:_Wet",
+            null
+          ]
+        ],
+        "switches": [
+          {
+            "control": "13:_Preview_Filter",
+            "anchor": "6:_Hipass"
+          }
+        ],
+        "meter_after_row": 0
+      },
+      "meter": {
+        "source": "unavailable"
+      }
+    },
+    {
+      "role": "Comp",
+      "display_name": "Standard Comp",
+      "original_name": "VST: ReaComp (Cockos)",
+      "fx_identity_suffix": "reacomp.dll<1919247213",
+      "controls": [
+        {
+          "label": "THRESHOLD",
+          "ident": "0:_Threshold",
+          "name": "Threshold",
+          "index": 0,
+          "choices": 0,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "RATIO",
+          "ident": "1:_Ratio",
+          "name": "Ratio",
+          "index": 1,
+          "choices": 0,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "ATTACK",
+          "ident": "2:_Attack",
+          "name": "Attack",
+          "index": 2,
+          "choices": 0,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "RELEASE",
+          "ident": "3:_Release",
+          "name": "Release",
+          "index": 3,
+          "choices": 0,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "MAKEUP",
+          "ident": "11:_Wet",
+          "name": "Wet",
+          "index": 11,
+          "choices": 0,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "KNEE",
+          "ident": "14:_Knee",
+          "name": "Knee",
+          "index": 14,
+          "choices": 0,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "RMS",
+          "ident": "13:_RMS_size",
+          "name": "RMS size",
+          "index": 13,
+          "choices": 0,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "AUTO RELEASE",
+          "ident": "16:_Auto_Release",
+          "name": "Auto Release",
+          "index": 16,
+          "choices": 2,
+          "toggle": true,
+          "minChoice": 0
+        },
+        {
+          "label": "AUTO MAKEUP",
+          "ident": "15:_Auto_Make_Up_Gain",
+          "name": "Auto Make Up Gain",
+          "index": 15,
+          "choices": 2,
+          "toggle": true,
+          "minChoice": 0
+        },
+        {
+          "label": "HPF",
+          "ident": "7:_Hipass",
+          "name": "Hipass",
+          "index": 7,
+          "choices": 0,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "LPF",
+          "ident": "6:_Lowpass",
+          "name": "Lowpass",
+          "index": 6,
+          "choices": 0,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "DRY",
+          "ident": "10:_Dry",
+          "name": "Dry",
+          "index": 10,
+          "choices": 0,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "PRE-COMP",
+          "ident": "4:_Pre_comp",
+          "name": "Pre-comp",
+          "index": 4,
+          "choices": 0,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "FILTER PREVIEW",
+          "ident": "12:_Filter_Preview",
+          "name": "Filter Preview",
+          "index": 12,
+          "choices": 2,
+          "toggle": true,
+          "minChoice": 0
+        }
+      ],
+      "inline": {
+        "turn": "0:_Threshold",
+        "alt_turn": "1:_Ratio",
+        "press": "module_bypass",
+        "switches": []
+      },
+      "focus": {
+        "encoder_1": "module_type",
+        "normal": [
+          "0:_Threshold",
+          "1:_Ratio",
+          "2:_Attack",
+          "3:_Release",
+          "11:_Wet",
+          "14:_Knee",
+          "13:_RMS_size"
+        ],
+        "alternate": [
+          "16:_Auto_Release",
+          "15:_Auto_Make_Up_Gain",
+          "7:_Hipass",
+          "6:_Lowpass",
+          "10:_Dry",
+          "4:_Pre_comp",
+          "12:_Filter_Preview"
+        ],
+        "push_switches": [
+          {
+            "control": "16:_Auto_Release",
+            "anchor": "3:_Release"
+          },
+          {
+            "control": "15:_Auto_Make_Up_Gain",
+            "anchor": "11:_Wet"
+          },
+          {
+            "control": "12:_Filter_Preview",
+            "anchor": "7:_Hipass"
+          }
+        ]
+      },
+      "channel_settings": {
+        "columns": 2,
+        "staggered": true,
+        "rows": [
+          [
+            "0:_Threshold",
+            "1:_Ratio"
+          ],
+          [
+            "2:_Attack",
+            "3:_Release"
+          ],
+          [
+            null,
+            "11:_Wet"
+          ],
+          [
+            "14:_Knee",
+            "13:_RMS_size"
+          ],
+          [
+            "7:_Hipass",
+            "6:_Lowpass"
+          ],
+          [
+            "10:_Dry",
+            "4:_Pre_comp"
+          ]
+        ],
+        "switches": [
+          {
+            "control": "16:_Auto_Release",
+            "anchor": "3:_Release"
+          },
+          {
+            "control": "15:_Auto_Make_Up_Gain",
+            "anchor": "11:_Wet"
+          },
+          {
+            "control": "12:_Filter_Preview",
+            "anchor": "7:_Hipass"
+          }
+        ],
+        "meter_after_row": 0
+      },
+      "meter": {
+        "source": "host_named_config"
+      }
+    },
+    {
+      "role": "Comp",
+      "display_name": "FET Comp",
+      "original_name": "JS: 1175 Compressor",
+      "fx_identity_suffix": "sstillwell/1175",
+      "controls": [
+        {
+          "label": "THRESHOLD",
+          "ident": "0",
+          "name": "Threshold (dB)",
+          "index": 0,
+          "choices": 0,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "OUTPUT",
+          "ident": "2",
+          "name": "Gain (dB)",
+          "index": 2,
+          "choices": 0,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "ATTACK",
+          "ident": "3",
+          "name": "Attack (uS)",
+          "index": 3,
+          "choices": 0,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "RELEASE",
+          "ident": "4",
+          "name": "Release (mS)",
+          "index": 4,
+          "choices": 0,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "RATIO",
+          "ident": "1",
+          "name": "Ratio",
+          "index": 1,
+          "choices": 10,
+          "toggle": false,
+          "minChoice": 5
+        },
+        {
+          "label": "MIX",
+          "ident": "5",
+          "name": "Mix (%)",
+          "index": 5,
+          "choices": 0,
+          "toggle": false,
+          "minChoice": 0
+        }
+      ],
+      "inline": {
+        "turn": "0",
+        "alt_turn": "2",
+        "press": "module_bypass",
+        "switches": []
+      },
+      "focus": {
+        "encoder_1": "module_type",
+        "normal": [
+          "0",
+          "2",
+          "3",
+          "4",
+          "1",
+          "5"
+        ],
+        "alternate": [],
+        "push_switches": []
+      },
+      "channel_settings": {
+        "columns": 2,
+        "staggered": true,
+        "rows": [
+          [
+            "0",
+            "2"
+          ],
+          [
+            "3",
+            "4"
+          ],
+          [
+            "1",
+            "5"
+          ]
+        ],
+        "switches": [],
+        "meter_after_row": 0
+      },
+      "meter": {
+        "source": "native_mixer_only"
+      }
+    },
+    {
+      "role": "Comp",
+      "display_name": "Tube Comp",
+      "original_name": "JS: Fairly Childish Compressor/Limiter",
+      "fx_identity_suffix": "sstillwell/fairlychildish",
+      "controls": [
+        {
+          "label": "THRESHOLD",
+          "ident": "0",
+          "name": "Threshold (dB)",
+          "index": 0,
+          "choices": 0,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "OUTPUT",
+          "ident": "2",
+          "name": "Makeup Gain",
+          "index": 2,
+          "choices": 0,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "TIME CONST",
+          "ident": "4",
+          "name": "Time Constant",
+          "index": 4,
+          "choices": 6,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "BIAS",
+          "ident": "1",
+          "name": "Bias",
+          "index": 1,
+          "choices": 0,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "AGC",
+          "ident": "3",
+          "name": "AGC",
+          "index": 3,
+          "choices": 4,
+          "toggle": false,
+          "minChoice": 2
+        },
+        {
+          "label": "RMS",
+          "ident": "5",
+          "name": "Level Detector RMS Window",
+          "index": 5,
+          "choices": 0,
+          "toggle": false,
+          "minChoice": 0
+        }
+      ],
+      "inline": {
+        "turn": "0",
+        "alt_turn": "2",
+        "press": "module_bypass",
+        "switches": []
+      },
+      "focus": {
+        "encoder_1": "module_type",
+        "normal": [
+          "0",
+          "2",
+          "4",
+          "1",
+          "3",
+          "5"
+        ],
+        "alternate": [],
+        "push_switches": []
+      },
+      "channel_settings": {
+        "columns": 2,
+        "staggered": true,
+        "rows": [
+          [
+            "0",
+            "2"
+          ],
+          [
+            "4",
+            "1"
+          ],
+          [
+            "3",
+            "5"
+          ]
+        ],
+        "switches": [],
+        "meter_after_row": 0
+      },
+      "meter": {
+        "source": "parameter",
+        "ident": "7"
+      }
+    },
+    {
+      "role": "Tools",
+      "display_name": "De-Esser",
+      "original_name": "JS: De-esser",
+      "fx_identity_suffix": "Liteon/deesser",
+      "controls": [
+        {
+          "label": "RATIO",
+          "ident": "6",
+          "name": "Ratio",
+          "index": 6,
+          "choices": 0,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "TIME CONST",
+          "ident": "7",
+          "name": "Time Constants",
+          "index": 7,
+          "choices": 3,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "THRESHOLD",
+          "ident": "5",
+          "name": "Threshold (dB)",
+          "index": 5,
+          "choices": 0,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "FREQ",
+          "ident": "3",
+          "name": "Frequency (Hz)",
+          "index": 3,
+          "choices": 0,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "BANDWIDTH",
+          "ident": "4",
+          "name": "Bandwidth (Oct)",
+          "index": 4,
+          "choices": 0,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "OUTPUT",
+          "ident": "8",
+          "name": "Gain (-inf/+24dB)",
+          "index": 8,
+          "choices": 0,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "PROCESSING",
+          "ident": "0",
+          "name": "Processing",
+          "index": 0,
+          "choices": 2,
+          "toggle": true,
+          "minChoice": 0
+        },
+        {
+          "label": "TARGET",
+          "ident": "1",
+          "name": "Target Type",
+          "index": 1,
+          "choices": 2,
+          "toggle": true,
+          "minChoice": 0
+        },
+        {
+          "label": "MONITOR",
+          "ident": "2",
+          "name": "Monitor",
+          "index": 2,
+          "choices": 2,
+          "toggle": true,
+          "minChoice": 0
+        }
+      ],
+      "inline": {
+        "turn": "6",
+        "alt_turn": "7",
+        "press": "module_bypass",
+        "switches": []
+      },
+      "focus": {
+        "encoder_1": "module_type",
+        "normal": [
+          "6",
+          "7",
+          "5",
+          "3",
+          "4",
+          "8"
+        ],
+        "alternate": [
+          "0",
+          "1",
+          "2"
+        ],
+        "push_switches": [
+          {
+            "control": "2",
+            "anchor": "3"
+          }
+        ]
+      },
+      "channel_settings": {
+        "columns": 2,
+        "staggered": true,
+        "rows": [
+          [
+            "6",
+            "7"
+          ],
+          [
+            "5",
+            null
+          ],
+          [
+            "3",
+            "4"
+          ],
+          [
+            "8",
+            "0"
+          ],
+          [
+            "1",
+            null
+          ]
+        ],
+        "switches": [
+          {
+            "control": "2",
+            "anchor": "3"
+          }
+        ],
+        "meter_after_row": 0
+      },
+      "meter": {
+        "source": "unavailable"
+      }
+    },
+    {
+      "role": "Tools",
+      "display_name": "Envelope Shaper",
+      "original_name": "JS: Transient Controller 2",
+      "fx_identity_suffix": "ReaTeam JSFX/Dynamic/ersh_Transient Controller 2.jsfx",
+      "controls": [
+        {
+          "label": "ATTACK",
+          "ident": "0",
+          "name": "Attack (%)",
+          "index": 0,
+          "choices": 0,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "SUSTAIN",
+          "ident": "1",
+          "name": "Sustain (%)",
+          "index": 1,
+          "choices": 0,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "TRANS DECAY",
+          "ident": "3",
+          "name": "Transient Detector decay",
+          "index": 3,
+          "choices": 0,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "OUTPUT",
+          "ident": "2",
+          "name": "Output (dB)",
+          "index": 2,
+          "choices": 0,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "ATTACK DECAY",
+          "ident": "4",
+          "name": "Attack Detector decay",
+          "index": 4,
+          "choices": 0,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "SUSTAIN DECAY",
+          "ident": "5",
+          "name": "Sustain Detector decay",
+          "index": 5,
+          "choices": 0,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "RELEASE RATE",
+          "ident": "7",
+          "name": "Gain Release Rate dB/sec",
+          "index": 7,
+          "choices": 0,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "SLOW RELEASE",
+          "ident": "6",
+          "name": "Use slow gain release",
+          "index": 6,
+          "choices": 2,
+          "toggle": true,
+          "minChoice": 0
+        }
+      ],
+      "inline": {
+        "turn": "0",
+        "alt_turn": "1",
+        "press": "module_bypass",
+        "switches": []
+      },
+      "focus": {
+        "encoder_1": "module_type",
+        "normal": [
+          "0",
+          "1",
+          "3",
+          "2",
+          "4",
+          "5",
+          "7"
+        ],
+        "alternate": [
+          "6"
+        ],
+        "push_switches": [
+          {
+            "control": "6",
+            "anchor": "7"
+          }
+        ]
+      },
+      "channel_settings": {
+        "columns": 2,
+        "staggered": true,
+        "rows": [
+          [
+            "0",
+            "1"
+          ],
+          [
+            "3",
+            "2"
+          ],
+          [
+            "4",
+            "5"
+          ],
+          [
+            "7",
+            null
+          ]
+        ],
+        "switches": [
+          {
+            "control": "6",
+            "anchor": "7"
+          }
+        ],
+        "meter_after_row": 0
+      },
+      "meter": {
+        "source": "unavailable"
+      }
+    },
+    {
+      "role": "Sat",
+      "display_name": "Tube Saturation",
+      "original_name": "JS: JClones_DaTube",
+      "fx_identity_suffix": "JSFXClones/jsfx/JClones_DaTube.jsfx",
+      "controls": [
+        {
+          "label": "DRIVE",
+          "ident": "0",
+          "name": "Drive, %",
+          "index": 0,
+          "choices": 0,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "OUTPUT",
+          "ident": "2",
+          "name": "Output Gain, dB",
+          "index": 2,
+          "choices": 0,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "BALANCE",
+          "ident": "1",
+          "name": "Balance, %",
+          "index": 1,
+          "choices": 0,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "BIT REDUCE",
+          "ident": "3",
+          "name": "Bit Reduction",
+          "index": 3,
+          "choices": 2,
+          "toggle": true,
+          "minChoice": 0
+        },
+        {
+          "label": "FOLD BACK",
+          "ident": "4",
+          "name": "Fold Back",
+          "index": 4,
+          "choices": 2,
+          "toggle": true,
+          "minChoice": 0
+        }
+      ],
+      "inline": {
+        "turn": "0",
+        "alt_turn": "2",
+        "press": "module_bypass",
+        "switches": [
+          {
+            "control": "3",
+            "anchor": "0"
+          },
+          {
+            "control": "4",
+            "anchor": "2"
+          }
+        ]
+      },
+      "focus": {
+        "encoder_1": "module_type",
+        "normal": [
+          "0",
+          "2",
+          "1",
+          "3",
+          "4"
+        ],
+        "alternate": [],
+        "push_switches": [
+          {
+            "control": "3",
+            "anchor": "0"
+          },
+          {
+            "control": "4",
+            "anchor": "2"
+          }
+        ]
+      },
+      "channel_settings": {
+        "columns": 2,
+        "staggered": true,
+        "rows": [
+          [
+            "0",
+            "2"
+          ],
+          [
+            "1",
+            null
+          ]
+        ],
+        "switches": [
+          {
+            "control": "3",
+            "anchor": "0"
+          },
+          {
+            "control": "4",
+            "anchor": "2"
+          }
+        ],
+        "meter_after_row": 0
+      },
+      "meter": {
+        "source": "not_applicable"
+      }
+    },
+    {
+      "role": "Sat",
+      "display_name": "Tape Saturation",
+      "original_name": "JS: JClones_DuTape",
+      "fx_identity_suffix": "JSFXClones/jsfx/JClones_DuTape.jsfx",
+      "controls": [
+        {
+          "label": "INPUT",
+          "ident": "0",
+          "name": "Input, dB",
+          "index": 0,
+          "choices": 0,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "OUTPUT",
+          "ident": "1",
+          "name": "Output, dB",
+          "index": 1,
+          "choices": 0,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "MACHINE",
+          "ident": "2",
+          "name": "Machine Brand",
+          "index": 2,
+          "choices": 6,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "SPEED",
+          "ident": "3",
+          "name": "Speed",
+          "index": 3,
+          "choices": 3,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "NOISE RED",
+          "ident": "4",
+          "name": "Noise Reduction",
+          "index": 4,
+          "choices": 4,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "DITHER",
+          "ident": "5",
+          "name": "Dithering",
+          "index": 5,
+          "choices": 2,
+          "toggle": true,
+          "minChoice": 0
+        }
+      ],
+      "inline": {
+        "turn": "0",
+        "alt_turn": "1",
+        "press": "module_bypass",
+        "switches": []
+      },
+      "focus": {
+        "encoder_1": "module_type",
+        "normal": [
+          "0",
+          "1",
+          "2",
+          "3",
+          "4",
+          "5"
+        ],
+        "alternate": [],
+        "push_switches": [
+          {
+            "control": "5",
+            "anchor": "4"
+          }
+        ]
+      },
+      "channel_settings": {
+        "columns": 2,
+        "staggered": true,
+        "rows": [
+          [
+            "0",
+            "1"
+          ],
+          [
+            "2",
+            "3"
+          ],
+          [
+            "4",
+            null
+          ]
+        ],
+        "switches": [
+          {
+            "control": "5",
+            "anchor": "4"
+          }
+        ],
+        "meter_after_row": 0
+      },
+      "meter": {
+        "source": "not_applicable"
+      }
+    },
+    {
+      "role": "Sat",
+      "display_name": "Tape Head",
+      "original_name": "JS: JClones_TapeHead",
+      "fx_identity_suffix": "JSFXClones/jsfx/JClones_TapeHead.jsfx",
+      "controls": [
+        {
+          "label": "DRIVE",
+          "ident": "0",
+          "name": "Drive",
+          "index": 0,
+          "choices": 0,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "OUTPUT",
+          "ident": "1",
+          "name": "Trim, dB",
+          "index": 1,
+          "choices": 0,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "COLOR",
+          "ident": "2",
+          "name": "Color",
+          "index": 2,
+          "choices": 3,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "CLIP",
+          "ident": "3",
+          "name": "Clip",
+          "index": 3,
+          "choices": 2,
+          "toggle": true,
+          "minChoice": 0
+        }
+      ],
+      "inline": {
+        "turn": "0",
+        "alt_turn": "1",
+        "press": "module_bypass",
+        "switches": []
+      },
+      "focus": {
+        "encoder_1": "module_type",
+        "normal": [
+          "0",
+          "1",
+          "2",
+          "3"
+        ],
+        "alternate": [],
+        "push_switches": [
+          {
+            "control": "3",
+            "anchor": "2"
+          }
+        ]
+      },
+      "channel_settings": {
+        "columns": 2,
+        "staggered": true,
+        "rows": [
+          [
+            "0",
+            "1"
+          ],
+          [
+            "2",
+            null
+          ]
+        ],
+        "switches": [
+          {
+            "control": "3",
+            "anchor": "2"
+          }
+        ],
+        "meter_after_row": 0
+      },
+      "meter": {
+        "source": "not_applicable"
+      }
+    },
+    {
+      "role": "Limit",
+      "display_name": "Brickwall Limiter",
+      "original_name": "VST: ReaLimit (Cockos)",
+      "fx_identity_suffix": "realimit.dll<1919708532",
+      "controls": [
+        {
+          "label": "THRESHOLD",
+          "ident": "0:_Threshold",
+          "name": "Threshold",
+          "index": 0,
+          "choices": 0,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "RELEASE RATE",
+          "ident": "2:_Release",
+          "name": "Release",
+          "index": 2,
+          "choices": 0,
+          "toggle": false,
+          "minChoice": 0
+        },
+        {
+          "label": "CEILING",
+          "ident": "1:_Ceiling",
+          "name": "Ceiling",
+          "index": 1,
+          "choices": 0,
+          "toggle": false,
+          "minChoice": 0
+        }
+      ],
+      "inline": {
+        "turn": "0:_Threshold",
+        "alt_turn": "2:_Release",
+        "press": "module_bypass",
+        "switches": []
+      },
+      "focus": {
+        "encoder_1": "module_type",
+        "normal": [
+          "0:_Threshold",
+          "2:_Release",
+          "1:_Ceiling"
+        ],
+        "alternate": [],
+        "push_switches": []
+      },
+      "channel_settings": {
+        "columns": 2,
+        "staggered": true,
+        "rows": [
+          [
+            "0:_Threshold",
+            "2:_Release"
+          ],
+          [
+            "1:_Ceiling",
+            null
+          ]
+        ],
+        "switches": [],
+        "meter_after_row": 0
+      },
+      "meter": {
+        "source": "host_named_config"
+      }
+    }
+  ]
+}
