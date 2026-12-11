@@ -22,10 +22,10 @@ static bool selectStripOne(MediaTrack* tr,int role,const std::string& id){
   int sameRole=0;for(int i=0;i<apiFXCount(tr);++i){int mi=stripModelIndex(tr,i);if(mi>=0&&g_stripModels[mi].role==role)++sameRole;}
   if(sameRole>(old>=0?1:0))return false;
   if(!wanted){
-    // No Module unassigns and bypasses rather than destroying automation.
-    // Existing effect stays accessible in the native FX chain.
-    if(old>=0)apiFXSetEnabled(tr,old,false);
-    bool ok=stripSave(tr,role,"none");g_stripCache.erase(tr);return ok;
+    // Explicit No Module removes the assigned instance in the undo block.
+    // Never remove ambiguous or unassigned FX.
+    if(old>=0&&!apiFXDelete(tr,old))return false;
+    bool ok=stripSave(tr,role,"");g_stripCache.erase(tr);return ok;
   }
   if(old>=0&&c.model[role]>=0&&g_stripModels[c.model[role]].id==id)return stripSave(tr,role,stripGuid(tr,old));
   const int pan=surroundPanFX(tr);
