@@ -4401,7 +4401,7 @@ static EncoderSwitch encoderSwitch(MediaTrack* tr,int panel,int strip){
   }
   if(g_stripMode){
     const int fx=stripModuleFX(tr,g_stripPage);
-    if((isShiftHeld()&&isAltHeld())||fx<0)return {"SELECT",true,menu};
+    if((isShiftHeld()&&stripResolved(tr).legacy<0)||fx<0)return {"SELECT",true,menu};
     if(g_stripPage==1&&isShiftHeld()){
       const bool makeup=isAltHeld();
       return {makeup?"AUTO MK":"AUTO REL",compAutoParam(tr,fx,makeup)>=0,compAutoOn(tr,fx,makeup)};
@@ -5536,6 +5536,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
           const COLORREF accent=rackStripColor(slot);
           rect(dc,x+4,sy,w-8,hh,on?accent:recess);
           label(dc,stripTitle(tr,slot),x+7,sy,w-30,hh,font(10),contrastInk(on?accent:recess),false,true);
+          label(dc,"v",right-22,sy,18,hh,font(10),contrastInk(on?accent:recess),true);
           if(on&&stripGR(tr,slot)>=0){
             const int mw=std::max(1,w/2-9),mx=right-5-mw,mh=std::max(1,hh-4);
             LiveGR m{tr,slot,mx,sy+2,mw,mh,false,0,0,0,0,10,recess,rgb(224,189,55),0,0};
@@ -5551,7 +5552,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
               if(radius>=5)drawKnob(dc,cx,body+radius+Y(3),radius,p.norm,on?accent:shade(accent,-35));
               label(dc,stripModel(tr,slot)?p.title:spec.labels[k],bx,body+2*radius+Y(5),half,Y(16),font(10),ink,true);
               paintEQSlider(dc,p,bx,sy+sh-Y(slot==1?40:22),half,Y(18),false,on,font(10),accent);
-              if(slot==1)paintCompAutoSwitch(dc,tr,fx,k!=0,bx,sy+sh-Y(19),half,Y(16),font(9),base,accent);
+              if(slot==1&&!stripModel(tr,slot))paintCompAutoSwitch(dc,tr,fx,k!=0,bx,sy+sh-Y(19),half,Y(16),font(9),base,accent);
             }
           }
         }else if(r==RackSends||r==RackCues){
@@ -6506,7 +6507,7 @@ static void model(){
    int param=sub==1?preParam(tr,fx,"EQ Enabled"):sub==2?preParam(tr,fx,stripSpecs[std::clamp(processingPage,0,4)].enabled):exactPanParam(tr,fx,"pan defeat");
    Binding b=sub==2&&stripModel(tr,processingPage)?moduleBind(tr,processingPage):fxBind(tr,fx,param,2,1,true);
    if(b.kind!=BNone){bindings[690]=b;add(684,75,56,32,"BYP","",690,sub==5?active(b):!active(b));}
-   add(743,75,52,32,"Preset");
+   if(sub==2)add(743,75,52,32,"TYPE","",29100);else add(743,75,52,32,"Preset");
   }
   if(sub==1){add(74,75,140,32,"GAIN / FREQ","",240,processingPage==0);add(217,75,140,32,"TYPE / Q","",241,processingPage==1);}
   if(sub==2){for(int i=0;i<5;++i)add(74+i*114,75,111,32,stripSpecs[i].title,"",240+i,processingPage==i);add(644,75,38,32,"ALT","",245,dynAlt||isAltHeld());}
@@ -6545,7 +6546,7 @@ static void model(){
        if(steps>8)add(681,365,108,27,"Next shapes","",29002);
      }else add(17,365,658,27,"Z SHAPE: native control not exposed   /   Panner API diagnostic","",29001);
    }
-   const int fx=sub==1||sub==7?channelEQFX(tr):channelStripFX(tr);
+   const int fx=sub==1||sub==7?channelEQFX(tr):sub==2?stripModuleFX(tr,std::clamp(processingPage,0,4)):channelStripFX(tr);
    for(int i=0;i<8;++i){
     Param p{"","--",0};Binding b,sw;COLORREF col=rgb(47,119,191);std::string switchLabel="IN";
     if(sub==1){
@@ -8073,7 +8074,7 @@ class ILP2Surface final:public IReaperControlSurface{
       if(g_rackPreviewMode)return;
       if(status==0x90&&m[2]!=0&&g_stripMode){
         auto* tr=trackAt(g_bank+unit*8+strip);
-        if((isShiftHeld()&&isAltHeld())||stripModuleFX(tr,g_stripPage)<0)openStripMenu(unit,strip,g_stripPage);
+        if((isShiftHeld()&&stripResolved(tr).legacy<0)||stripModuleFX(tr,g_stripPage)<0)openStripMenu(unit,strip,g_stripPage);
         else if(g_stripPage==1&&isShiftHeld())toggleCompAuto(tr,stripModuleFX(tr,1),isAltHeld());
         else toggleStrip(tr,g_stripPage);
         redrawNuageRacks();
