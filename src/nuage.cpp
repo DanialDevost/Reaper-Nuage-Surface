@@ -3771,6 +3771,7 @@ static void qStructuralNotice(const char* operation,int done,int skipped){
   const auto message=std::string("Q-Link ")+operation+": "+std::to_string(done)+" applied, "+std::to_string(skipped)+" skipped";
   routeNotice(message.c_str());
 }
+#include "strip_selector.h"
 static void addInsert(MediaTrack* tr,int slot,const std::string& name){
   if(!routeValid(tr))return;
   const auto peers=qStructuralTargets(tr);
@@ -4029,6 +4030,7 @@ static void confirmRouteMenu(){
   MediaTrack* tr=m.track;const int slot=m.slot,rack=m.rack,panel=m.panel,strip=m.strip;
   closeRouteMenu();
   if(rack==PanOutputMenuRack){if(!setPanConfig(tr,surroundPanFX(tr),true,choice.input))routeNotice("Panner output layout unavailable");redrawNuageRacks();return;}
+  if(rack==RackStrip){selectStrip(tr,slot,choice.fxName);return;}
   if(rack==RackVCA){selectVCAGroup(tr,choice.input);redrawNuageRacks();return;}
   if(rack==RackInserts){
     const int fx=insertFX(tr,slot);
@@ -4349,7 +4351,9 @@ static bool beginExtraRack(HWND hwnd,int panel,int px,int py,int width,int heigh
     return true;
   }
   if(rack==RackStrip){
-    const int fx=stripModuleFX(tr,slot);if(fx<0)return true;
+    const int fx=stripModuleFX(tr,slot);
+    if(sub<Y(18)&&(px>=x+w-24||fx<0)){openStripMenu(panel,strip,slot);return true;}
+    if(fx<0)return true;
     if(sub<Y(18)){if(apiUndoBegin&&apiUndoEnd)apiUndoBegin(nullptr);toggleStrip(tr,slot);if(apiUndoBegin&&apiUndoEnd)apiUndoEnd(nullptr,"ReaNuage strip enable",-1);redrawNuageRacks();return true;}
     if(!g_stripMode||slot!=g_stripPage)return true;
     const bool alt=px>=x+w/2;
@@ -4397,6 +4401,7 @@ static EncoderSwitch encoderSwitch(MediaTrack* tr,int panel,int strip){
   }
   if(g_stripMode){
     const int fx=stripModuleFX(tr,g_stripPage);
+    if((isShiftHeld()&&isAltHeld())||fx<0)return {"SELECT",true,menu};
     if(g_stripPage==1&&isShiftHeld()){
       const bool makeup=isAltHeld();
       return {makeup?"AUTO MK":"AUTO REL",compAutoParam(tr,fx,makeup)>=0,compAutoOn(tr,fx,makeup)};
@@ -4436,10 +4441,10 @@ static EncoderSwitch encoderSwitch(MediaTrack* tr,int panel,int strip){
 }
 // Focus assignments are explicitly resolved by name, not generic FX-index
 // arithmetic. All sixteen encoders address one REAPER-selected track.
-enum FocusKind {FocusNone,FocusFX,FocusSend,FocusRoute,FocusInsert,FocusGroup,FocusPan};
+enum FocusKind {FocusNone,FocusFX,FocusSend,FocusRoute,FocusInsert,FocusGroup,FocusPan,FocusModule};
 struct FocusCell {
   FocusKind kind=FocusNone;int fx=-1,param=-1,toggle=-1,slot=-1,rack=-1,steps=0,dir=1;
-  bool pan=false;std::string title,button,fixedValue;
+  bool pan=false;std::string title,button,fixedValue;int minChoice=0;
 };
 // Nuage DYN layout; fixed processor types and actual exported parameters.
 struct DynCellSpec {const char* label=nullptr;const char* param=nullptr;const char* toggle=nullptr;const char* button=nullptr;const char* fixed=nullptr;};
@@ -4455,6 +4460,30 @@ static DynCellSpec dynSpec(int mod,int i,bool alt){
   if(mod==1&&alt&&i==6)return {"ANALYSIS","COMP Analysis"};
   if(mod==1&&alt&&i==7)return {"DRY MIX","COMP DryMix"};
   return dynCells[mod][i];
+}
+static DynCellSpec mappedDynSpec(MediaTrack* tr,int mod,int i,bool alt){
+  if(auto m=stripModel(tr,mod)){
+    if(i==0)return {"MODULE TYPE",nullptr,nullptr,"IN",m->name.c_str()};
+    const auto& e=(alt?m->alt:m->normal)[i];
+    const auto* p=m->param(e.param);const auto* sw=m->param(e.push);
+    if(!p)return {};
+    if(!sw&&p->kind=="toggle")sw=p;
+    return {p->label.c_str(),p->id.c_str(),sw?sw->id.c_str():nullptr,sw?sw->label.c_str():nullptr,nullptr};
+  }
+  if(stripResolved(tr).legacy<0)return i==0?DynCellSpec{"MODULE TYPE",nullptr,nullptr,nullptr,"No Module"}:DynCellSpec{};
+  return dynSpec(mod,i,alt);
+}
+static int dynParam(MediaTrack* tr,int fx,int mod,const char* id){
+  if(!id)return -1;if(auto m=stripModel(tr,mod))return stripParam(tr,fx,m->param(id));
+  return preParam(tr,fx,id);
+}
+static const StripXML::Parameter* dynProfile(MediaTrack* tr,int mod,const char* id){
+  if(auto m=stripModel(tr,mod))return id?m->param(id):nullptr;return nullptr;
+}
+static Param mappedDynRead(MediaTrack* tr,int fx,int mod,const DynCellSpec& d){
+  if(!d.label)return {"","--",0.};
+  if(d.fixed)return {d.label,d.fixed,0.};
+  return inlinePanParam(tr,fx,dynParam(tr,fx,mod,d.param),d.label);
 }
 static Param dynRead(MediaTrack* tr,int fx,const DynCellSpec& d){
   if(!d.label)return {"","--",0.};
@@ -4488,6 +4517,13 @@ static FocusCell focusCell(MediaTrack* tr,int unit,int index){
     return fxCell(title.c_str(),name.c_str(),toggle.c_str(),k==2?3:0);
   }else if(rack==RackStrip){
     const int page=std::clamp(f.page,0,4);
+    if(stripResolved(tr).legacy<0){
+      c.fx=stripModuleFX(tr,page);c.rack=RackStrip;c.slot=page;
+      if(index==0){c.kind=FocusModule;c.title="MODULE TYPE";c.fixedValue=stripTitle(tr,page);c.button="IN";return c;}
+      const auto d=mappedDynSpec(tr,page,index,isAltHeld());if(!d.label)return c;
+      c.kind=FocusFX;c.title=d.label;c.param=dynParam(tr,c.fx,page,d.param);c.toggle=dynParam(tr,c.fx,page,d.toggle);c.button=d.button?d.button:"";
+      if(auto p=dynProfile(tr,page,d.param)){c.steps=p->choices;c.minChoice=p->minChoice;}return c;
+    }
     const auto d=dynSpec(page,index,isAltHeld());
     if(d.label){
       c=fxCell(d.label,d.param,d.toggle);
@@ -4522,6 +4558,7 @@ static FocusCell focusCell(MediaTrack* tr,int unit,int index){
 }
 static Param focusRead(MediaTrack* tr,const FocusCell& c){
   if(c.kind==FocusPan)return panRead(tr,c.fx,c.slot/2,c.slot%2);
+  if(c.kind==FocusModule)return {c.title,c.fixedValue,0.};
   if(c.kind==FocusFX){
     if(!c.fixedValue.empty())return {c.title,c.toggle>=0?c.fixedValue:"--",0.};
     // The current plugin's two mid bands are fixed Bell filters. Display
@@ -4557,6 +4594,7 @@ static EncoderSwitch focusSwitch(MediaTrack* tr,const FocusCell& c,int panel,int
   }
   if(c.kind==FocusPan&&c.slot==2)return {"RESET",c.fx>=0&&apiFXSetConfig,false};
   if(c.kind==FocusPan&&c.slot==3)return {"SELECT",c.fx>=0&&apiFXSetConfig,menu};
+  if(c.kind==FocusModule)return {c.fx<0||isShiftHeld()?"SELECT":"IN",true,c.fx>=0&&stripOn(tr,c.fx,c.slot)};
   if(c.kind==FocusFX||c.kind==FocusPan)return {c.button,c.toggle>=0,c.toggle>=0&&apiFXNormalized&&apiFXNormalized(tr,c.fx,c.toggle)>=.5};
   if(c.kind==FocusSend){
     const int send=nuageRouteSend(tr,logicalRouteSlot(c.rack,c.slot));const bool valid=auxSendValid(tr,send);
@@ -4582,7 +4620,7 @@ struct FlipBinding {
   MediaTrack* track=nullptr;MediaTrack* dest=nullptr;
   int fx=-1,param=-1,slot=-1,steps=0,dir=1;
   bool pan=false,hasGuid=false;GUID guid{};
-  std::string title;
+  std::string title;int minChoice=0;
   bool valid()const{return track&&(param>=0||slot>=0);}
 };
 static FlipBinding flipBinding(int unit,int strip){
@@ -4592,11 +4630,12 @@ static FlipBinding flipBinding(int unit,int strip){
   b.track=tr;
   if(unitFocused(unit)){
     const auto c=focusCell(tr,unit,strip);b.title=c.title;
-    if(c.kind==FocusFX||c.kind==FocusPan){b.fx=c.fx;b.param=c.param;b.steps=c.steps;b.dir=c.dir;}
+    if(c.kind==FocusFX||c.kind==FocusPan){b.fx=c.fx;b.param=c.param;b.steps=c.steps;b.dir=c.dir;b.minChoice=c.minChoice;}
     else if(c.kind==FocusSend){b.slot=logicalRouteSlot(c.rack,c.slot);b.pan=c.pan;}
   }else if(g_stripMode){
     const auto& spec=stripSpecs[g_stripPage];const int k=isAltHeld()?1:0;
     b.fx=stripModuleFX(tr,g_stripPage);b.param=stripInlineParam(tr,b.fx,g_stripPage,k!=0);b.title=stripRead(tr,b.fx,g_stripPage,k!=0).title;
+    if(auto p=stripInlineProfile(tr,g_stripPage,k!=0)){b.steps=p->choices;b.minChoice=p->minChoice;}
   }else if(g_auxMode){
     b.slot=auxSendIndex();b.pan=isAltHeld();b.title=std::string(g_cueMode?"CUE ":"SEND ")+std::to_string(g_auxPage+1)+(b.pan?" PAN":" LVL");
   }else if(g_filterMode){
@@ -4621,7 +4660,7 @@ static FlipBinding flipBinding(int unit,int strip){
   return b;
 }
 static bool sameFlipBinding(const FlipBinding& a,const FlipBinding& b){
-  return a.valid()&&b.valid()&&a.track==b.track&&a.dest==b.dest&&a.fx==b.fx&&a.param==b.param&&a.slot==b.slot&&a.pan==b.pan&&a.steps==b.steps&&a.dir==b.dir&&a.title==b.title&&a.hasGuid==b.hasGuid&&(!a.hasGuid||std::memcmp(&a.guid,&b.guid,sizeof(GUID))==0);
+  return a.valid()&&b.valid()&&a.track==b.track&&a.dest==b.dest&&a.fx==b.fx&&a.param==b.param&&a.slot==b.slot&&a.pan==b.pan&&a.steps==b.steps&&a.minChoice==b.minChoice&&a.dir==b.dir&&a.title==b.title&&a.hasGuid==b.hasGuid&&(!a.hasGuid||std::memcmp(&a.guid,&b.guid,sizeof(GUID))==0);
 }
 static double flipNorm(const FlipBinding& b){
   if(!b.valid())return 0.;
@@ -4637,7 +4676,7 @@ static void setFlipNorm(const FlipBinding& b,double n){
   n=clamp01(n);
   if(b.param>=0){
     if(b.dir<0)n=1.-n;
-    if(b.steps>1)n=std::round(n*(b.steps-1))/(b.steps-1);
+    if(b.steps>1)n=std::clamp((int)std::lround(n*(b.steps-1)),b.minChoice,b.steps-1)/(double)(b.steps-1);
     qFXWrite(b.track,b.fx,b.param,n,b.steps==2);
   }else sendSetNormalized(b.track,b.slot,b.pan,n);
 }
@@ -4645,9 +4684,10 @@ static void turnFocus(int panel,int strip,int ticks){
   MediaTrack* tr=unitFocusTrack(panel);if(!routeValid(tr))return;
   const auto c=focusCell(tr,panel,strip);
   if(c.kind==FocusPan){if(c.slot==3){openPanOutputMenu(panel,strip);if(g_routeMenu.open)moveRouteMenu(ticks);}else stepPanParameter(tr,c.fx,c.slot/2,c.slot%2,ticks);}
+  else if(c.kind==FocusModule){openStripMenu(panel,strip,c.slot);if(g_routeMenu.open)moveRouteMenu(ticks);}
   else if(c.kind==FocusFX&&c.param>=0&&apiFXNormalized&&apiFXSetNormalized){
     double v=clamp01(apiFXNormalized(tr,c.fx,c.param));
-    if(c.steps>1)v=std::clamp((int)std::lround(v*(c.steps-1))+ticks*c.dir,0,c.steps-1)/(double)(c.steps-1);
+    if(c.steps>1)v=std::clamp((int)std::lround(v*(c.steps-1))+ticks*c.dir,c.minChoice,c.steps-1)/(double)(c.steps-1);
     else v=clamp01(v+ticks*c.dir*(isShiftHeld()?.001:.005));
     qFXWrite(tr,c.fx,c.param,v);
   }else if(c.kind==FocusSend){
@@ -4668,6 +4708,7 @@ static void pressFocus(int panel,int strip){
   }else if(c.kind==FocusPan&&c.slot==2)resetPanInputs(tr,c.fx);
   else if(c.kind==FocusPan&&c.slot==3)openPanOutputMenu(panel,strip);
   else if(c.kind==FocusPan&&c.slot==17)stepPanParameter(tr,c.fx,8,1,1);
+  else if(c.kind==FocusModule){if(c.fx<0||isShiftHeld())openStripMenu(panel,strip,c.slot);else toggleStrip(tr,c.slot);}
   else if((c.kind==FocusFX||c.kind==FocusPan)&&c.toggle>=0&&apiFXNormalized&&apiFXSetNormalized)
     qFXWrite(tr,c.fx,c.toggle,apiFXNormalized(tr,c.fx,c.toggle)>=.5?0.:1.,true);
   else if(c.kind==FocusSend){
@@ -8031,7 +8072,8 @@ class ILP2Surface final:public IReaperControlSurface{
       if(g_rackPreviewMode)return;
       if(status==0x90&&m[2]!=0&&g_stripMode){
         auto* tr=trackAt(g_bank+unit*8+strip);
-        if(g_stripPage==1&&isShiftHeld())toggleCompAuto(tr,stripModuleFX(tr,1),isAltHeld());
+        if((isShiftHeld()&&isAltHeld())||stripModuleFX(tr,g_stripPage)<0)openStripMenu(unit,strip,g_stripPage);
+        else if(g_stripPage==1&&isShiftHeld())toggleCompAuto(tr,stripModuleFX(tr,1),isAltHeld());
         else toggleStrip(tr,g_stripPage);
         redrawNuageRacks();
       }else if(status==0x90&&m[2]!=0&&g_auxMode){
