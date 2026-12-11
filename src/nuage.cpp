@@ -18,6 +18,7 @@
 #include <cctype>
 #include <vector>
 #include <map>
+#include "strip_xml.h"
 #include "reaper_plugin.h"
 
 static reaper_plugin_info_t* g_host = nullptr;
@@ -1189,6 +1190,13 @@ static void readMidiSettings(){
 
 static int channelStripFX(MediaTrack* tr);
 static int channelEQFX(MediaTrack* tr);
+static int stripModuleFX(MediaTrack*,int);
+static int stripModuleRole(MediaTrack*,int);
+static void reloadStripMaps(bool);
+static int g_stripReloadCommand=0;
+static gaccel_register_t g_stripReloadAccel{};
+static bool g_stripReloadRegistered=false;
+static const char* (*apiResourcePath)()=nullptr;
 static int surroundPanFX(MediaTrack* tr);
 static bool g_surfaceSelectionBusy=false;
 static COLORREF themeColor(const char* key,COLORREF fallback);
@@ -1300,6 +1308,7 @@ static std::vector<std::pair<TrackEnvelope*,int>> collect(){
    auto* e=fxEnv(tr,fx,p,false);if(!e)continue;
    int c=6;if(fx==pan)c=1;else if(fx==strip||fx==eq){char name[256]{};apiFXName(tr,fx,p,name,sizeof(name));std::string n=name;
     c=(n.rfind("Low ",0)==0||n.rfind("Low Mid ",0)==0||n.rfind("High Mid ",0)==0||n.rfind("High ",0)==0||n.rfind("EQ ",0)==0)?3:4;}
+   if(c==6&&stripModuleRole(tr,fx)>=0)c=4;
    categories[e]=c;
   }
   for(int k=0;k<envCount(tr);++k){auto* e=envAt(tr,k);if(!e)continue;auto it=categories.find(e);
@@ -1763,6 +1772,7 @@ static void shutdown(){close();for(auto& a:actions)if(a.registered){g_host->Regi
 }
 static bool stationaryCommandHook(int command,int){
   AutomationPanel::observeStopCommand(command);
+  if(g_stripReloadCommand&&command==g_stripReloadCommand){reloadStripMaps(true);return true;}
   if(AutomationPanel::command(command))return true;
   for(int i=0;i<5;++i)if(g_qActions[i].registered&&g_qActions[i].cmd==command){qLinkAction(i);return true;}
   if(!g_wheelInternal)finishWheelUndo();
@@ -1801,6 +1811,8 @@ static void unregisterStationaryAction(){
   for(auto& a:g_qActions){if(a.registered)g_host->Register("-gaccel",&a.accel);a.registered=false;}
   finishWheelUndo();finishWheelRange();
   if(g_stationaryToggleHook)g_host->Register("-toggleaction",(void*)stationaryToggleHook);
+  if(g_stripReloadRegistered)g_host->Register("-gaccel",&g_stripReloadAccel);
+  g_stripReloadRegistered=false;g_stripReloadCommand=0;
   if(g_stationaryHook)g_host->Register("-hookcommand",(void*)stationaryCommandHook);
   if(g_stationaryAccel)g_host->Register("-gaccel",&g_stationaryRegistration);
   for(auto& a:g_wheelActions){
@@ -1820,6 +1832,8 @@ static void registerStationaryAction(){
   g_stationaryHook=g_host->Register("hookcommand",(void*)stationaryCommandHook)!=0;
   g_stationaryToggleHook=g_host->Register("toggleaction",(void*)stationaryToggleHook)!=0;
   if(!g_stationaryAccel||!g_stationaryHook||!g_stationaryToggleHook){unregisterStationaryAction();return;}
+  g_stripReloadCommand=g_host->Register("command_id",(void*)"REANUAGE_RELOAD_MODULE_MAPS");
+  if(g_stripReloadCommand){g_stripReloadAccel.accel.cmd=(WORD)g_stripReloadCommand;g_stripReloadAccel.desc="ReaNuage: Reload Module Maps";g_stripReloadRegistered=g_host->Register("gaccel",&g_stripReloadAccel)!=0;}
   for(auto& a:g_qActions){a.cmd=g_host->Register("command_id",(void*)a.id);if(a.cmd){a.accel.accel.cmd=(WORD)a.cmd;a.accel.desc=a.name;a.registered=g_host->Register("gaccel",&a.accel)!=0;}}
   for(auto& a:g_wheelActions){
     a.command=g_host->Register("command_id",(void*)a.id);
@@ -3176,11 +3190,15 @@ static const StripSpec stripSpecs[]={
 static COLORREF stripColor(){return rgb(191,95,47);}
 // Use the N8 pre-send blue for all ordinary sends; keep cue colours distinct.
 static COLORREF sendColor(bool cue,bool pre){return cue?(pre?rgb(47,191,95):rgb(47,191,167)):rgb(47,119,191);}
+#include "strip_runtime.h"
 static bool stripOn(MediaTrack* tr,int fx,int page){
+  fx=stripModuleFX(tr,page);if(stripModel(tr,page))return fx>=0&&apiFXGetEnabled&&apiFXGetEnabled(tr,fx);
   int p=preParam(tr,fx,stripSpecs[page].enabled);
   return p>=0&&apiFXNormalized&&apiFXNormalized(tr,fx,p)>=.5;
 }
 static Param stripRead(MediaTrack* tr,int fx,int page,bool alt){
+  fx=stripModuleFX(tr,page);
+  if(auto m=stripModel(tr,page)){const auto* p=m->param(m->in[alt?1:0]);return inlinePanParam(tr,fx,stripParam(tr,fx,p),p?p->label.c_str():"");}
   const auto& sp=stripSpecs[page];const int k=alt?1:0;
   const int p=preParam(tr,fx,sp.names[k]);
   const std::string title=std::string(sp.title)+" "+sp.labels[k];
@@ -3193,7 +3211,7 @@ static Param stripRead(MediaTrack* tr,int fx,int page,bool alt){
 // Names exported by both Channel Strip VST3 variants. Older builds
 // have no corresponding parameter; never guess an index.
 static const char* compAutoName(bool makeup){return makeup?"Comp Auto Makeup":"Comp Auto Release";}
-static int compAutoParam(MediaTrack* tr,int fx,bool makeup){return preParam(tr,fx,compAutoName(makeup));}
+static int compAutoParam(MediaTrack* tr,int fx,bool makeup){if(auto m=stripModel(tr,1)){for(auto& p:m->params)if(p.second.name==(makeup?"Auto Make Up Gain":"Auto Release"))return stripParam(tr,fx,&p.second);return -1;}return preParam(tr,fx,compAutoName(makeup));}
 static bool compAutoOn(MediaTrack* tr,int fx,bool makeup){
   const int p=compAutoParam(tr,fx,makeup);return p>=0&&apiFXNormalized&&apiFXNormalized(tr,fx,p)>=.5;
 }
@@ -3201,13 +3219,14 @@ static void toggleCompAuto(MediaTrack* tr,int fx,bool makeup){
   const int p=compAutoParam(tr,fx,makeup);
   if(p>=0&&apiFXNormalized&&apiFXSetNormalized)qFXWrite(tr,fx,p,compAutoOn(tr,fx,makeup)?0.:1.,true);
 }
-static Param getInlineStrip(MediaTrack* tr){return stripRead(tr,channelStripFX(tr),g_stripPage,isAltHeld());}
+static Param getInlineStrip(MediaTrack* tr){return stripRead(tr,stripModuleFX(tr,g_stripPage),g_stripPage,isAltHeld());}
 static void changeInlineStrip(MediaTrack* tr,int ticks){
-  const int fx=channelStripFX(tr),p=preParam(tr,fx,stripSpecs[g_stripPage].names[isAltHeld()?1:0]);
-  if(p>=0&&apiFXNormalized&&apiFXSetNormalized)qFXWrite(tr,fx,p,clamp01(apiFXNormalized(tr,fx,p)+ticks*.005));
+  const int fx=stripModuleFX(tr,g_stripPage),p=stripInlineParam(tr,fx,g_stripPage,isAltHeld());
+  if(p>=0&&apiFXNormalized&&apiFXSetNormalized)qFXWrite(tr,fx,p,stripStep(apiFXNormalized(tr,fx,p),ticks,stripInlineProfile(tr,g_stripPage,isAltHeld())));
 }
 static void toggleStrip(MediaTrack* tr,int page){
-  const int fx=channelStripFX(tr),p=preParam(tr,fx,stripSpecs[page].enabled);
+  const int fx=stripModuleFX(tr,page);if(stripModel(tr,page)){if(apiFXGetEnabled)qFXEnable(tr,fx,!apiFXGetEnabled(tr,fx));return;}
+  const int p=preParam(tr,fx,stripSpecs[page].enabled);
   if(p>=0&&apiFXNormalized&&apiFXSetNormalized)qFXWrite(tr,fx,p,stripOn(tr,fx,page)?0.:1.,true);
 }
 // Nuage v0.1: theme-driven GDI renderer, no external artwork.
@@ -3635,7 +3654,7 @@ static void openInsertMenu(int panel,int strip,int slot,bool replace=false){
   g_routeMenu=std::move(m);redrawNuageRacks();
 }
 static bool insertProtected(MediaTrack* tr,int fx){
-  return fx>=0&&(fx==channelStripFX(tr)||fx==channelEQFX(tr)||fx==surroundPanFX(tr));
+  return fx>=0&&(fx==channelStripFX(tr)||fx==channelEQFX(tr)||stripModuleRole(tr,fx)>=0||fx==surroundPanFX(tr));
 }
 static bool addInsertOne(MediaTrack* tr,int slot,const std::string& name){
   if(!routeValid(tr)||!apiFXCount||!apiFXAdd||!apiFXDelete||name.empty()||insertFX(tr,slot)>=0)return false;
@@ -3666,7 +3685,8 @@ static bool qExcludedFX(MediaTrack* tr,int fx){
 }
 static int qMatchingFX(MediaTrack* source,int fx,MediaTrack* target,const std::string& identity){
   if(identity.empty()||!routeValid(target))return -1;
-  const int peer=fx==channelStripFX(source)?channelStripFX(target):fx==channelEQFX(source)?channelEQFX(target):insertFX(target,insertSlot(source,fx));
+  const int role=stripModuleRole(source,fx);
+  const int peer=role>=0?stripModuleFX(target,role):fx==channelStripFX(source)?channelStripFX(target):fx==channelEQFX(source)?channelEQFX(target):insertFX(target,insertSlot(source,fx));
   return peer>=0&&!qExcludedFX(target,peer)&&insertIdentity(target,peer)==identity?peer:-1;
 }
 static int qMatchingParam(MediaTrack* tr,int fx,const PluginEdit::Slot& slot){
@@ -4253,7 +4273,7 @@ static bool eqDragValid(){
   if(!g_eqDrag.hwnd||g_openRack!=g_eqDrag.rack||!routeValid(g_eqDrag.track))return false;
   if(trackAt(g_bank+g_eqDrag.panel*8+g_eqDrag.strip)!=g_eqDrag.track)return false;
   if(g_eqDrag.rack==RackEQ)return channelEQFX(g_eqDrag.track)==g_eqDrag.fx;
-  if(g_eqDrag.rack==RackStrip)return channelStripFX(g_eqDrag.track)==g_eqDrag.fx;
+  if(g_eqDrag.rack==RackStrip)return stripModuleFX(g_eqDrag.track,g_eqDrag.band)==g_eqDrag.fx;
   const int send=nuageRouteSend(g_eqDrag.track,logicalRouteSlot(g_eqDrag.rack,g_eqDrag.band));
   return g_eqDrag.dest&&nuageSendDest(g_eqDrag.track,send)==g_eqDrag.dest;
 }
@@ -4287,7 +4307,7 @@ static bool beginEQSlider(HWND hwnd,int panel,int px,int py,int width,int height
 static void updateEQDrag(int px){
   if(!eqDragValid()){finishEQDrag();return;}
   const bool sendMode=g_eqDrag.rack==RackSends||g_eqDrag.rack==RackCues;
-  const int p=sendMode?-1:g_eqDrag.rack==RackStrip?preParam(g_eqDrag.track,g_eqDrag.fx,stripSpecs[g_eqDrag.band].names[g_eqDrag.freq?1:0]):nuageEQParam(g_eqDrag.track,g_eqDrag.fx,g_eqDrag.band,g_eqDrag.q?"Q":g_eqDrag.freq?"Frequency":"Gain");
+  const int p=sendMode?-1:g_eqDrag.rack==RackStrip?stripInlineParam(g_eqDrag.track,g_eqDrag.fx,g_eqDrag.band,g_eqDrag.freq):nuageEQParam(g_eqDrag.track,g_eqDrag.fx,g_eqDrag.band,g_eqDrag.q?"Q":g_eqDrag.freq?"Frequency":"Gain");
   if(!sendMode&&p<0){finishEQDrag();return;}
   if(px==g_eqDrag.x&&!g_eqDrag.undo)return;
   if(!g_eqDrag.undo&&apiUndoBegin&&apiUndoEnd){apiUndoBegin(nullptr);g_eqDrag.undo=true;}
@@ -4329,7 +4349,7 @@ static bool beginExtraRack(HWND hwnd,int panel,int px,int py,int width,int heigh
     return true;
   }
   if(rack==RackStrip){
-    const int fx=channelStripFX(tr);if(fx<0)return true;
+    const int fx=stripModuleFX(tr,slot);if(fx<0)return true;
     if(sub<Y(18)){if(apiUndoBegin&&apiUndoEnd)apiUndoBegin(nullptr);toggleStrip(tr,slot);if(apiUndoBegin&&apiUndoEnd)apiUndoEnd(nullptr,"ReaNuage strip enable",-1);redrawNuageRacks();return true;}
     if(!g_stripMode||slot!=g_stripPage)return true;
     const bool alt=px>=x+w/2;
@@ -4341,7 +4361,7 @@ static bool beginExtraRack(HWND hwnd,int panel,int px,int py,int width,int heigh
         toggleCompAuto(tr,fx,alt);redrawNuageRacks();return true;
       }
     }
-    const int p=preParam(tr,fx,stripSpecs[slot].names[alt?1:0]);if(p<0||!apiFXNormalized||!apiFXSetNormalized)return true;
+    const int p=stripInlineParam(tr,fx,slot,alt);if(p<0||!apiFXNormalized||!apiFXSetNormalized)return true;
     finishEQDrag();g_eqDrag={hwnd,tr,panel,strip,fx,slot,px,alt,false,clamp01(apiFXNormalized(tr,fx,p)),rack,nullptr};
     SetCapture(hwnd);return true;
   }
@@ -4376,12 +4396,12 @@ static EncoderSwitch encoderSwitch(MediaTrack* tr,int panel,int strip){
     return {"ON",apiFXGetEnabled!=nullptr,apiFXGetEnabled&&apiFXGetEnabled(tr,fx)};
   }
   if(g_stripMode){
-    const int fx=channelStripFX(tr);
+    const int fx=stripModuleFX(tr,g_stripPage);
     if(g_stripPage==1&&isShiftHeld()){
       const bool makeup=isAltHeld();
       return {makeup?"AUTO MK":"AUTO REL",compAutoParam(tr,fx,makeup)>=0,compAutoOn(tr,fx,makeup)};
     }
-    return {"IN",preParam(tr,fx,stripSpecs[g_stripPage].enabled)>=0,stripOn(tr,fx,g_stripPage)};
+    return {"IN",stripAvailable(tr,fx,g_stripPage),stripOn(tr,fx,g_stripPage)};
   }
   if(g_auxMode){
     const int send=nuageRouteSend(tr,auxSendIndex());
@@ -4576,7 +4596,7 @@ static FlipBinding flipBinding(int unit,int strip){
     else if(c.kind==FocusSend){b.slot=logicalRouteSlot(c.rack,c.slot);b.pan=c.pan;}
   }else if(g_stripMode){
     const auto& spec=stripSpecs[g_stripPage];const int k=isAltHeld()?1:0;
-    b.fx=channelStripFX(tr);b.param=preParam(tr,b.fx,spec.names[k]);b.title=std::string(spec.title)+" "+spec.labels[k];
+    b.fx=stripModuleFX(tr,g_stripPage);b.param=stripInlineParam(tr,b.fx,g_stripPage,k!=0);b.title=stripRead(tr,b.fx,g_stripPage,k!=0).title;
   }else if(g_auxMode){
     b.slot=auxSendIndex();b.pan=isAltHeld();b.title=std::string(g_cueMode?"CUE ":"SEND ")+std::to_string(g_auxPage+1)+(b.pan?" PAN":" LVL");
   }else if(g_filterMode){
@@ -8011,7 +8031,7 @@ class ILP2Surface final:public IReaperControlSurface{
       if(g_rackPreviewMode)return;
       if(status==0x90&&m[2]!=0&&g_stripMode){
         auto* tr=trackAt(g_bank+unit*8+strip);
-        if(g_stripPage==1&&isShiftHeld())toggleCompAuto(tr,channelStripFX(tr),isAltHeld());
+        if(g_stripPage==1&&isShiftHeld())toggleCompAuto(tr,stripModuleFX(tr,1),isAltHeld());
         else toggleStrip(tr,g_stripPage);
         redrawNuageRacks();
       }else if(status==0x90&&m[2]!=0&&g_auxMode){
@@ -8491,6 +8511,9 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
   apiFXAdd=(decltype(apiFXAdd))load("TrackFX_AddByName");
   apiFXDelete=(decltype(apiFXDelete))load("TrackFX_Delete");
   apiFXNamedConfig=(TrackFX_GetNamedConfigParm_t)load("TrackFX_GetNamedConfigParm");
+  apiResourcePath=(decltype(apiResourcePath))load("GetResourcePath");
+  stripGetIdent=(decltype(stripGetIdent))load("TrackFX_GetParamIdent");
+  stripConsole=(decltype(stripConsole))load("ShowConsoleMsg");
   apiFXIOSize=(TrackFX_GetIOSize_t)load("TrackFX_GetIOSize");
   apiSetTrackSelected=(SetTrackSelected_t)load("SetTrackSelected");
   apiFXGUID=(GUID*(*)(MediaTrack*,int))load("TrackFX_GetFXGUID");
@@ -8512,6 +8535,7 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
   apiFXFormatted=nativeFXFormatted?effectiveFXFormatted:nullptr;
   if(!apiCountTracks||!apiGetTrack||!apiGetVal||!apiGetTrackName) return 0;
   if(!rec->Register("csurf",&g_registration))return 0;
+  reloadStripMaps(false);
   registerStationaryAction();
   AutomationPanel::init();
   SoftKeyNative::init();
