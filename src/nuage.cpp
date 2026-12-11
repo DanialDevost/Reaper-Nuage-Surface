@@ -3198,7 +3198,7 @@ static bool stripOn(MediaTrack* tr,int fx,int page){
 }
 static Param stripRead(MediaTrack* tr,int fx,int page,bool alt){
   fx=stripModuleFX(tr,page);
-  if(auto m=stripModel(tr,page)){const auto* p=m->param(m->in[alt?1:0]);return inlinePanParam(tr,fx,stripParam(tr,fx,p),p?p->label.c_str():"");}
+  if(auto m=stripModel(tr,page)){const auto* p=m->param(m->in[alt?1:0]);return stripMappedRead(tr,fx,p);}
   const auto& sp=stripSpecs[page];const int k=alt?1:0;
   const int p=preParam(tr,fx,sp.names[k]);
   const std::string title=std::string(sp.title)+" "+sp.labels[k];
@@ -4362,7 +4362,9 @@ static bool beginExtraRack(HWND hwnd,int panel,int px,int py,int width,int heigh
       const int rowTop=top+rackRowTop(rack,slot),pitch=rackRowHeight(rack,slot);
       const int bottom=Y(rowTop+pitch-2);
       if(py>=bottom-Y(19)&&py<bottom-Y(3)){
-        toggleCompAuto(tr,fx,alt);redrawNuageRacks();return true;
+        if(auto sw=stripInlineSwitch(tr,slot,alt)){int p=stripParam(tr,fx,sw);if(p>=0&&apiFXNormalized)qFXWrite(tr,fx,p,apiFXNormalized(tr,fx,p)<.5?1.:0.,true);}
+        else if(!stripModel(tr,slot))toggleCompAuto(tr,fx,alt);
+        redrawNuageRacks();return true;
       }
     }
     const int p=stripInlineParam(tr,fx,slot,alt);if(p<0||!apiFXNormalized||!apiFXSetNormalized)return true;
@@ -4464,7 +4466,8 @@ static DynCellSpec dynSpec(int mod,int i,bool alt){
 static DynCellSpec mappedDynSpec(MediaTrack* tr,int mod,int i,bool alt){
   if(auto m=stripModel(tr,mod)){
     if(i==0)return {"MODULE TYPE",nullptr,nullptr,"IN",m->name.c_str()};
-    const auto& e=(alt?m->alt:m->normal)[i];
+    bool altMapped=false;for(auto& e:m->alt)if(!e.param.empty())altMapped=true;
+    const auto& e=(alt&&altMapped?m->alt:m->normal)[i];
     const auto* p=m->param(e.param);const auto* sw=m->param(e.push);
     if(!p)return {};
     if(!sw&&p->kind=="toggle")sw=p;
@@ -4483,7 +4486,7 @@ static const StripXML::Parameter* dynProfile(MediaTrack* tr,int mod,const char* 
 static Param mappedDynRead(MediaTrack* tr,int fx,int mod,const DynCellSpec& d){
   if(!d.label)return {"","--",0.};
   if(d.fixed)return {d.label,d.fixed,0.};
-  return inlinePanParam(tr,fx,dynParam(tr,fx,mod,d.param),d.label);
+  return stripMappedRead(tr,fx,dynProfile(tr,mod,d.param));
 }
 static Param dynRead(MediaTrack* tr,int fx,const DynCellSpec& d){
   if(!d.label)return {"","--",0.};
@@ -4951,7 +4954,7 @@ static void paintFocusDynamicsKnobs(HDC dc,MediaTrack* tr,int panel,int x,int y,
       if(d.param&&p.value!="--")rect(dc,bx+1,cy+th,std::max(0,(int)std::lround((bw-2)*p.norm)),th,mixColor(base,accent,on?.75:.35));
       label(dc,p.value,bx+1,cy+th,bw-2,th,fs,ink,true);
       if(d.toggle){
-        const int sw=dynParam(tr,fx,m,d.toggle);const bool enabled=sw>=0&&apiFXNormalized&&apiFXNormalized(tr,fx,sw)>=.5;
+        const int sw=dynParam(tr,fx,m,d.toggle);const bool enabled=j==0&&stripModel(tr,m)?on:sw>=0&&apiFXNormalized&&apiFXNormalized(tr,fx,sw)>=.5;
         const COLORREF lamp=enabled?(j==0?rgb(60,202,53):rgb(226,162,39)):shade(base,-18);
         rect(dc,bx+1,cy+2*th,bw-2,std::max(1,rowH-2*th-1),lamp);
         label(dc,d.button?d.button:"IN",bx+1,cy+2*th,bw-2,std::max(1,rowH-2*th-1),fs,sw>=0?contrastInk(lamp):shade(ink,-85),true,true);
@@ -5535,7 +5538,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
           const int hh=std::min(sh,std::max(1,Y(18)));
           const COLORREF accent=rackStripColor(slot);
           rect(dc,x+4,sy,w-8,hh,on?accent:recess);
-          label(dc,stripTitle(tr,slot),x+7,sy,w-30,hh,font(10),contrastInk(on?accent:recess),false,true);
+          label(dc,stripTitle(tr,slot),x+7,sy,stripGR(tr,slot)>=0?w*2/3-10:w-30,hh,font(10),contrastInk(on?accent:recess),false,true);
           label(dc,"v",right-22,sy,18,hh,font(10),contrastInk(on?accent:recess),true);
           if(on&&stripGR(tr,slot)>=0){
             const int mw=std::max(1,w/2-9),mx=right-5-mw,mh=std::max(1,hh-4);
@@ -5548,10 +5551,12 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
             for(int k=0;k<2;++k){
               const auto p=stripRead(tr,fx,slot,k!=0);
               const int bx=x+4+k*(half+2),cx=bx+half/2;
-              const int radius=std::min({Y(slot==1?12:19),half/2-3,bh/4});
+              const bool hasSwitch=slot==1||stripInlineSwitch(tr,slot,k!=0);
+               const int radius=std::min({Y(hasSwitch?12:19),half/2-3,bh/4});
               if(radius>=5)drawKnob(dc,cx,body+radius+Y(3),radius,p.norm,on?accent:shade(accent,-35));
               label(dc,stripModel(tr,slot)?p.title:spec.labels[k],bx,body+2*radius+Y(5),half,Y(16),font(10),ink,true);
-              paintEQSlider(dc,p,bx,sy+sh-Y(slot==1?40:22),half,Y(18),false,on,font(10),accent);
+              paintEQSlider(dc,p,bx,sy+sh-Y(hasSwitch?40:22),half,Y(18),false,on,font(10),accent);
+               if(auto sw=stripInlineSwitch(tr,slot,k!=0)){int param=stripParam(tr,fx,sw);bool enabled=param>=0&&apiFXNormalized&&apiFXNormalized(tr,fx,param)>=.5;rect(dc,bx,sy+sh-Y(19),half,Y(16),enabled?accent:recess);label(dc,sw->label,bx,sy+sh-Y(19),half,Y(16),font(9),ink,true);}
               if(slot==1&&!stripModel(tr,slot))paintCompAutoSwitch(dc,tr,fx,k!=0,bx,sy+sh-Y(19),half,Y(16),font(9),base,accent);
             }
           }
@@ -8557,6 +8562,7 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
   apiFXNamedConfig=(TrackFX_GetNamedConfigParm_t)load("TrackFX_GetNamedConfigParm");
   apiResourcePath=(decltype(apiResourcePath))load("GetResourcePath");
   stripGetIdent=(decltype(stripGetIdent))load("TrackFX_GetParamIdent");
+  stripFromIdent=(decltype(stripFromIdent))load("TrackFX_GetParamFromIdent");
   stripConsole=(decltype(stripConsole))load("ShowConsoleMsg");
   apiFXIOSize=(TrackFX_GetIOSize_t)load("TrackFX_GetIOSize");
   apiSetTrackSelected=(SetTrackSelected_t)load("SetTrackSelected");
