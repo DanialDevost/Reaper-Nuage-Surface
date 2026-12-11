@@ -7,17 +7,17 @@
 <ChannelStrip version="1">
   <Module id="reagate" role="GATE" name="Noise Gate" originalName="VST: ReaGate (Cockos)" identitySuffix="reagate.dll&lt;1919248244">
     <Parameters>
-      <Parameter id="0:_Threshold" name="Threshold" label="THRESHOLD" kind="continuous" color="threshold"/>
-      <Parameter id="2:_Release" name="Release" label="RELEASE" kind="continuous" color="threshold"/>
-      <Parameter id="1:_Attack" name="Attack" label="ATTACK" kind="continuous" color="drive"/>
-      <Parameter id="9:_Dry" name="Dry" label="DRY" kind="continuous" color="neutral"/>
-      <Parameter id="6:_Hipass" name="Hipass" label="HPF" kind="continuous" color="filter"/>
-      <Parameter id="5:_Lowpass" name="Lowpass" label="LPF" kind="continuous" color="filter"/>
-      <Parameter id="4:_Hold" name="Hold" label="HOLD" kind="continuous" color="neutral"/>
-      <Parameter id="12:_Hysteresis" name="Hysteresis" label="HYST" kind="continuous" color="neutral"/>
-      <Parameter id="14:_RMS_size" name="RMS size" label="RMS" kind="continuous" color="neutral"/>
-      <Parameter id="3:_Pre_open" name="Pre-open" label="PRE-OPEN" kind="continuous" color="neutral"/>
-      <Parameter id="10:_Wet" name="Wet" label="WET" kind="continuous" color="neutral"/>
+      <Parameter id="0:_Threshold" name="Threshold" label="THRESHOLD" kind="continuous" color="threshold" curve="amplitude_db" step="0.5" fineStep="0.1" floor="-80"/>
+      <Parameter id="2:_Release" name="Release" label="RELEASE" kind="continuous" color="threshold" curve="logarithmic" range="5000" offset="30" step="0.005" fineStep="0.001"/>
+      <Parameter id="1:_Attack" name="Attack" label="ATTACK" kind="continuous" color="drive" curve="logarithmic" range="500" offset="10" step="0.005" fineStep="0.001"/>
+      <Parameter id="9:_Dry" name="Dry" label="DRY" kind="continuous" color="neutral" curve="amplitude_db" step="0.5" fineStep="0.1" floor="-80"/>
+      <Parameter id="6:_Hipass" name="Hipass" label="HPF" kind="continuous" color="filter" curve="logarithmic" range="20000" offset="20" step="0.005" fineStep="0.001"/>
+      <Parameter id="5:_Lowpass" name="Lowpass" label="LPF" kind="continuous" color="filter" curve="logarithmic" range="20000" offset="20" step="0.005" fineStep="0.001"/>
+      <Parameter id="4:_Hold" name="Hold" label="HOLD" kind="continuous" color="neutral" curve="logarithmic" range="1000" offset="15" step="0.005" fineStep="0.001"/>
+      <Parameter id="12:_Hysteresis" name="Hysteresis" label="HYST" kind="continuous" color="neutral" curve="amplitude_db" step="0.5" fineStep="0.1" floor="-80"/>
+      <Parameter id="14:_RMS_size" name="RMS size" label="RMS" kind="continuous" color="neutral" curve="logarithmic" range="1000" offset="15" step="0.005" fineStep="0.001"/>
+      <Parameter id="3:_Pre_open" name="Pre-open" label="PRE-OPEN" kind="continuous" color="neutral" curve="logarithmic" range="250" offset="10" step="0.005" fineStep="0.001"/>
+      <Parameter id="10:_Wet" name="Wet" label="WET" kind="continuous" color="neutral" curve="amplitude_db" step="0.5" fineStep="0.1" floor="-80"/>
       <Parameter id="13:_Preview_Filter" name="Preview Filter" label="FILTER PREVIEW" kind="toggle" choices="2" color="neutral"/>
     </Parameters>
     <Meter source="unavailable"/>
@@ -55,19 +55,19 @@
 
   <Module id="reacomp" role="COMP" name="Standard Comp" originalName="VST: ReaComp (Cockos)" identitySuffix="reacomp.dll&lt;1919247213">
     <Parameters>
-      <Parameter id="0:_Threshold" name="Threshold" label="THRESHOLD" kind="continuous" color="threshold"/>
-      <Parameter id="1:_Ratio" name="Ratio" label="RATIO" kind="continuous" color="neutral"/>
-      <Parameter id="2:_Attack" name="Attack" label="ATTACK" kind="continuous" color="drive"/>
-      <Parameter id="3:_Release" name="Release" label="RELEASE" kind="continuous" color="threshold"/>
-      <Parameter id="11:_Wet" name="Wet" label="MAKEUP" kind="continuous" color="neutral"/>
+      <Parameter id="0:_Threshold" name="Threshold" label="THRESHOLD" kind="continuous" color="threshold" curve="amplitude_db" step="0.5" fineStep="0.1" floor="-80"/>
+      <Parameter id="1:_Ratio" name="Ratio" label="RATIO" kind="continuous" color="neutral" curve="ratio" range="99" finiteMax="0.98" step="0.005" fineStep="0.001"/>
+      <Parameter id="2:_Attack" name="Attack" label="ATTACK" kind="continuous" color="drive" curve="logarithmic" range="500" offset="0.5" step="0.005" fineStep="0.001"/>
+      <Parameter id="3:_Release" name="Release" label="RELEASE" kind="continuous" color="threshold" curve="logarithmic" range="5000" offset="30" step="0.005" fineStep="0.001"/>
+      <Parameter id="11:_Wet" name="Wet" label="MAKEUP" kind="continuous" color="neutral" curve="amplitude_db" step="0.5" fineStep="0.1" floor="-80"/>
       <Parameter id="14:_Knee" name="Knee" label="KNEE" kind="continuous" color="neutral"/>
-      <Parameter id="13:_RMS_size" name="RMS size" label="RMS" kind="continuous" color="neutral"/>
+      <Parameter id="13:_RMS_size" name="RMS size" label="RMS" kind="continuous" color="neutral" curve="logarithmic" range="1000" offset="1" step="0.005" fineStep="0.001"/>
       <Parameter id="16:_Auto_Release" name="Auto Release" label="AUTO RELEASE" kind="toggle" choices="2" color="threshold"/>
       <Parameter id="15:_Auto_Make_Up_Gain" name="Auto Make Up Gain" label="AUTO MAKEUP" kind="toggle" choices="2" color="neutral"/>
-      <Parameter id="7:_Hipass" name="Hipass" label="HPF" kind="continuous" color="filter"/>
-      <Parameter id="6:_Lowpass" name="Lowpass" label="LPF" kind="continuous" color="filter"/>
-      <Parameter id="10:_Dry" name="Dry" label="DRY" kind="continuous" color="neutral"/>
-      <Parameter id="4:_Pre_comp" name="Pre-comp" label="PRE-COMP" kind="continuous" color="neutral"/>
+      <Parameter id="7:_Hipass" name="Hipass" label="HPF" kind="continuous" color="filter" curve="logarithmic" range="20000" offset="20" step="0.005" fineStep="0.001"/>
+      <Parameter id="6:_Lowpass" name="Lowpass" label="LPF" kind="continuous" color="filter" curve="logarithmic" range="20000" offset="20" step="0.005" fineStep="0.001"/>
+      <Parameter id="10:_Dry" name="Dry" label="DRY" kind="continuous" color="neutral" curve="amplitude_db" step="0.5" fineStep="0.1" floor="-80"/>
+      <Parameter id="4:_Pre_comp" name="Pre-comp" label="PRE-COMP" kind="continuous" color="neutral" curve="logarithmic" range="250" offset="1" step="0.005" fineStep="0.001"/>
       <Parameter id="12:_Filter_Preview" name="Filter Preview" label="FILTER PREVIEW" kind="toggle" choices="2" color="neutral"/>
     </Parameters>
     <Meter source="host_named_config" key="GainReduction_dB"/>
@@ -326,7 +326,7 @@
   <Module id="realimit" role="LIMIT" name="Brickwall Limiter" originalName="VST: ReaLimit (Cockos)" identitySuffix="realimit.dll&lt;1919708532">
     <Parameters>
       <Parameter id="0:_Threshold" name="Threshold" label="THRESHOLD" kind="continuous" color="threshold"/>
-      <Parameter id="2:_Release" name="Release" label="RELEASE RATE" kind="continuous" color="threshold"/>
+      <Parameter id="2:_Release" name="Release" label="RELEASE RATE" kind="continuous" color="threshold" curve="inverse_db" step="0.5" fineStep="0.1" floor="-94"/>
       <Parameter id="1:_Ceiling" name="Ceiling" label="CEILING" kind="continuous" color="neutral"/>
     </Parameters>
     <Meter source="host_named_config" key="GainReduction_dB"/>

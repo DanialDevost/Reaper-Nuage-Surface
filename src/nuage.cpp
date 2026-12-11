@@ -2970,7 +2970,7 @@ static bool nuageEQGlobalOn(MediaTrack* tr,int fx){
 static Param getInlineEQ(MediaTrack* tr){
   return nuageEQRead(tr,channelEQFX(tr),g_eqPage,isAltHeld());
 }
-static bool qFXWrite(MediaTrack* tr,int fx,int p,double value,bool absolute=false);
+static bool qFXWrite(MediaTrack* tr,int fx,int p,double value,bool absolute=false,const StripXML::Parameter* response=nullptr,int ticks=0,bool fine=false);
 static void changeInlineEQ(MediaTrack* tr,int ticks){
   const int fx=channelEQFX(tr);const bool freq=isAltHeld();
   const int p=nuageEQParam(tr,fx,g_eqPage,freq?"Frequency":"Gain");
@@ -3222,7 +3222,10 @@ static void toggleCompAuto(MediaTrack* tr,int fx,bool makeup){
 static Param getInlineStrip(MediaTrack* tr){return stripRead(tr,stripModuleFX(tr,g_stripPage),g_stripPage,isAltHeld());}
 static void changeInlineStrip(MediaTrack* tr,int ticks){
   const int fx=stripModuleFX(tr,g_stripPage),p=stripInlineParam(tr,fx,g_stripPage,isAltHeld());
-  if(p>=0&&apiFXNormalized&&apiFXSetNormalized)qFXWrite(tr,fx,p,stripStep(apiFXNormalized(tr,fx,p),ticks,stripInlineProfile(tr,g_stripPage,isAltHeld())));
+  if(p>=0&&apiFXNormalized&&apiFXSetNormalized){
+    const auto* profile=stripInlineProfile(tr,g_stripPage,isAltHeld());
+    qFXWrite(tr,fx,p,stripStep(apiFXNormalized(tr,fx,p),ticks,profile),false,profile,ticks,isShiftHeld());
+  }
 }
 static void toggleStrip(MediaTrack* tr,int page){
   const int fx=stripModuleFX(tr,page);if(stripModel(tr,page)){if(apiFXGetEnabled)qFXEnable(tr,fx,!apiFXGetEnabled(tr,fx));return;}
@@ -3729,7 +3732,7 @@ static void qFXGestureService(bool all=false){
     }else ++it;
   }
 }
-static bool qFXWrite(MediaTrack* tr,int fx,int p,double value,bool absolute){
+static bool qFXWrite(MediaTrack* tr,int fx,int p,double value,bool absolute,const StripXML::Parameter* response,int ticks,bool fine){
   if(!routeValid(tr)||fx<0||p<0||!apiFXSetNormalized||!apiFXNormalized)return false;
   value=clamp01(value);
   if(!qLinkActive(tr)||qExcludedFX(tr,fx))return apiFXSetNormalized(tr,fx,p,value);
@@ -3748,7 +3751,7 @@ static bool qFXWrite(MediaTrack* tr,int fx,int p,double value,bool absolute){
   }
   if(!apiFXSetNormalized(tr,fx,p,value))return false;
   for(const auto& x:peers){
-    double next=g_qAbs||absolute||toggle?value:clamp01(x.before+value-before);
+    double next=g_qAbs||absolute||toggle?value:StripXML::curved(response)?StripXML::encoderStep(x.before,ticks,fine,response):clamp01(x.before+value-before);
     if(std::abs(apiFXNormalized(x.track,x.fx,x.param)-next)>1e-9&&apiFXSetNormalized(x.track,x.fx,x.param,next))
       qFXGestureTouch(x.track,x.fx,x.param);
   }
@@ -4691,9 +4694,12 @@ static void turnFocus(int panel,int strip,int ticks){
   else if(c.kind==FocusModule){openStripMenu(panel,strip,c.slot);if(g_routeMenu.open)moveRouteMenu(ticks);}
   else if(c.kind==FocusFX&&c.param>=0&&apiFXNormalized&&apiFXSetNormalized){
     double v=clamp01(apiFXNormalized(tr,c.fx,c.param));
-    if(c.steps>1)v=std::clamp((int)std::lround(v*(c.steps-1))+ticks*c.dir,c.minChoice,c.steps-1)/(double)(c.steps-1);
+    const StripXML::Parameter* response=nullptr;
+    if(c.rack==RackStrip){const auto* m=stripModel(tr,c.slot);if(m){for(const auto& kv:m->params)if(StripXML::curved(&kv.second)&&stripParam(tr,c.fx,&kv.second)==c.param){response=&kv.second;break;}}}
+    if(StripXML::curved(response))v=StripXML::encoderStep(v,ticks*c.dir,isShiftHeld(),response);
+    else if(c.steps>1)v=std::clamp((int)std::lround(v*(c.steps-1))+ticks*c.dir,c.minChoice,c.steps-1)/(double)(c.steps-1);
     else v=clamp01(v+ticks*c.dir*(isShiftHeld()?.001:.005));
-    qFXWrite(tr,c.fx,c.param,v);
+    qFXWrite(tr,c.fx,c.param,v,false,response,ticks*c.dir,isShiftHeld());
   }else if(c.kind==FocusSend){
     const int logical=logicalRouteSlot(c.rack,c.slot);
     const auto p=sendRead(tr,logical,c.pan);if(p.value!="--")sendSetNormalized(tr,logical,c.pan,clamp01(p.norm+ticks*(c.pan?.01:.5/102.)));

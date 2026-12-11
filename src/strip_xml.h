@@ -8,6 +8,8 @@
 #include <stdexcept>
 #include <cctype>
 #include <cstdlib>
+#include <cmath>
+#include <algorithm>
 
 // Small, deliberately restricted XML reader: no DTDs, external entities,
 // namespaces, or mixed content. The map is data, never executable code.
@@ -31,7 +33,83 @@ struct Reader {
     for(;;){trivia();if(at("</")){p+=2;need(word()==n.name);skip();need(at(">"));++p;return n;}need(at("<"));n.children.push_back(node(depth+1));}}
   Node read(){if(s.compare(0,3,"\xef\xbb\xbf")==0)p=3;skip();if(at("<?xml")){auto e=s.find("?>",p);need(e!=std::string::npos);p=e+2;}auto n=node();trivia();need(p==s.size());return n;}
 };
-struct Parameter {std::string id,name,label,kind,unit,color;int choices=0,minChoice=0;};
+enum class Curve { Native, AmplitudeDb, Logarithmic, Ratio, InverseDb };
+struct Parameter {
+  std::string id,name,label,kind,unit,color;
+  int choices=0,minChoice=0;
+  Curve curve=Curve::Native;
+  double step=.005,fineStep=.001,floor=-80.,range=1.,offset=1.,finiteMax=.98;
+};
+inline double real(const std::string& s,double lo,double hi,double def){
+  if(s.empty())return def;
+  size_t n=0;double v=std::stod(s,&n);
+  if(n!=s.size()||!std::isfinite(v)||v<lo||v>hi)throw std::runtime_error("Invalid curve numeric attribute");
+  return v;
+}
+inline bool curved(const Parameter* p){return p&&p->curve!=Curve::Native;}
+inline void readCurve(const Node& n,Parameter& p){
+  auto c=n.get("curve");
+  if(c.empty()||c=="native")return;
+  if(p.kind!="continuous")throw std::runtime_error("Curve requires a continuous parameter");
+  if(c=="amplitude_db"){
+    p.curve=Curve::AmplitudeDb;
+    p.step=real(n.get("step"),.001,12.,.5);
+    p.fineStep=real(n.get("fineStep"),.001,12.,.1);
+    p.floor=real(n.get("floor"),-140.,-20.,-80.);
+  }else if(c=="logarithmic"){
+    p.curve=Curve::Logarithmic;
+    if(n.get("range").empty()||n.get("offset").empty())throw std::runtime_error("Logarithmic curve needs range and offset");
+    p.range=real(n.get("range"),.001,1000000.,1.);
+    p.offset=real(n.get("offset"),.000001,p.range,1.);
+    p.step=real(n.get("step"),.000001,.1,.005);
+    p.fineStep=real(n.get("fineStep"),.000001,.1,.001);
+  }else if(c=="ratio"){
+    p.curve=Curve::Ratio;
+    p.range=real(n.get("range"),1.,10000.,99.);
+    p.finiteMax=real(n.get("finiteMax"),.5,.999,.98);
+    p.step=real(n.get("step"),.000001,.1,.005);
+    p.fineStep=real(n.get("fineStep"),.000001,.1,.001);
+  }else if(c=="inverse_db"){
+    p.curve=Curve::InverseDb;
+    p.step=real(n.get("step"),.001,12.,.5);
+    p.fineStep=real(n.get("fineStep"),.001,12.,.1);
+    p.floor=real(n.get("floor"),-140.,-20.,-94.);
+  }else throw std::runtime_error("Unknown encoder curve: "+c);
+  if(p.fineStep>p.step)throw std::runtime_error("Fine step exceeds normal step");
+}
+inline double encoderStep(double n,int ticks,bool fine,const Parameter* p){
+  n=std::clamp(n,0.,1.);
+  if(!ticks)return n;
+  if(p&&p->choices>1){
+    const int max=p->choices-1;
+    return std::clamp((int)std::lround(n*max)+ticks,p->minChoice,max)/(double)max;
+  }
+  if(!curved(p))return std::clamp(n+ticks*(fine?.001:.005),0.,1.);
+  double d=fine?p->fineStep:p->step;
+  // Amplitude dB and inverse release dB/sec share a relative logarithm.
+  // Zero retains its special -inf / +inf meaning. Positive turns always
+  // increase normalized value, including the descending ReaLimit rate.
+  if(p->curve==Curve::AmplitudeDb||p->curve==Curve::InverseDb){
+    const double floor=p->curve==Curve::AmplitudeDb?p->floor-20.*std::log10(2.):p->floor;
+    const double minN=std::pow(10.,floor/20.);
+    while(ticks>0){n=n<minN?minN:std::min(1.,n*std::pow(10.,d/20.));--ticks;}
+    while(ticks<0){n=n<=minN*(1.+1.e-6)?0.:std::max(minN,n*std::pow(10.,-d/20.));++ticks;}
+    return n;
+  }
+  if(p->curve==Curve::Logarithmic){
+    const double k=p->range/p->offset, span=std::log1p(k);
+    double x=std::clamp(std::log1p(n*k)/span+ticks*d,0.,1.);
+    return std::clamp(std::expm1(x*span)/k,0.,1.);
+  }
+  if(p->curve==Curve::Ratio){
+    const double span=std::log1p(p->range*p->finiteMax);
+    // Keep infinity as a separate endpoint and skip the native plateau.
+    while(ticks>0){if(n>=p->finiteMax*(1.-1.e-9))n=1.;else n=std::min(p->finiteMax,std::expm1(std::log1p(n*p->range)+d*span)/p->range);--ticks;}
+    while(ticks<0){if(n>p->finiteMax*(1.+1.e-9))n=p->finiteMax;else n=std::max(0.,std::expm1(std::log1p(n*p->range)-d*span)/p->range);++ticks;}
+    return n;
+  }
+  return n;
+}
 struct Encoder {std::string param,push;};
 struct Model {
   std::string id,name,original,identity,meter,meterKey,meterIdent,meterName;
@@ -62,6 +140,7 @@ inline std::vector<Model> parse(const std::string& text){
       need(a.kind=="continuous"||a.kind=="toggle"||a.kind=="choice");
       a.choices=integer(p.get("choices"),0,128,a.kind=="toggle"?2:0);a.minChoice=integer(p.get("minChoice"),0,127,0);
       need((a.kind=="continuous"&&a.choices==0)||(a.choices>=2&&a.minChoice<a.choices));
+      readCurve(p,a);
       need(m.params.emplace(a.id,a).second);}
     m.meter=meter->get("source");m.meterKey=meter->get("key");m.meterIdent=meter->get("ident");m.meterName=meter->get("name");
     need(m.meter=="host_named_config"||m.meter=="parameter"||m.meter=="native_mixer_only"||m.meter=="unavailable"||m.meter=="not_applicable");

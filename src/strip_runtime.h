@@ -87,8 +87,7 @@ static Param stripMappedRead(MediaTrack* tr,int fx,const StripXML::Parameter* p)
 }
 static int stripInlineParam(MediaTrack* tr,int fx,int role,bool alt){if(auto m=stripModel(tr,role))return stripParam(tr,fx,m->param(m->in[alt?1:0]));return preParam(tr,fx,stripSpecs[role].names[alt?1:0]);}
 static double stripStep(double n,int ticks,const StripXML::Parameter* p){
-  if(p&&p->choices>1){int max=p->choices-1;return std::clamp((int)std::lround(n*max)+ticks,p->minChoice,max)/(double)max;}
-  return clamp01(n+ticks*(isShiftHeld()?.001:.005));
+  return StripXML::encoderStep(n,ticks,isShiftHeld(),p);
 }
 static bool stripAvailable(MediaTrack* tr,int fx,int role){return fx>=0&&(stripModel(tr,role)||preParam(tr,fx,stripSpecs[role].enabled)>=0);}
 static std::string stripTitle(MediaTrack* tr,int role){if(auto m=stripModel(tr,role))return m->name;return stripResolved(tr).legacy>=0?stripSpecs[role].title:"No Module";}
