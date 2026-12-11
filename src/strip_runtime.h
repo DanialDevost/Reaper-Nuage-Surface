@@ -79,10 +79,18 @@ static int stripFindParam(MediaTrack* tr,int fx,const std::string& id,const std:
 static int stripParam(MediaTrack* tr,int fx,const StripXML::Parameter* p){return p?stripFindParam(tr,fx,p->id,p->name):-1;}
 static const StripXML::Parameter* stripInlineProfile(MediaTrack* tr,int role,bool alt){auto m=stripModel(tr,role);return m?m->param(m->in[alt?1:0]):nullptr;}
 static const StripXML::Parameter* stripInlineSwitch(MediaTrack* tr,int role,bool alt){auto m=stripModel(tr,role);return m?m->param(m->inSwitch[alt?1:0]):nullptr;}
+// Resolve only an explicitly mapped module parameter. Never cache pointers
+// across a map reload; the caller uses the result synchronously.
+static const StripXML::Parameter* stripResponse(MediaTrack* tr,int fx,int role,int param){
+  if(role<0||fx<0||param<0||!stripGetIdent||stripModuleFX(tr,role)!=fx)return nullptr;
+  const auto* m=stripModel(tr,role);if(!m)return nullptr;
+  char id[256]{};if(!stripGetIdent(tr,fx,param,id,sizeof(id)))return nullptr;
+  auto p=m->param(id);return StripXML::curved(p)&&stripParam(tr,fx,p)==param?p:nullptr;
+}
 static Param stripMappedRead(MediaTrack* tr,int fx,const StripXML::Parameter* p){
   if(!p)return {"","--",0.};
   Param v=inlinePanParam(tr,fx,stripParam(tr,fx,p),p->label.c_str());
-  if(v.value!="--"&&!p->unit.empty()&&v.value.find(p->unit)==std::string::npos)v.value+=" "+p->unit;
+  if(v.value!="--"){v.norm=StripXML::displayPosition(v.norm,p);if(!p->unit.empty()&&v.value.find(p->unit)==std::string::npos)v.value+=" "+p->unit;}
   return v;
 }
 static int stripInlineParam(MediaTrack* tr,int fx,int role,bool alt){if(auto m=stripModel(tr,role))return stripParam(tr,fx,m->param(m->in[alt?1:0]));return preParam(tr,fx,stripSpecs[role].names[alt?1:0]);}

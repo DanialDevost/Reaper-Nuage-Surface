@@ -47,6 +47,32 @@ int main(int argc,char** argv){
     check(near(encoderStep(.5,1,false,limit->param("0:_Threshold")),.505));
     check(near(encoderStep(.5,1,false,limit->param("1:_Ceiling")),.505));
     check(near(encoderStep(.5,1,false,comp->param("14:_Knee")),.505));
+    // Rendering and absolute editing are exact inverses in the continuous
+    // portion of each curve, with explicit special endpoint behavior.
+    using StripXML::displayPosition;using StripXML::nativePosition;
+    for(const auto& m:models)for(const auto& kv:m.params){
+      const auto* p=&kv.second;
+      check(near(displayPosition(0.,p),0.)&&near(displayPosition(1.,p),1.));
+      check(near(nativePosition(0.,p),0.)&&near(nativePosition(1.,p),1.));
+      double prev=0.;
+      for(int i=0;i<=1000;++i){
+        const double n=i/1000.,x=displayPosition(n,p);
+        check(std::isfinite(x)&&x>=prev-1e-10&&x<=1.);prev=x;
+        double back=nativePosition(x,p);
+        if(x>0.&&x<1.)check(near(back,n));
+        if(!StripXML::curved(p))check(near(x,n)&&near(back,n));
+      }
+    }
+    for(double db:{-80.,-54.,-40.,-20.,0.}){
+      const double n=std::pow(10.,db/20.)/2.;
+      check(near(nativePosition(displayPosition(n,th),th),n));
+    }
+    check(displayPosition(.005,th)>.45);
+    check(displayPosition(.001,attack)>.09);
+    check(near(displayPosition(encoderStep(.1,1,false,attack),attack)-displayPosition(.1,attack),.005));
+    check(near(nativePosition(displayPosition(.98,ratio),ratio),.98));
+    check(displayPosition(.98,ratio)<1.&&displayPosition(1.,ratio)==1.);
+    check(near(nativePosition(displayPosition(.001,rel),rel),.001));
     for(auto& m:models)std::cout<<m.name<<": "<<m.param(m.in[0])->label<<" / "<<m.param(m.in[1])->label<<"\n";
     return 0;
   }catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 7;}

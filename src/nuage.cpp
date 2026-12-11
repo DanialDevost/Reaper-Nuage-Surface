@@ -3751,7 +3751,7 @@ static bool qFXWrite(MediaTrack* tr,int fx,int p,double value,bool absolute,cons
   }
   if(!apiFXSetNormalized(tr,fx,p,value))return false;
   for(const auto& x:peers){
-    double next=g_qAbs||absolute||toggle?value:StripXML::curved(response)?StripXML::encoderStep(x.before,ticks,fine,response):clamp01(x.before+value-before);
+    double next=g_qAbs||absolute||toggle?value:StripXML::curved(response)?(ticks?StripXML::encoderStep(x.before,ticks,fine,response):StripXML::nativePosition(StripXML::displayPosition(x.before,response)+StripXML::displayPosition(value,response)-StripXML::displayPosition(before,response),response)):clamp01(x.before+value-before);
     if(std::abs(apiFXNormalized(x.track,x.fx,x.param)-next)>1e-9&&apiFXSetNormalized(x.track,x.fx,x.param,next))
       qFXGestureTouch(x.track,x.fx,x.param);
   }
@@ -4318,9 +4318,10 @@ static void updateEQDrag(int px){
   if(!g_eqDrag.undo&&apiUndoBegin&&apiUndoEnd){apiUndoBegin(nullptr);g_eqDrag.undo=true;}
   const double span=(GetKeyState(VK_SHIFT)&0x8000)?800.:160.;
   double v=clamp01(g_eqDrag.start+(px-g_eqDrag.x)/span);
-  if(g_eqDrag.rack==RackStrip)if(auto p=stripInlineProfile(g_eqDrag.track,g_eqDrag.band,g_eqDrag.freq))if(p->choices>1)v=std::clamp((int)std::lround(v*(p->choices-1)),p->minChoice,p->choices-1)/(double)(p->choices-1);
+  const auto* response=g_eqDrag.rack==RackStrip?stripInlineProfile(g_eqDrag.track,g_eqDrag.band,g_eqDrag.freq):nullptr;
+  if(response&&response->choices>1)v=std::clamp((int)std::lround(v*(response->choices-1)),response->minChoice,response->choices-1)/(double)(response->choices-1);
   if(sendMode)sendSetNormalized(g_eqDrag.track,logicalRouteSlot(g_eqDrag.rack,g_eqDrag.band),g_eqDrag.freq,v);
-  else qFXWrite(g_eqDrag.track,g_eqDrag.fx,p,v);
+  else qFXWrite(g_eqDrag.track,g_eqDrag.fx,p,StripXML::nativePosition(v,response),false,response);
   redrawNuageRacks();
 }
 struct SendRow {int muteX,preX,nameX,nameW,levelX,levelW;};
@@ -4372,7 +4373,7 @@ static bool beginExtraRack(HWND hwnd,int panel,int px,int py,int width,int heigh
       }
     }
     const int p=stripInlineParam(tr,fx,slot,alt);if(p<0||!apiFXNormalized||!apiFXSetNormalized)return true;
-    finishEQDrag();g_eqDrag={hwnd,tr,panel,strip,fx,slot,px,alt,false,clamp01(apiFXNormalized(tr,fx,p)),rack,nullptr};
+    finishEQDrag();g_eqDrag={hwnd,tr,panel,strip,fx,slot,px,alt,false,StripXML::displayPosition(apiFXNormalized(tr,fx,p),stripInlineProfile(tr,slot,alt)),rack,nullptr};
     SetCapture(hwnd);return true;
   }
   const auto row=sendRowGeometry(x,w);const int logical=logicalRouteSlot(rack,slot);
@@ -4573,7 +4574,9 @@ static Param focusRead(MediaTrack* tr,const FocusCell& c){
     if(c.param<0&&c.toggle>=0&&c.fx>=0&&
        (c.title=="LOW MID TYPE"||c.title=="HIGH MID TYPE"))
       return {c.title,"Bell",0.};
-    return inlinePanParam(tr,c.fx,c.param,c.title.c_str());
+    auto p=inlinePanParam(tr,c.fx,c.param,c.title.c_str());
+    if(c.rack==RackStrip&&p.value!="--")p.norm=StripXML::displayPosition(p.norm,stripResponse(tr,c.fx,c.slot,c.param));
+    return p;
   }
   if(c.kind==FocusSend){auto p=sendRead(tr,logicalRouteSlot(c.rack,c.slot),c.pan);p.title=c.title;return p;}
   if(c.kind==FocusRoute)return {c.title,c.slot==0?nuageInputRoute(tr):nuageOutputRoute(tr,c.slot+7),0};
@@ -4627,7 +4630,7 @@ struct FlipBinding {
   MediaTrack* track=nullptr;MediaTrack* dest=nullptr;
   int fx=-1,param=-1,slot=-1,steps=0,dir=1;
   bool pan=false,hasGuid=false;GUID guid{};
-  std::string title;int minChoice=0;
+  std::string title;int minChoice=0,responseRole=-1;
   bool valid()const{return track&&(param>=0||slot>=0);}
 };
 static FlipBinding flipBinding(int unit,int strip){
@@ -4637,11 +4640,12 @@ static FlipBinding flipBinding(int unit,int strip){
   b.track=tr;
   if(unitFocused(unit)){
     const auto c=focusCell(tr,unit,strip);b.title=c.title;
-    if(c.kind==FocusFX||c.kind==FocusPan){b.fx=c.fx;b.param=c.param;b.steps=c.steps;b.dir=c.dir;b.minChoice=c.minChoice;}
+    if(c.kind==FocusFX||c.kind==FocusPan){b.fx=c.fx;b.param=c.param;b.steps=c.steps;b.dir=c.dir;b.minChoice=c.minChoice;if(c.rack==RackStrip)b.responseRole=c.slot;}
     else if(c.kind==FocusSend){b.slot=logicalRouteSlot(c.rack,c.slot);b.pan=c.pan;}
   }else if(g_stripMode){
     const auto& spec=stripSpecs[g_stripPage];const int k=isAltHeld()?1:0;
     b.fx=stripModuleFX(tr,g_stripPage);b.param=stripInlineParam(tr,b.fx,g_stripPage,k!=0);b.title=stripRead(tr,b.fx,g_stripPage,k!=0).title;
+    b.responseRole=g_stripPage;
     if(auto p=stripInlineProfile(tr,g_stripPage,k!=0)){b.steps=p->choices;b.minChoice=p->minChoice;}
   }else if(g_auxMode){
     b.slot=auxSendIndex();b.pan=isAltHeld();b.title=std::string(g_cueMode?"CUE ":"SEND ")+std::to_string(g_auxPage+1)+(b.pan?" PAN":" LVL");
@@ -4667,11 +4671,11 @@ static FlipBinding flipBinding(int unit,int strip){
   return b;
 }
 static bool sameFlipBinding(const FlipBinding& a,const FlipBinding& b){
-  return a.valid()&&b.valid()&&a.track==b.track&&a.dest==b.dest&&a.fx==b.fx&&a.param==b.param&&a.slot==b.slot&&a.pan==b.pan&&a.steps==b.steps&&a.minChoice==b.minChoice&&a.dir==b.dir&&a.title==b.title&&a.hasGuid==b.hasGuid&&(!a.hasGuid||std::memcmp(&a.guid,&b.guid,sizeof(GUID))==0);
+  return a.valid()&&b.valid()&&a.track==b.track&&a.dest==b.dest&&a.fx==b.fx&&a.param==b.param&&a.slot==b.slot&&a.pan==b.pan&&a.steps==b.steps&&a.minChoice==b.minChoice&&a.responseRole==b.responseRole&&a.dir==b.dir&&a.title==b.title&&a.hasGuid==b.hasGuid&&(!a.hasGuid||std::memcmp(&a.guid,&b.guid,sizeof(GUID))==0);
 }
 static double flipNorm(const FlipBinding& b){
   if(!b.valid())return 0.;
-  if(b.param>=0){const double n=clamp01(apiFXNormalized(b.track,b.fx,b.param));return b.dir<0?1.-n:n;}
+  if(b.param>=0){const double n=StripXML::displayPosition(apiFXNormalized(b.track,b.fx,b.param),stripResponse(b.track,b.fx,b.responseRole,b.param));return b.dir<0?1.-n:n;}
   return sendRead(b.track,b.slot,b.pan).norm;
 }
 static std::string flipValue(const FlipBinding& b){
@@ -4684,7 +4688,8 @@ static void setFlipNorm(const FlipBinding& b,double n){
   if(b.param>=0){
     if(b.dir<0)n=1.-n;
     if(b.steps>1)n=std::clamp((int)std::lround(n*(b.steps-1)),b.minChoice,b.steps-1)/(double)(b.steps-1);
-    qFXWrite(b.track,b.fx,b.param,n,b.steps==2);
+    const auto* response=stripResponse(b.track,b.fx,b.responseRole,b.param);
+    qFXWrite(b.track,b.fx,b.param,StripXML::nativePosition(n,response),b.steps==2,response);
   }else sendSetNormalized(b.track,b.slot,b.pan,n);
 }
 static void turnFocus(int panel,int strip,int ticks){
@@ -4695,7 +4700,7 @@ static void turnFocus(int panel,int strip,int ticks){
   else if(c.kind==FocusFX&&c.param>=0&&apiFXNormalized&&apiFXSetNormalized){
     double v=clamp01(apiFXNormalized(tr,c.fx,c.param));
     const StripXML::Parameter* response=nullptr;
-    if(c.rack==RackStrip){const auto* m=stripModel(tr,c.slot);if(m){for(const auto& kv:m->params)if(StripXML::curved(&kv.second)&&stripParam(tr,c.fx,&kv.second)==c.param){response=&kv.second;break;}}}
+    if(c.rack==RackStrip)response=stripResponse(tr,c.fx,c.slot,c.param);
     if(StripXML::curved(response))v=StripXML::encoderStep(v,ticks*c.dir,isShiftHeld(),response);
     else if(c.steps>1)v=std::clamp((int)std::lround(v*(c.steps-1))+ticks*c.dir,c.minChoice,c.steps-1)/(double)(c.steps-1);
     else v=clamp01(v+ticks*c.dir*(isShiftHeld()?.001:.005));
@@ -6199,7 +6204,7 @@ static void card(int i,const std::string& n,const std::string& v,int a=0,bool on
 enum BindKind {BNone,BFX,BSend,BVolume,BPan,BInsert,BCR,BPanInput,BPanLFE,BPanReset,BModule};
 struct Binding {
  BindKind kind=BNone; MediaTrack* track=nullptr; std::string trackGuid,destGuid;
- int fx=-1,param=-1,logical=-1,steps=0,dir=1; bool pan=false,sw=false,preSwitch=false,hasFXGuid=false; GUID fxGuid{};int minChoice=0;
+ int fx=-1,param=-1,logical=-1,steps=0,dir=1; bool pan=false,sw=false,preSwitch=false,hasFXGuid=false; GUID fxGuid{};int minChoice=0,responseRole=-1;
 };
 static std::map<int,Binding> bindings;
 static Binding dragBinding;static int dragAction=0,dragY=0;static double dragNorm=0.;static bool editing=false,changed=false;
@@ -6249,7 +6254,7 @@ static double norm(const Binding& b){
  if(b.kind==BPanInput){const int n=nuagePanInputCount(b.track,b.fx);return n<=1?0.:((n+1)/2)/64.;}
  if(b.kind==BPanLFE)return panRead(b.track,b.fx,3,1).norm;
  if(b.kind==BCR)return clamp01(nativeFXNormalized(b.track,b.fx,b.param));
-  if(b.kind==BFX)return clamp01(apiFXNormalized(b.track,b.fx,b.param));
+  if(b.kind==BFX)return StripXML::displayPosition(apiFXNormalized(b.track,b.fx,b.param),stripResponse(b.track,b.fx,b.responseRole,b.param));
  if(b.kind==BSend)return sendRead(b.track,b.logical,b.pan).norm;
  if(b.kind==BVolume)return clamp01((ampDB(surfaceVolume(b.track))+90.)/102.);
  if(b.kind==BPan)return clamp01((apiGetVal(b.track,"D_PAN")+1.)*.5);
@@ -6267,7 +6272,7 @@ static void write(const Binding& b,double n){
  if(b.steps>1)n=std::clamp((int)std::lround(n*(b.steps-1)),b.minChoice,b.steps-1)/(double)(b.steps-1);
  if(b.kind==BPanInput){int i=(int)std::lround(n*64);setPanConfig(b.track,b.fx,false,i==0?1:2*i);}
  else if(b.kind==BPanLFE){const double delta=n-norm(b);for(int p:panLFEParams(b.track,b.fx))apiFXSetNormalized(b.track,b.fx,p,clamp01(apiFXNormalized(b.track,b.fx,p)+delta));}
- else if(b.kind==BFX)qFXWrite(b.track,b.fx,b.param,n,b.sw||b.steps==2);
+ else if(b.kind==BFX){const auto* response=stripResponse(b.track,b.fx,b.responseRole,b.param);qFXWrite(b.track,b.fx,b.param,StripXML::nativePosition(n,response),b.sw||b.steps==2,response);}
  else if(b.kind==BCR)apiFXSetNormalized(b.track,b.fx,b.param,n);
  else if(b.kind==BSend)sendSetNormalized(b.track,b.logical,b.pan,n);
  else if(b.kind==BVolume&&apiVolumeChange)qVolume(b.track,n<=0?0.:std::pow(10.,(-90.+102.*n)/20.),false);
@@ -6571,7 +6576,7 @@ static void model(){
      int mod=std::clamp(processingPage,0,4);
      if(i==0&&stripResolved(tr).legacy<0){add(3,400,97,48,"TYPE",stripTitle(tr,mod),29100,false,stripColor());sw=moduleBind(tr,mod);if(sw.kind!=BNone){bindings[620]=sw;add(3,449,97,28,"IN","",620,active(sw),stripColor());}continue;}
      const auto d=mappedDynSpec(tr,mod,i,dynAlt||isAltHeld());if(!d.label)continue;
-     p=stripModel(tr,mod)?mappedDynRead(tr,fx,mod,d):dynRead(tr,fx,d);const auto* profile=dynProfile(tr,mod,d.param);b=fxBind(tr,fx,dynParam(tr,fx,mod,d.param),profile?profile->choices:0);if(profile)b.minChoice=profile->minChoice;
+     p=stripModel(tr,mod)?mappedDynRead(tr,fx,mod,d):dynRead(tr,fx,d);const auto* profile=dynProfile(tr,mod,d.param);b=fxBind(tr,fx,dynParam(tr,fx,mod,d.param),profile?profile->choices:0);if(profile){b.minChoice=profile->minChoice;b.responseRole=mod;}
      sw=fxBind(tr,fx,dynParam(tr,fx,mod,d.toggle),2,1,true);
      if(d.button)switchLabel=d.button;
      col=stripColor();

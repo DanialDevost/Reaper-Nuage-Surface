@@ -77,6 +77,50 @@ inline void readCurve(const Node& n,Parameter& p){
   }else throw std::runtime_error("Unknown encoder curve: "+c);
   if(p.fineStep>p.step)throw std::runtime_error("Fine step exceeds normal step");
 }
+// Visual control coordinate is separate from the host's normalized DSP
+// value. Use this pair for knobs, bars and absolute-position edits alike.
+// The finite dB range reserves one normal detent for the special endpoint.
+inline double dbFloorNorm(const Parameter& p){
+  return std::pow(10.,(p.curve==Curve::AmplitudeDb?p.floor-20.*std::log10(2.):p.floor)/20.);
+}
+inline double displayPosition(double n,const Parameter* p){
+  n=std::clamp(n,0.,1.);
+  if(!curved(p))return n;
+  if(p->curve==Curve::AmplitudeDb||p->curve==Curve::InverseDb){
+    const double bottom=dbFloorNorm(*p),span=-20.*std::log10(bottom);
+    if(n<bottom)return 0.;
+    return std::clamp((p->step+20.*std::log10(n/bottom))/(span+p->step),0.,1.);
+  }
+  if(p->curve==Curve::Logarithmic){
+    const double k=p->range/p->offset;
+    return std::clamp(std::log1p(n*k)/std::log1p(k),0.,1.);
+  }
+  if(p->curve==Curve::Ratio){
+    if(n>p->finiteMax*(1.+1.e-9))return 1.;
+    return std::clamp(std::log1p(n*p->range)/std::log1p(p->range*p->finiteMax)/(1.+p->step),0.,1.);
+  }
+  return n;
+}
+inline double nativePosition(double x,const Parameter* p){
+  x=std::clamp(x,0.,1.);
+  if(!curved(p))return x;
+  if(p->curve==Curve::AmplitudeDb||p->curve==Curve::InverseDb){
+    const double bottom=dbFloorNorm(*p),span=-20.*std::log10(bottom);
+    const double pos=x*(span+p->step);
+    if(pos<p->step*.5)return 0.;
+    return std::clamp(bottom*std::pow(10.,std::max(0.,pos-p->step)/20.),bottom,1.);
+  }
+  if(p->curve==Curve::Logarithmic){
+    const double k=p->range/p->offset;
+    return std::clamp(std::expm1(x*std::log1p(k))/k,0.,1.);
+  }
+  if(p->curve==Curve::Ratio){
+    const double y=x*(1.+p->step);
+    if(y>1.+p->step*.5)return 1.;
+    return std::clamp(std::expm1(std::min(1.,y)*std::log1p(p->range*p->finiteMax))/p->range,0.,p->finiteMax);
+  }
+  return x;
+}
 inline double encoderStep(double n,int ticks,bool fine,const Parameter* p){
   n=std::clamp(n,0.,1.);
   if(!ticks)return n;
@@ -90,8 +134,7 @@ inline double encoderStep(double n,int ticks,bool fine,const Parameter* p){
   // Zero retains its special -inf / +inf meaning. Positive turns always
   // increase normalized value, including the descending ReaLimit rate.
   if(p->curve==Curve::AmplitudeDb||p->curve==Curve::InverseDb){
-    const double floor=p->curve==Curve::AmplitudeDb?p->floor-20.*std::log10(2.):p->floor;
-    const double minN=std::pow(10.,floor/20.);
+    const double minN=dbFloorNorm(*p);
     while(ticks>0){n=n<minN?minN:std::min(1.,n*std::pow(10.,d/20.));--ticks;}
     while(ticks<0){n=n<=minN*(1.+1.e-6)?0.:std::max(minN,n*std::pow(10.,-d/20.));++ticks;}
     return n;
