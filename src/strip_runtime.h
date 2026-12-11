@@ -1,6 +1,7 @@
 // Included after stripSpecs in nuage.cpp; uses the host's existing FX APIs.
 static std::vector<StripXML::Model> g_stripModels;
 static bool (*stripGetIdent)(MediaTrack*,int,int,char*,int)=nullptr;
+static int (*stripFromIdent)(MediaTrack*,int,const char*)=nullptr;
 static void (*stripConsole)(const char*)=nullptr;
 static void routeNotice(const char*);
 struct StripCache {int state=-1;ReaProject* project=nullptr;std::array<int,5> fx{{-1,-1,-1,-1,-1}},model{{-1,-1,-1,-1,-1}};int legacy=-1;};
@@ -68,14 +69,22 @@ static int stripModuleRole(MediaTrack* tr,int fx){
 }
 static int stripFindParam(MediaTrack* tr,int fx,const std::string& id,const std::string& name){
   if(fx<0||id.empty()||!apiFXNumParams||!apiFXName||!stripGetIdent)return -1;
-  char* end=nullptr;long p=std::strtol(id.c_str(),&end,10);
-  if(end==id.c_str()||p<0||p>=apiFXNumParams(tr,fx))return -1;
+  int p=stripFromIdent?stripFromIdent(tr,fx,id.c_str()):-1;
+  if(p<0){char* end=nullptr;long raw=std::strtol(id.c_str(),&end,10);if(end==id.c_str()||raw<0||raw>=apiFXNumParams(tr,fx))return -1;p=(int)raw;}
+  if(p>=apiFXNumParams(tr,fx))return -1;
   char a[256]{},b[256]{};
   if(!stripGetIdent(tr,fx,(int)p,a,sizeof(a))||id!=a||!apiFXName(tr,fx,(int)p,b,sizeof(b))||name!=b)return -1;
   return (int)p;
 }
 static int stripParam(MediaTrack* tr,int fx,const StripXML::Parameter* p){return p?stripFindParam(tr,fx,p->id,p->name):-1;}
 static const StripXML::Parameter* stripInlineProfile(MediaTrack* tr,int role,bool alt){auto m=stripModel(tr,role);return m?m->param(m->in[alt?1:0]):nullptr;}
+static const StripXML::Parameter* stripInlineSwitch(MediaTrack* tr,int role,bool alt){auto m=stripModel(tr,role);return m?m->param(m->inSwitch[alt?1:0]):nullptr;}
+static Param stripMappedRead(MediaTrack* tr,int fx,const StripXML::Parameter* p){
+  if(!p)return {"","--",0.};
+  Param v=inlinePanParam(tr,fx,stripParam(tr,fx,p),p->label.c_str());
+  if(v.value!="--"&&!p->unit.empty()&&v.value.find(p->unit)==std::string::npos)v.value+=" "+p->unit;
+  return v;
+}
 static int stripInlineParam(MediaTrack* tr,int fx,int role,bool alt){if(auto m=stripModel(tr,role))return stripParam(tr,fx,m->param(m->in[alt?1:0]));return preParam(tr,fx,stripSpecs[role].names[alt?1:0]);}
 static double stripStep(double n,int ticks,const StripXML::Parameter* p){
   if(p&&p->choices>1){int max=p->choices-1;return std::clamp((int)std::lround(n*max)+ticks,p->minChoice,max)/(double)max;}
