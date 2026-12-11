@@ -13,3 +13,8 @@ set_target_properties(reaper_csurf_nuage PROPERTIES PREFIX "" OUTPUT_NAME "reape
 if(MSVC)
  target_compile_options(reaper_csurf_nuage PRIVATE /W4 /EHsc)
 endif()
+
+# Map parser test does not require REAPER at runtime.
+enable_testing()
+add_executable(strip_xml_test tests/strip_xml_test.cpp)
+add_test(NAME strip_xml_maps COMMAND strip_xml_test "${CMAKE_CURRENT_SOURCE_DIR}/maps/Channel Strip.xml")
