@@ -1,0 +1,347 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- ReaNuage channel-strip UI maps. Edit assignments without rebuilding.
+     Inline defaults to ChannelSettings row 1, columns 1 and 2.
+     All parameter references are plugin-local host identifiers, NOT FX indices.
+     Omit unused cells. Never map a read-only meter to a writable control.
+     Explicit inline overrides, if used, must match ChannelSettings row 1. -->
+<ChannelStrip version="1">
+  <Module id="reagate" role="GATE" name="Noise Gate" originalName="VST: ReaGate (Cockos)" identitySuffix="reagate.dll&lt;1919248244">
+    <Parameters>
+      <Parameter id="0:_Threshold" name="Threshold" label="THRESHOLD" kind="continuous" color="threshold"/>
+      <Parameter id="2:_Release" name="Release" label="RELEASE" kind="continuous" color="threshold"/>
+      <Parameter id="1:_Attack" name="Attack" label="ATTACK" kind="continuous" color="drive"/>
+      <Parameter id="9:_Dry" name="Dry" label="DRY" kind="continuous" color="neutral"/>
+      <Parameter id="6:_Hipass" name="Hipass" label="HPF" kind="continuous" color="filter"/>
+      <Parameter id="5:_Lowpass" name="Lowpass" label="LPF" kind="continuous" color="filter"/>
+      <Parameter id="4:_Hold" name="Hold" label="HOLD" kind="continuous" color="neutral"/>
+      <Parameter id="12:_Hysteresis" name="Hysteresis" label="HYST" kind="continuous" color="neutral"/>
+      <Parameter id="14:_RMS_size" name="RMS size" label="RMS" kind="continuous" color="neutral"/>
+      <Parameter id="3:_Pre_open" name="Pre-open" label="PRE-OPEN" kind="continuous" color="neutral"/>
+      <Parameter id="10:_Wet" name="Wet" label="WET" kind="continuous" color="neutral"/>
+      <Parameter id="13:_Preview_Filter" name="Preview Filter" label="FILTER PREVIEW" kind="toggle" choices="2" color="neutral"/>
+    </Parameters>
+    <Meter source="unavailable"/>
+    <Inline from="ChannelSettings" row="1" press="module_bypass"/>
+    <Focus>
+      <Encoder slot="1" turn="module_type" press="module_bypass"/>
+      <Encoder slot="2" param="0:_Threshold"/>
+      <Encoder slot="3" param="2:_Release"/>
+      <Encoder slot="4" param="1:_Attack"/>
+      <Encoder slot="5" param="9:_Dry"/>
+      <Encoder slot="6" param="6:_Hipass" push="13:_Preview_Filter"/>
+      <Encoder slot="7" param="5:_Lowpass"/>
+      <Encoder slot="8" param="4:_Hold"/>
+      <Encoder slot="2" layer="alt" param="12:_Hysteresis"/>
+      <Encoder slot="3" layer="alt" param="14:_RMS_size"/>
+      <Encoder slot="4" layer="alt" param="3:_Pre_open"/>
+      <Encoder slot="5" layer="alt" param="10:_Wet"/>
+      <Encoder slot="6" layer="alt" param="13:_Preview_Filter"/>
+    </Focus>
+    <ChannelSettings columns="2" staggered="true" meterAfterRow="1">
+      <Knob row="1" column="1" param="0:_Threshold"/>
+      <Knob row="1" column="2" param="2:_Release"/>
+      <Knob row="2" column="1" param="1:_Attack"/>
+      <Knob row="2" column="2" param="9:_Dry"/>
+      <Knob row="3" column="1" param="6:_Hipass"/>
+      <Knob row="3" column="2" param="5:_Lowpass"/>
+      <Knob row="4" column="1" param="4:_Hold"/>
+      <Knob row="4" column="2" param="12:_Hysteresis"/>
+      <Knob row="5" column="1" param="14:_RMS_size"/>
+      <Knob row="5" column="2" param="3:_Pre_open"/>
+      <Knob row="6" column="1" param="10:_Wet"/>
+      <Switch param="13:_Preview_Filter" anchor="6:_Hipass"/>
+    </ChannelSettings>
+  </Module>
+
+  <Module id="reacomp" role="COMP" name="Standard Comp" originalName="VST: ReaComp (Cockos)" identitySuffix="reacomp.dll&lt;1919247213">
+    <Parameters>
+      <Parameter id="0:_Threshold" name="Threshold" label="THRESHOLD" kind="continuous" color="threshold"/>
+      <Parameter id="1:_Ratio" name="Ratio" label="RATIO" kind="continuous" color="neutral"/>
+      <Parameter id="2:_Attack" name="Attack" label="ATTACK" kind="continuous" color="drive"/>
+      <Parameter id="3:_Release" name="Release" label="RELEASE" kind="continuous" color="threshold"/>
+      <Parameter id="11:_Wet" name="Wet" label="MAKEUP" kind="continuous" color="neutral"/>
+      <Parameter id="14:_Knee" name="Knee" label="KNEE" kind="continuous" color="neutral"/>
+      <Parameter id="13:_RMS_size" name="RMS size" label="RMS" kind="continuous" color="neutral"/>
+      <Parameter id="16:_Auto_Release" name="Auto Release" label="AUTO RELEASE" kind="toggle" choices="2" color="threshold"/>
+      <Parameter id="15:_Auto_Make_Up_Gain" name="Auto Make Up Gain" label="AUTO MAKEUP" kind="toggle" choices="2" color="neutral"/>
+      <Parameter id="7:_Hipass" name="Hipass" label="HPF" kind="continuous" color="filter"/>
+      <Parameter id="6:_Lowpass" name="Lowpass" label="LPF" kind="continuous" color="filter"/>
+      <Parameter id="10:_Dry" name="Dry" label="DRY" kind="continuous" color="neutral"/>
+      <Parameter id="4:_Pre_comp" name="Pre-comp" label="PRE-COMP" kind="continuous" color="neutral"/>
+      <Parameter id="12:_Filter_Preview" name="Filter Preview" label="FILTER PREVIEW" kind="toggle" choices="2" color="neutral"/>
+    </Parameters>
+    <Meter source="host_named_config" key="GainReduction_dB"/>
+    <Inline from="ChannelSettings" row="1" press="module_bypass"/>
+    <Focus>
+      <Encoder slot="1" turn="module_type" press="module_bypass"/>
+      <Encoder slot="2" param="0:_Threshold"/>
+      <Encoder slot="3" param="1:_Ratio"/>
+      <Encoder slot="4" param="2:_Attack"/>
+      <Encoder slot="5" param="3:_Release" push="16:_Auto_Release"/>
+      <Encoder slot="6" param="11:_Wet" push="15:_Auto_Make_Up_Gain"/>
+      <Encoder slot="7" param="14:_Knee"/>
+      <Encoder slot="8" param="13:_RMS_size"/>
+      <Encoder slot="2" layer="alt" param="16:_Auto_Release"/>
+      <Encoder slot="3" layer="alt" param="15:_Auto_Make_Up_Gain"/>
+      <Encoder slot="4" layer="alt" param="7:_Hipass" push="12:_Filter_Preview"/>
+      <Encoder slot="5" layer="alt" param="6:_Lowpass"/>
+      <Encoder slot="6" layer="alt" param="10:_Dry"/>
+      <Encoder slot="7" layer="alt" param="4:_Pre_comp"/>
+      <Encoder slot="8" layer="alt" param="12:_Filter_Preview"/>
+    </Focus>
+    <ChannelSettings columns="2" staggered="true" meterAfterRow="1">
+      <Knob row="1" column="1" param="0:_Threshold"/>
+      <Knob row="1" column="2" param="1:_Ratio"/>
+      <Knob row="2" column="1" param="2:_Attack"/>
+      <Knob row="2" column="2" param="3:_Release"/>
+      <Knob row="3" column="2" param="11:_Wet"/>
+      <Knob row="4" column="1" param="14:_Knee"/>
+      <Knob row="4" column="2" param="13:_RMS_size"/>
+      <Knob row="5" column="1" param="7:_Hipass"/>
+      <Knob row="5" column="2" param="6:_Lowpass"/>
+      <Knob row="6" column="1" param="10:_Dry"/>
+      <Knob row="6" column="2" param="4:_Pre_comp"/>
+      <Switch param="16:_Auto_Release" anchor="3:_Release"/>
+      <Switch param="15:_Auto_Make_Up_Gain" anchor="11:_Wet"/>
+      <Switch param="12:_Filter_Preview" anchor="7:_Hipass"/>
+    </ChannelSettings>
+  </Module>
+
+  <Module id="1175" role="COMP" name="FET Comp" originalName="JS: 1175 Compressor" identitySuffix="sstillwell/1175">
+    <Parameters>
+      <Parameter id="0" name="Threshold (dB)" label="THRESHOLD" kind="continuous" unit="dB" color="threshold"/>
+      <Parameter id="2" name="Gain (dB)" label="OUTPUT" kind="continuous" unit="dB" color="neutral"/>
+      <Parameter id="3" name="Attack (uS)" label="ATTACK" kind="continuous" unit="us" color="drive"/>
+      <Parameter id="4" name="Release (mS)" label="RELEASE" kind="continuous" unit="ms" color="threshold"/>
+      <Parameter id="1" name="Ratio" label="RATIO" kind="choice" choices="10" minChoice="5" color="neutral"/>
+      <Parameter id="5" name="Mix (%)" label="MIX" kind="continuous" unit="%" color="neutral"/>
+    </Parameters>
+    <Meter source="native_mixer_only"/>
+    <Inline from="ChannelSettings" row="1" press="module_bypass"/>
+    <Focus>
+      <Encoder slot="1" turn="module_type" press="module_bypass"/>
+      <Encoder slot="2" param="0"/>
+      <Encoder slot="3" param="2"/>
+      <Encoder slot="4" param="3"/>
+      <Encoder slot="5" param="4"/>
+      <Encoder slot="6" param="1"/>
+      <Encoder slot="7" param="5"/>
+    </Focus>
+    <ChannelSettings columns="2" staggered="true" meterAfterRow="1">
+      <Knob row="1" column="1" param="0"/>
+      <Knob row="1" column="2" param="2"/>
+      <Knob row="2" column="1" param="3"/>
+      <Knob row="2" column="2" param="4"/>
+      <Knob row="3" column="1" param="1"/>
+      <Knob row="3" column="2" param="5"/>
+    </ChannelSettings>
+  </Module>
+
+  <Module id="fairlychildish" role="COMP" name="Tube Comp" originalName="JS: Fairly Childish Compressor/Limiter" identitySuffix="sstillwell/fairlychildish">
+    <Parameters>
+      <Parameter id="0" name="Threshold (dB)" label="THRESHOLD" kind="continuous" unit="dB" color="threshold"/>
+      <Parameter id="2" name="Makeup Gain" label="OUTPUT" kind="continuous" color="neutral"/>
+      <Parameter id="4" name="Time Constant" label="TIME CONST" kind="choice" choices="6" color="threshold"/>
+      <Parameter id="1" name="Bias" label="BIAS" kind="continuous" color="neutral"/>
+      <Parameter id="3" name="AGC" label="AGC" kind="choice" choices="4" minChoice="2" color="neutral"/>
+      <Parameter id="5" name="Level Detector RMS Window" label="RMS" kind="continuous" color="neutral"/>
+    </Parameters>
+    <Meter source="parameter" ident="7" name="Gain Reduction"/>
+    <Inline from="ChannelSettings" row="1" press="module_bypass"/>
+    <Focus>
+      <Encoder slot="1" turn="module_type" press="module_bypass"/>
+      <Encoder slot="2" param="0"/>
+      <Encoder slot="3" param="2"/>
+      <Encoder slot="4" param="4"/>
+      <Encoder slot="5" param="1"/>
+      <Encoder slot="6" param="3"/>
+      <Encoder slot="7" param="5"/>
+    </Focus>
+    <ChannelSettings columns="2" staggered="true" meterAfterRow="1">
+      <Knob row="1" column="1" param="0"/>
+      <Knob row="1" column="2" param="2"/>
+      <Knob row="2" column="1" param="4"/>
+      <Knob row="2" column="2" param="1"/>
+      <Knob row="3" column="1" param="3"/>
+      <Knob row="3" column="2" param="5"/>
+    </ChannelSettings>
+  </Module>
+
+  <Module id="deesser" role="TOOLS" name="De-Esser" originalName="JS: De-esser" identitySuffix="Liteon/deesser">
+    <Parameters>
+      <Parameter id="6" name="Ratio" label="RATIO" kind="continuous" color="neutral"/>
+      <Parameter id="7" name="Time Constants" label="TIME CONST" kind="choice" choices="3" color="threshold"/>
+      <Parameter id="5" name="Threshold (dB)" label="THRESHOLD" kind="continuous" unit="dB" color="threshold"/>
+      <Parameter id="3" name="Frequency (Hz)" label="FREQ" kind="continuous" unit="Hz" color="filter"/>
+      <Parameter id="4" name="Bandwidth (Oct)" label="BANDWIDTH" kind="continuous" unit="oct" color="filter"/>
+      <Parameter id="8" name="Gain (-inf/+24dB)" label="OUTPUT" kind="continuous" unit="dB" color="neutral"/>
+      <Parameter id="0" name="Processing" label="PROCESSING" kind="toggle" choices="2" color="neutral"/>
+      <Parameter id="1" name="Target Type" label="TARGET" kind="toggle" choices="2" color="neutral"/>
+      <Parameter id="2" name="Monitor" label="MONITOR" kind="toggle" choices="2" color="neutral"/>
+    </Parameters>
+    <Meter source="unavailable"/>
+    <Inline from="ChannelSettings" row="1" press="module_bypass"/>
+    <Focus>
+      <Encoder slot="1" turn="module_type" press="module_bypass"/>
+      <Encoder slot="2" param="6"/>
+      <Encoder slot="3" param="7"/>
+      <Encoder slot="4" param="5"/>
+      <Encoder slot="5" param="3" push="2"/>
+      <Encoder slot="6" param="4"/>
+      <Encoder slot="7" param="8"/>
+      <Encoder slot="2" layer="alt" param="0"/>
+      <Encoder slot="3" layer="alt" param="1"/>
+      <Encoder slot="4" layer="alt" param="2"/>
+    </Focus>
+    <ChannelSettings columns="2" staggered="true" meterAfterRow="1">
+      <Knob row="1" column="1" param="6"/>
+      <Knob row="1" column="2" param="7"/>
+      <Knob row="2" column="1" param="5"/>
+      <Knob row="3" column="1" param="3"/>
+      <Knob row="3" column="2" param="4"/>
+      <Knob row="4" column="1" param="8"/>
+      <Knob row="4" column="2" param="0"/>
+      <Knob row="5" column="1" param="1"/>
+      <Switch param="2" anchor="3"/>
+    </ChannelSettings>
+  </Module>
+
+  <Module id="transient2" role="TOOLS" name="Envelope Shaper" originalName="JS: Transient Controller 2" identitySuffix="ReaTeam JSFX/Dynamic/ersh_Transient Controller 2.jsfx">
+    <Parameters>
+      <Parameter id="0" name="Attack (%)" label="ATTACK" kind="continuous" unit="%" color="drive"/>
+      <Parameter id="1" name="Sustain (%)" label="SUSTAIN" kind="continuous" unit="%" color="neutral"/>
+      <Parameter id="3" name="Transient Detector decay" label="TRANS DECAY" kind="continuous" color="neutral"/>
+      <Parameter id="2" name="Output (dB)" label="OUTPUT" kind="continuous" unit="dB" color="neutral"/>
+      <Parameter id="4" name="Attack Detector decay" label="ATTACK DECAY" kind="continuous" color="drive"/>
+      <Parameter id="5" name="Sustain Detector decay" label="SUSTAIN DECAY" kind="continuous" color="neutral"/>
+      <Parameter id="7" name="Gain Release Rate dB/sec" label="RELEASE RATE" kind="continuous" color="threshold"/>
+      <Parameter id="6" name="Use slow gain release" label="SLOW RELEASE" kind="toggle" choices="2" color="threshold"/>
+    </Parameters>
+    <Meter source="unavailable"/>
+    <Inline from="ChannelSettings" row="1" press="module_bypass"/>
+    <Focus>
+      <Encoder slot="1" turn="module_type" press="module_bypass"/>
+      <Encoder slot="2" param="0"/>
+      <Encoder slot="3" param="1"/>
+      <Encoder slot="4" param="3"/>
+      <Encoder slot="5" param="2"/>
+      <Encoder slot="6" param="4"/>
+      <Encoder slot="7" param="5"/>
+      <Encoder slot="8" param="7" push="6"/>
+      <Encoder slot="2" layer="alt" param="6"/>
+    </Focus>
+    <ChannelSettings columns="2" staggered="true" meterAfterRow="1">
+      <Knob row="1" column="1" param="0"/>
+      <Knob row="1" column="2" param="1"/>
+      <Knob row="2" column="1" param="3"/>
+      <Knob row="2" column="2" param="2"/>
+      <Knob row="3" column="1" param="4"/>
+      <Knob row="3" column="2" param="5"/>
+      <Knob row="4" column="1" param="7"/>
+      <Switch param="6" anchor="7"/>
+    </ChannelSettings>
+  </Module>
+
+  <Module id="datube" role="SAT" name="Tube Saturation" originalName="JS: JClones_DaTube" identitySuffix="JSFXClones/jsfx/JClones_DaTube.jsfx">
+    <Parameters>
+      <Parameter id="0" name="Drive, %" label="DRIVE" kind="continuous" unit="%" color="drive"/>
+      <Parameter id="2" name="Output Gain, dB" label="OUTPUT" kind="continuous" unit="dB" color="neutral"/>
+      <Parameter id="1" name="Balance, %" label="BALANCE" kind="continuous" unit="%" color="neutral"/>
+      <Parameter id="3" name="Bit Reduction" label="BIT REDUCE" kind="toggle" choices="2" color="neutral"/>
+      <Parameter id="4" name="Fold Back" label="FOLD BACK" kind="toggle" choices="2" color="neutral"/>
+    </Parameters>
+    <Meter source="not_applicable"/>
+    <Inline from="ChannelSettings" row="1" press="module_bypass"/>
+    <Focus>
+      <Encoder slot="1" turn="module_type" press="module_bypass"/>
+      <Encoder slot="2" param="0" push="3"/>
+      <Encoder slot="3" param="2" push="4"/>
+      <Encoder slot="4" param="1"/>
+      <Encoder slot="5" param="3"/>
+      <Encoder slot="6" param="4"/>
+    </Focus>
+    <ChannelSettings columns="2" staggered="true" meterAfterRow="1">
+      <Knob row="1" column="1" param="0"/>
+      <Knob row="1" column="2" param="2"/>
+      <Knob row="2" column="1" param="1"/>
+      <Switch param="3" anchor="0"/>
+      <Switch param="4" anchor="2"/>
+    </ChannelSettings>
+  </Module>
+
+  <Module id="dutape" role="SAT" name="Tape Saturation" originalName="JS: JClones_DuTape" identitySuffix="JSFXClones/jsfx/JClones_DuTape.jsfx">
+    <Parameters>
+      <Parameter id="0" name="Input, dB" label="INPUT" kind="continuous" unit="dB" color="drive"/>
+      <Parameter id="1" name="Output, dB" label="OUTPUT" kind="continuous" unit="dB" color="neutral"/>
+      <Parameter id="2" name="Machine Brand" label="MACHINE" kind="choice" choices="6" color="neutral"/>
+      <Parameter id="3" name="Speed" label="SPEED" kind="choice" choices="3" color="neutral"/>
+      <Parameter id="4" name="Noise Reduction" label="NOISE RED" kind="choice" choices="4" color="neutral"/>
+      <Parameter id="5" name="Dithering" label="DITHER" kind="toggle" choices="2" color="neutral"/>
+    </Parameters>
+    <Meter source="not_applicable"/>
+    <Inline from="ChannelSettings" row="1" press="module_bypass"/>
+    <Focus>
+      <Encoder slot="1" turn="module_type" press="module_bypass"/>
+      <Encoder slot="2" param="0"/>
+      <Encoder slot="3" param="1"/>
+      <Encoder slot="4" param="2"/>
+      <Encoder slot="5" param="3"/>
+      <Encoder slot="6" param="4" push="5"/>
+      <Encoder slot="7" param="5"/>
+    </Focus>
+    <ChannelSettings columns="2" staggered="true" meterAfterRow="1">
+      <Knob row="1" column="1" param="0"/>
+      <Knob row="1" column="2" param="1"/>
+      <Knob row="2" column="1" param="2"/>
+      <Knob row="2" column="2" param="3"/>
+      <Knob row="3" column="1" param="4"/>
+      <Switch param="5" anchor="4"/>
+    </ChannelSettings>
+  </Module>
+
+  <Module id="tapehead" role="SAT" name="Tape Head" originalName="JS: JClones_TapeHead" identitySuffix="JSFXClones/jsfx/JClones_TapeHead.jsfx">
+    <Parameters>
+      <Parameter id="0" name="Drive" label="DRIVE" kind="continuous" color="drive"/>
+      <Parameter id="1" name="Trim, dB" label="OUTPUT" kind="continuous" unit="dB" color="neutral"/>
+      <Parameter id="2" name="Color" label="COLOR" kind="choice" choices="3" color="neutral"/>
+      <Parameter id="3" name="Clip" label="CLIP" kind="toggle" choices="2" color="neutral"/>
+    </Parameters>
+    <Meter source="not_applicable"/>
+    <Inline from="ChannelSettings" row="1" press="module_bypass"/>
+    <Focus>
+      <Encoder slot="1" turn="module_type" press="module_bypass"/>
+      <Encoder slot="2" param="0"/>
+      <Encoder slot="3" param="1"/>
+      <Encoder slot="4" param="2" push="3"/>
+      <Encoder slot="5" param="3"/>
+    </Focus>
+    <ChannelSettings columns="2" staggered="true" meterAfterRow="1">
+      <Knob row="1" column="1" param="0"/>
+      <Knob row="1" column="2" param="1"/>
+      <Knob row="2" column="1" param="2"/>
+      <Switch param="3" anchor="2"/>
+    </ChannelSettings>
+  </Module>
+
+  <Module id="realimit" role="LIMIT" name="Brickwall Limiter" originalName="VST: ReaLimit (Cockos)" identitySuffix="realimit.dll&lt;1919708532">
+    <Parameters>
+      <Parameter id="0:_Threshold" name="Threshold" label="THRESHOLD" kind="continuous" color="threshold"/>
+      <Parameter id="2:_Release" name="Release" label="RELEASE RATE" kind="continuous" color="threshold"/>
+      <Parameter id="1:_Ceiling" name="Ceiling" label="CEILING" kind="continuous" color="neutral"/>
+    </Parameters>
+    <Meter source="host_named_config" key="GainReduction_dB"/>
+    <Inline from="ChannelSettings" row="1" press="module_bypass"/>
+    <Focus>
+      <Encoder slot="1" turn="module_type" press="module_bypass"/>
+      <Encoder slot="2" param="0:_Threshold"/>
+      <Encoder slot="3" param="2:_Release"/>
+      <Encoder slot="4" param="1:_Ceiling"/>
+    </Focus>
+    <ChannelSettings columns="2" staggered="true" meterAfterRow="1">
+      <Knob row="1" column="1" param="0:_Threshold"/>
+      <Knob row="1" column="2" param="2:_Release"/>
+      <Knob row="2" column="1" param="1:_Ceiling"/>
+    </ChannelSettings>
+  </Module>
+
+</ChannelStrip>
