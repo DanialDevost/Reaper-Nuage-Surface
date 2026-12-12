@@ -6014,7 +6014,8 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
     consoleSectionFrame(dc,width,encoder+1,height,base,header,7);
     for(int i=0;i<8;++i)if(selectedBank[i]){
       const int x=i*width/8,right=(i+1)*width/8;
-      consoleOutline(dc,x+3,meters+4,right-x-6,encoder-meters-8,mixColor(header,ink,.55),6);
+      // Stay outside the live GR gutter (x+3) and volume readout.
+      consoleOutline(dc,x+1,meters+4,right-x-2,encoder-meters-8,mixColor(header,ink,.55),6);
     }
   }
   if(g_routeMenu.open&&g_routeMenu.panel==panel&&routeMenuValid()){
