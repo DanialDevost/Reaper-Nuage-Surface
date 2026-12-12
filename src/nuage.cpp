@@ -166,10 +166,9 @@ static void drawPanDot(HDC dc,int centerX,int centerY,int diameter){
 }
 static HWND g_windows[2]{};
 static HBITMAP g_frameBuffers[2]{};
-static void* g_frameBits[2]{};
-static NuageGPU::Renderer g_gpu[2];
-static bool g_gpuActive[2]{},g_gpuFailed[2]{};
-static RECT g_gpuBaseDirty[2]{};
+static NuageGPU::Renderer g_gpu[3];
+static bool g_gpuActive[3]{},g_gpuFailed[3]{};
+static bool g_gpuRecording=false;
 static int g_gpuPaintPanel=-1;
 static std::string windowSettingsPath();
 static bool gpuRequested(){
@@ -181,9 +180,9 @@ static bool gpuRequested(){
   return enabled;
 }
 struct GPUPaintScope {
-  int prior;
-  explicit GPUPaintScope(int p):prior(g_gpuPaintPanel){g_gpuPaintPanel=g_gpuActive[p]?p:-1;}
-  ~GPUPaintScope(){g_gpuPaintPanel=prior;}
+  int prior;bool recording;
+  explicit GPUPaintScope(int p,bool full=false):prior(g_gpuPaintPanel),recording(g_gpuRecording){g_gpuPaintPanel=g_gpuActive[p]?p:-1;g_gpuRecording=full&&g_gpuPaintPanel>=0;}
+  ~GPUPaintScope(){g_gpuPaintPanel=prior;g_gpuRecording=recording;}
 };
 static void gpuDirty(HWND hwnd,int x,int y,int w,int h){
   if(!hwnd||w<=0||h<=0)return;
@@ -191,7 +190,7 @@ static void gpuDirty(HWND hwnd,int x,int y,int w,int h){
 }
 static void failGPU(int panel){
   g_gpu[panel].reset();g_gpuActive[panel]=false;g_gpuFailed[panel]=true;
-  OutputDebugStringA("[ReaNuage] Direct2D failed; ILP2 reverted to GDI for this session.\n");
+  OutputDebugStringA("[ReaNuage] Direct2D failed; display reverted to GDI for this session.\n");
 }
 static HDC g_frameDCs[2]{};
 static HGDIOBJ g_frameOld[2]{};
@@ -213,7 +212,7 @@ struct PerfScope {
 static bool g_livePaintPending[2]{};
 static void releaseFrameBuffer(int panel){
   if(panel<0||panel>=2)return;
-  g_gpu[panel].reset();g_gpuActive[panel]=false;g_frameBits[panel]=nullptr;g_gpuBaseDirty[panel]={};
+  g_gpu[panel].reset();g_gpuActive[panel]=false;
   if(g_frameDCs[panel]){
     if(g_frameOld[panel])SelectObject(g_frameDCs[panel],g_frameOld[panel]);
     DeleteDC(g_frameDCs[panel]);g_frameDCs[panel]=nullptr;
@@ -1937,15 +1936,18 @@ static void releaseDrawObjects(){
 }
 static void rect(HDC dc,int x,int y,int w,int h,COLORREF c){
   if(w<=0||h<=0)return;
+  if(g_gpuPaintPanel>=0){if(g_gpuRecording)g_gpu[g_gpuPaintPanel].addFill(x,y,w,h,c);return;}
   RECT r{x,y,x+w,y+h};
   FillRect(dc,&r,cachedBrush(c));
 }
 static void line(HDC dc,int x1,int y1,int x2,int y2,COLORREF c,int width=1){
+  if(g_gpuPaintPanel>=0){if(g_gpuRecording)g_gpu[g_gpuPaintPanel].addLine(x1+.5f,y1+.5f,x2+.5f,y2+.5f,c,float(width));return;}
   auto old=SelectObject(dc,cachedPen(c,width));
   MoveToEx(dc,x1,y1,nullptr);LineTo(dc,x2,y2);
   SelectObject(dc,old);
 }
 static void label(HDC dc,const std::string &s,int x,int y,int w,int h,int px,COLORREF color,bool center=false,bool bold=false){
+  if(g_gpuPaintPanel>=0){if(g_gpuRecording)g_gpu[g_gpuPaintPanel].addText(s,x,y,w,h,px,color,center?0:1,bold);return;}
   auto of=SelectObject(dc,cachedFont(px,bold));
   SetBkMode(dc,TRANSPARENT);SetTextColor(dc,color);
   RECT r{x,y,x+w,y+h};
@@ -3460,6 +3462,7 @@ static void consoleRackHeader(HDC dc,int x,int y,int w,int h,COLORREF head,bool 
 }
 static void consoleOutline(HDC dc,int x,int y,int w,int h,COLORREF color,int radius=5){
   if(w<4||h<4)return;
+  if(g_gpuPaintPanel>=0){if(g_gpuRecording)g_gpu[g_gpuPaintPanel].addRound(x,y,w,h,radius*.5f,color);return;}
   auto pen=SelectObject(dc,cachedPen(color,1));
   auto brush=SelectObject(dc,GetStockObject(NULL_BRUSH));
   RoundRect(dc,x,y,x+w,y+h,radius,radius);
@@ -3467,6 +3470,7 @@ static void consoleOutline(HDC dc,int x,int y,int w,int h,COLORREF color,int rad
 }
 static void consoleSlot(HDC dc,int x,int y,int w,int h,COLORREF bg,COLORREF edge,int radius=3){
   if(w<3||h<3)return;
+  if(g_gpuPaintPanel>=0){if(g_gpuRecording)g_gpu[g_gpuPaintPanel].addRound(x,y,w,h,radius*.5f,edge,bg,true);return;}
   auto pen=SelectObject(dc,cachedPen(edge,1));
   auto brush=SelectObject(dc,cachedBrush(bg));
   RoundRect(dc,x,y,x+w,y+h,radius,radius);
@@ -5602,10 +5606,6 @@ static void paintNuendoMeter(HDC dc,int x,int bottom,int w,int h,int fullH){
 static void meterDirty(HWND hwnd,int x,int y,int w,int h){
   if(!hwnd||w<=0||h<=0)return;
   RECT r{x,y,x+w,y+h};
-  if(g_gpuPaintPanel>=0){
-    auto& dirty=g_gpuBaseDirty[g_gpuPaintPanel];RECT merged{};
-    UnionRect(&merged,&dirty,&r);dirty=merged;
-  }
   InvalidateRect(hwnd,&r,FALSE);
 }
 static bool paintMeterBars(HDC dc,HWND hwnd,MediaTrack* tr,int left,int top,int width,int height,
@@ -5623,7 +5623,7 @@ static bool paintMeterBars(HDC dc,HWND hwnd,MediaTrack* tr,int left,int top,int 
   const int gap=focus?(width>=ch*3?1:0):(width>=ch*4?2:width>=ch*2?1:0);
   const int usable=std::max(ch,width-gap*(ch-1)),bottom=top+height;
   const bool reset=full||ch!=state.channels;
-  if(reset){rect(dc,left,top,width,height,bg);state.height.fill(0);if(ch!=state.channels)state.quietSince=0;state.channels=ch;}
+  if(reset){if(g_gpuPaintPanel!=2)rect(dc,left,top,width,height,bg);state.height.fill(0);if(ch!=state.channels)state.quietSince=0;state.channels=ch;}
   state.lastPoll=now;state.lastPlayState=play;
   const auto& sample=meterSample(tr,ch,now);
   bool signal=false;
@@ -5737,12 +5737,14 @@ static bool paintMeterSides(HDC dc,HWND hwnd,MediaTrack* tr,int left,int top,int
   const int yy=std::clamp(top+(int)std::lround(clamp01(depth)*(height-1)),top+radius,std::max(top+radius,top+height-1-radius));
   if(arrowW>=3&&(full||yy!=state.arrowY)){
     const int old=state.arrowY;
-    if(full)rect(dc,arrowX,top,arrowW,height,bg);
-    else if(old>=0)rect(dc,arrowX,std::max(top,old-radius),arrowW,std::min(top+height,old+radius+1)-std::max(top,old-radius),bg);
-    const COLORREF marker=mixColor(ink,contrastInk(bg),.80);
-    POINT p[]={{arrowX,yy},{arrowX+arrowW-1,yy-radius},{arrowX+arrowW-1,yy+radius}};
-    auto pen=SelectObject(dc,GetStockObject(NULL_PEN));auto brush=SelectObject(dc,cachedBrush(marker));
-    Polygon(dc,p,3);SelectObject(dc,brush);SelectObject(dc,pen);
+    if(g_gpuPaintPanel<0){
+      if(full)rect(dc,arrowX,top,arrowW,height,bg);
+      else if(old>=0)rect(dc,arrowX,std::max(top,old-radius),arrowW,std::min(top+height,old+radius+1)-std::max(top,old-radius),bg);
+      const COLORREF marker=mixColor(ink,contrastInk(bg),.80);
+      POINT p[]={{arrowX,yy},{arrowX+arrowW-1,yy-radius},{arrowX+arrowW-1,yy+radius}};
+      auto pen=SelectObject(dc,GetStockObject(NULL_PEN));auto brush=SelectObject(dc,cachedBrush(marker));
+      Polygon(dc,p,3);SelectObject(dc,brush);SelectObject(dc,pen);
+    }
     state.arrowY=yy;
     if(full||old<0)meterDirty(hwnd,arrowX,top,arrowW,height);
     else{const int lo=std::max(top,std::min(old,yy)-radius),hi=std::min(top+height,std::max(old,yy)+radius+1);meterDirty(hwnd,arrowX,lo,arrowW,hi-lo);}
@@ -5767,7 +5769,7 @@ static bool paintMeterFader(HDC dc,HWND hwnd,LiveMeterLayout& l,int panel,int st
   if(full||l.gain!=gain){
     l.gain=gain;
     rect(dc,x+3,l.bottom+Y(3),w-6,Y(17),l.bg);
-    label(dc,l.gain,x+3,l.bottom+Y(3),w-6,Y(17),std::max(8,Y(11)),mixColor(l.ink,contrastInk(l.bg),.86),true);
+    if(g_gpuPaintPanel<0)label(dc,l.gain,x+3,l.bottom+Y(3),w-6,Y(17),std::max(8,Y(11)),mixColor(l.ink,contrastInk(l.bg),.86),true);
     meterDirty(hwnd,x+3,l.bottom+Y(3),w-6,Y(17));dirty=true;
   }
   return dirty;
@@ -5839,12 +5841,19 @@ static void gpuModuleGR(NuageGPU::Renderer& out,const LiveGR& m){
     out.text(buf,UINT32(std::wcslen(buf)),m.tx,m.ty,m.tw,m.th,m.font,m.ink,true);
   }
 }
+static void gpuArrow(NuageGPU::Renderer& out,const MeterSideState& state,int x,int top,int height,int w,COLORREF bg,COLORREF ink){
+  if(w<3||height<1||state.arrowY<0)return;
+  const int radius=std::max(1,std::min({4,w-1,std::max(1,(height-1)/2)}));
+  out.fill(x,top,w,height,bg);out.clip(x,top,w,height);
+  out.triangle(x,state.arrowY,w,radius,mixColor(ink,contrastInk(bg),.80));out.unclip();
+}
 static void gpuPanelMeters(NuageGPU::Renderer& out,int panel){
   for(const auto& meter:g_liveGR[panel])gpuModuleGR(out,meter);
   const auto& m=g_focusMeter[panel];
   if(m.track&&m.pixels.channels>0){
     gpuPeakBars(out,m.pixels,m.x,m.y,m.w,m.h,m.bg,m.ink,m.font,true);
     gpuCompressorGR(out,m.side,m.x,m.y,m.h,m.grW,m.grInk,m.grBg);
+    gpuArrow(out,m.side,m.x+m.w,m.y,m.h,m.arrowW,m.bg,m.ink);
     return;
   }
   for(const auto& l:g_liveMeters[panel]){
@@ -5852,6 +5861,11 @@ static void gpuPanelMeters(NuageGPU::Renderer& out,int panel){
     const int left=l.x+l.scaleW,width=l.right-l.faderW-left,h=l.bottom-l.top;
     gpuPeakBars(out,l.pixels,left,l.top,width,h,l.bg,l.ink,std::max(8,(int)std::lround(10*l.height/768.)),false);
     gpuCompressorGR(out,l.side,left,l.top,h,l.scaleW-3,l.grInk,l.grBg);
+    gpuArrow(out,l.side,left+width,l.top,h,l.faderW-3,l.bg,l.ink);
+    auto Y=[&](int v){return (int)std::lround(v*l.height/768.);};
+    const std::wstring gain(l.gain.begin(),l.gain.end());
+    out.fill(l.x+3,l.bottom+Y(3),l.right-l.x-6,Y(17),l.bg);
+    out.text(gain.c_str(),UINT32(gain.size()),l.x+3,l.bottom+Y(3),l.right-l.x-6,Y(17),std::max(8,Y(11)),mixColor(l.ink,contrastInk(l.bg),.86));
   }
 }
 static void paintFocusMeterLive(HDC dc,int panel){
@@ -6022,7 +6036,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
   std::array<MediaTrack*,8> previousTracks{};
   std::array<MeterPixels,8> previousPixels{};
   for(int i=0;i<8;++i){previousTracks[i]=g_liveMeters[panel][i].tr;previousPixels[i]=g_liveMeters[panel][i].pixels;}
-  g_gpu[panel].clearCurves();
+  g_gpu[panel].clearCurves();g_gpu[panel].setSceneScale(1.f,1.f);
   g_liveGR[panel].clear();g_stripHits[panel].clear();g_focusMeter[panel]=FocusMeter{};for(auto& m:g_liveMeters[panel])m=LiveMeterLayout{};
   RECT bounds{};GetClientRect(hwnd,&bounds);
   const int width=std::max(1,(int)bounds.right),height=std::max(1,(int)bounds.bottom);
@@ -6069,9 +6083,9 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
       const COLORREF hi=contrastInk(header);
       const int lamp=std::max(5,Y(10)),ly=top+(hh-lamp)/2;
       const COLORREF lampColor=expanded?mixColor(header,rackTint(TintEQ),.65):mixColor(header,contrastInk(hi),.65);
-      auto ob=SelectObject(dc,cachedBrush(lampColor));
-      auto op=SelectObject(dc,GetStockObject(NULL_PEN));
-      Ellipse(dc,x+7,ly,x+7+lamp,ly+lamp);SelectObject(dc,op);SelectObject(dc,ob);
+      if(g_gpuPaintPanel>=0)g_gpu[panel].addEllipse(x+7+lamp*.5f,ly+lamp*.5f,lamp*.5f,lampColor);
+      else{auto ob=SelectObject(dc,cachedBrush(lampColor));auto op=SelectObject(dc,GetStockObject(NULL_PEN));
+        Ellipse(dc,x+7,ly,x+7+lamp,ly+lamp);SelectObject(dc,op);SelectObject(dc,ob);}
       std::string rn=g_rackNames[r];for(char& c:rn)if(c>='a'&&c<='z')c-=32;
       label(dc,rn,x+7+lamp+5,top,w-7-lamp-9,hh,font(10),hi,false,true);
       if(!expanded)continue;
@@ -6539,7 +6553,7 @@ static LRESULT CALLBACK winProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
       const DWORD age=now-g_lastFullPaint[panel];
       const DWORD safety=menu?50:(play&5)?500:1000;
       const bool noticeExpired=!g_routeNotice.empty()&&(int)(g_routeNoticeUntil-now)<=0&&(int)(g_routeNoticeUntil-g_lastFullPaint[panel])>0;
-      if(!g_frameDCs[panel]||!g_lastFullPaint[panel]||age>=safety||
+      if((!g_gpuActive[panel]&&!g_frameDCs[panel])||!g_lastFullPaint[panel]||age>=safety||
          (refresh.changed&&age>=100)||noticeExpired){
         g_livePaintPending[panel]=false;InvalidateRect(hwnd,nullptr,FALSE);
       }else if(!menu&&!GetUpdateRect(hwnd,nullptr,FALSE)){
@@ -6660,58 +6674,53 @@ static LRESULT CALLBACK winProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
       int w=std::max(1,static_cast<int>(r.right)),h=std::max(1,static_cast<int>(r.bottom));
       const int panel=(int)GetWindowLongPtr(hwnd,GWLP_USERDATA);
       if(panel<0||panel>=2){EndPaint(hwnd,&ps);return 0;}
-      if(!g_frameDCs[panel]||!g_frameBuffers[panel]||g_frameW[panel]!=w||g_frameH[panel]!=h){
-        releaseFrameBuffer(panel);
-        g_frameDCs[panel]=CreateCompatibleDC(dc);
-        if(gpuRequested()&&!g_gpuFailed[panel])
-          g_frameBuffers[panel]=NuageGPU::createFrame(dc,w,h,&g_frameBits[panel]);
-        if(!g_frameBuffers[panel]||!g_frameBits[panel]){
-          if(g_frameBuffers[panel])DeleteObject(g_frameBuffers[panel]);
-          g_frameBits[panel]=nullptr;g_frameBuffers[panel]=CreateCompatibleBitmap(dc,w,h);
+      const bool fullRegion=ps.rcPaint.left==0&&ps.rcPaint.top==0&&ps.rcPaint.right>=w&&ps.rcPaint.bottom>=h;
+      const bool menu=g_routeMenu.open&&g_routeMenu.panel==panel;
+      const bool notice=!g_routeNotice.empty()&&(LONG)(g_routeNoticeUntil-GetTickCount())>0;
+      bool want=gpuRequested()&&!g_gpuFailed[panel]&&!menu&&!notice;
+      const bool resized=g_frameW[panel]!=w||g_frameH[panel]!=h;
+      if(resized)releaseFrameBuffer(panel);
+      if(want&&!g_gpu[panel].prepare(hwnd,w,h)){failGPU(panel);want=false;}
+      const bool changed=want!=g_gpuActive[panel];
+      if(changed){
+        if(want){
+          if(g_frameDCs[panel]){if(g_frameOld[panel])SelectObject(g_frameDCs[panel],g_frameOld[panel]);DeleteDC(g_frameDCs[panel]);g_frameDCs[panel]=nullptr;g_frameOld[panel]=nullptr;}
+          if(g_frameBuffers[panel]){DeleteObject(g_frameBuffers[panel]);g_frameBuffers[panel]=nullptr;}
+        }else g_gpu[panel].reset();
+      }
+      g_gpuActive[panel]=want;g_frameW[panel]=w;g_frameH[panel]=h;
+      const bool fast=!changed&&!resized&&g_livePaintPending[panel]&&!fullRegion&&g_lastFullPaint[panel]!=0&&!menu;
+      g_livePaintPending[panel]=false;
+      auto stamp=[&](){
+        g_lastFullPaint[panel]=g_lastControlPaint[panel]=GetTickCount();
+        auto& refresh=g_panelRefresh[panel];refresh.project=wheelProject();
+        refresh.change=apiProjectChangeCount?apiProjectChangeCount(refresh.project):-1;
+        refresh.play=apiPlayState?apiPlayState():0;refresh.lastProbe=g_lastFullPaint[panel];refresh.changed=false;
+      };
+      if(want){
+        if(changed||resized||(!fast&&(g_perfDisplay||!g_lastFullPaint[panel]))){
+          GPUPaintScope scope(panel,true);paintPanel(nullptr,hwnd,panel);stamp();
         }
+        bool presented=false;
+        {PerfScope perf(PerfBlit);presented=g_gpu[panel].setRamp(meterRamp(),g_rackTintRevision)&&
+          g_gpu[panel].present([&](NuageGPU::Renderer& out){gpuPanelMeters(out,panel);});}
+        if(presented){EndPaint(hwnd,&ps);return 0;}
+        failGPU(panel);InvalidateRect(hwnd,nullptr,FALSE);
+      }
+      bool created=false;
+      if(!g_frameDCs[panel]||!g_frameBuffers[panel]){
+        releaseFrameBuffer(panel);g_frameDCs[panel]=CreateCompatibleDC(dc);g_frameBuffers[panel]=CreateCompatibleBitmap(dc,w,h);
         if(g_frameDCs[panel]&&g_frameBuffers[panel]){
           g_frameOld[panel]=SelectObject(g_frameDCs[panel],g_frameBuffers[panel]);
-          if(g_frameOld[panel]&&g_frameOld[panel]!=HGDI_ERROR){g_frameW[panel]=w;g_frameH[panel]=h;}
-          else {g_frameOld[panel]=nullptr;releaseFrameBuffer(panel);}
+          if(g_frameOld[panel]&&g_frameOld[panel]!=HGDI_ERROR){g_frameW[panel]=w;g_frameH[panel]=h;created=true;}
+          else{g_frameOld[panel]=nullptr;releaseFrameBuffer(panel);}
         }
       }
-      if(g_frameDCs[panel]&&g_frameBuffers[panel]){
-        const bool fullRegion=ps.rcPaint.left==0&&ps.rcPaint.top==0&&ps.rcPaint.right>=w&&ps.rcPaint.bottom>=h;
-        const bool menu=g_routeMenu.open&&g_routeMenu.panel==panel;
-        bool want=gpuRequested()&&!g_gpuFailed[panel]&&g_frameBits[panel]&&!menu;
-        if(want&&!g_gpu[panel].prepare(hwnd,w,h)){failGPU(panel);want=false;}
-        const bool modeChanged=want!=g_gpuActive[panel];
-        if(!want&&g_gpuActive[panel])g_gpu[panel].reset();
-        g_gpuActive[panel]=want;
-        const bool fast=!modeChanged&&g_livePaintPending[panel]&&!fullRegion&&g_lastFullPaint[panel]!=0&&!menu;
-        g_livePaintPending[panel]=false;
-        if(modeChanged||(!fast&&(g_perfDisplay||!g_lastFullPaint[panel]))){
-          {GPUPaintScope scope(panel);paintPanel(g_frameDCs[panel],hwnd,panel);}
-          if(want)g_gpuBaseDirty[panel]={0,0,w,h};
-          g_lastFullPaint[panel]=g_lastControlPaint[panel]=GetTickCount();
-          auto& refresh=g_panelRefresh[panel];refresh.project=wheelProject();
-          refresh.change=apiProjectChangeCount?apiProjectChangeCount(refresh.project):-1;
-          refresh.play=apiPlayState?apiPlayState():0;refresh.lastProbe=g_lastFullPaint[panel];refresh.changed=false;
-        }
-        const RECT& dirty=ps.rcPaint;
-        {PerfScope perf(PerfBlit);
-          bool presented=false;
-          if(g_gpuActive[panel]){
-            auto& renderer=g_gpu[panel];
-            presented=renderer.upload(g_frameBits[panel],g_gpuBaseDirty[panel])&&
-              renderer.setRamp(meterRamp(),g_rackTintRevision)&&
-              renderer.present([&](NuageGPU::Renderer& out){gpuPanelMeters(out,panel);});
-            g_gpuBaseDirty[panel]={};
-            if(!presented){
-              failGPU(panel);
-              paintPanel(g_frameDCs[panel],hwnd,panel);
-              // A partially validated paint must not leave blank GPU-only wells.
-              InvalidateRect(hwnd,nullptr,FALSE);
-            }
-          }
-          if(!presented)BitBlt(dc,dirty.left,dirty.top,dirty.right-dirty.left,dirty.bottom-dirty.top,g_frameDCs[panel],dirty.left,dirty.top,SRCCOPY);
-        }
-      }
+      if(g_frameDCs[panel]&&g_frameBuffers[panel]&&g_frameOld[panel]){
+        if(created||changed||!fast||!g_lastFullPaint[panel]){paintPanel(g_frameDCs[panel],hwnd,panel);stamp();}
+        const RECT& dirty=ps.rcPaint;PerfScope perf(PerfBlit);
+        BitBlt(dc,dirty.left,dirty.top,dirty.right-dirty.left,dirty.bottom-dirty.top,g_frameDCs[panel],dirty.left,dirty.top,SRCCOPY);
+      }else{paintPanel(dc,hwnd,panel);stamp();}
       EndPaint(hwnd,&ps);return 0;}
     case WM_KEYDOWN:{
       // Only explicit navigation inside this panel's open routing menu
@@ -7562,7 +7571,7 @@ static void invoke(int a){
  }
  redrawNuageRacks();refresh(true);
 }
-static void freeBuffer(){if(buffer&&oldBitmap)SelectObject(buffer,oldBitmap);if(bitmap)DeleteObject(bitmap);if(buffer)DeleteDC(buffer);buffer=nullptr;bitmap=nullptr;oldBitmap=nullptr;bw=bh=0;meterOnlyPaint=false;masterMeterTrack=nullptr;masterMeterPixels={};g_masterLiveGR.clear();}
+static void freeBuffer(){g_gpu[2].reset();g_gpuActive[2]=false;if(buffer&&oldBitmap)SelectObject(buffer,oldBitmap);if(bitmap)DeleteObject(bitmap);if(buffer)DeleteDC(buffer);buffer=nullptr;bitmap=nullptr;oldBitmap=nullptr;bw=bh=0;meterOnlyPaint=false;masterMeterTrack=nullptr;masterMeterPixels={};g_masterLiveGR.clear();}
 static void save(){if(!window)return;WINDOWPLACEMENT wp{};wp.length=sizeof(wp);if(!GetWindowPlacement(window,&wp))return;auto ini=windowSettingsPath();auto set=[&](const char* key,int v){auto str=std::to_string(v);WritePrivateProfileStringA("Master",key,str.c_str(),ini.c_str());};set("Left",wp.rcNormalPosition.left);set("Top",wp.rcNormalPosition.top);set("Right",wp.rcNormalPosition.right);set("Bottom",wp.rcNormalPosition.bottom);set("Maximized",IsZoomed(window)?1:0);}
 static void masterMeter(HDC dc,MediaTrack* tr,int x,int y,int w,int h){
   const COLORREF bg=rgb(12,16,19);rect(dc,x,y,w,h,bg);if(!routeValid(tr))return;
@@ -7587,11 +7596,11 @@ static void masterDirty(int x,int y,int w,int h){
   InvalidateRect(window,&r,FALSE);
 }
 static void masterFastMeters(){
-  if(!buffer||!bitmap||!oldBitmap||!IsWindowVisible(window)||IsIconic(window)||pickerOpen()||
+  if(!buffer||(!g_gpuActive[2]&&(!bitmap||!oldBitmap))||!IsWindowVisible(window)||IsIconic(window)||pickerOpen()||
     GetUpdateRect(window,nullptr,FALSE)||page!=meterPage||sub!=meterSub||processingPage!=meterModule||
     (!g_routeNotice.empty()&&(LONG)(g_routeNoticeUntil-GetTickCount())>0))return;
   auto* tr=selected();if(!routeValid(tr)||tr!=masterMeterTrack)return;
-  PerfScope perf(PerfLive);++g_meterPerf.meterTicks[2];bool dirty=false;
+  GPUPaintScope scope(2);PerfScope perf(PerfLive);++g_meterPerf.meterTicks[2];bool dirty=false;
   const auto& r=masterMeterRect;
   dirty|=paintMeterBars(buffer,window,tr,r.left,r.top,r.right-r.left,r.bottom-r.top,rgb(12,16,19),masterMeterPixels,false,true,masterMeterInk,std::max(6,MulDiv(9,bh,480)));
   if(!g_masterLiveGR.empty()){
@@ -7662,6 +7671,7 @@ static void paintMarkerOverview(HDC dc){
 }
 static void paint(HDC dc,int w,int h){
  g_masterLiveGR.clear();masterMeterTrack=nullptr;meterPage=page;meterSub=sub;meterModule=processingPage;
+ if(g_gpuPaintPanel==2){g_gpu[2].clearCurves();g_gpu[2].setSceneScale(w/800.f,h/480.f);}
  const int saved=SaveDC(dc);SetMapMode(dc,MM_ANISOTROPIC);SetWindowExtEx(dc,800,480,nullptr);SetViewportExtEx(dc,w,h,nullptr);
  rect(dc,0,0,800,480,rgb(0,0,0));rect(dc,5,36,790,358,rgb(91,91,91));line(dc,5,36,795,36,rgb(149,149,149));rect(dc,3,397,794,83,rgb(46,47,46));line(dc,4,397,796,397,rgb(160,160,160),2);
  paintGraphs(dc);paintMarkerOverview(dc);
@@ -7732,17 +7742,51 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
  switch(msg){
  case WM_ERASEBKGND:return 1;
  case WM_TIMER:if(g_perfDisplay&&IsWindowVisible(hwnd)&&!IsIconic(hwnd)){
-   const DWORD now=GetTickCount();if(!lastModelRefresh||now-lastModelRefresh>=100){lastModelRefresh=now;refresh();}
+   const DWORD now=GetTickCount();if(!lastModelRefresh||now-lastModelRefresh>=100){lastModelRefresh=now;refreshRackPalette();refresh();}
    masterFastMeters();
  }return 0;
  case WM_SIZE:refresh(true);InvalidateRect(hwnd,nullptr,FALSE);return 0;
  case WM_PAINT:{PAINTSTRUCT ps{};HDC dc=BeginPaint(hwnd,&ps);RECT r{};GetClientRect(hwnd,&r);int w=std::max(1,(int)r.right),h=std::max(1,(int)r.bottom);
-  if(!buffer||bw!=w||bh!=h){freeBuffer();buffer=CreateCompatibleDC(dc);bitmap=CreateCompatibleBitmap(dc,w,h);if(buffer&&bitmap){oldBitmap=SelectObject(buffer,bitmap);bw=w;bh=h;}}
-  if(buffer&&bitmap&&oldBitmap){
-    const bool fast=meterOnlyPaint&&!(ps.rcPaint.left==0&&ps.rcPaint.top==0&&ps.rcPaint.right>=w&&ps.rcPaint.bottom>=h);
-    meterOnlyPaint=false;if(!fast)paint(buffer,w,h);
-    const RECT& r=ps.rcPaint;PerfScope perf(PerfBlit);BitBlt(dc,r.left,r.top,r.right-r.left,r.bottom-r.top,buffer,r.left,r.top,SRCCOPY);
-  }else paint(dc,w,h);
+   const bool fullRegion=ps.rcPaint.left==0&&ps.rcPaint.top==0&&ps.rcPaint.right>=w&&ps.rcPaint.bottom>=h;
+   const bool notice=!g_routeNotice.empty()&&(LONG)(g_routeNoticeUntil-GetTickCount())>0;
+   bool want=gpuRequested()&&!g_gpuFailed[2]&&!pickerOpen()&&!notice&&!SoftKeys::activePage()&&!(page==10&&sub==1);
+   const bool resized=bw!=w||bh!=h;
+   if(resized)freeBuffer();
+   const bool wasGPU=g_gpuActive[2];
+   if(want&&!g_gpu[2].prepare(hwnd,w,h)){failGPU(2);want=false;}
+   const bool changed=want!=wasGPU;
+   if(changed&&buffer){
+     if(oldBitmap)SelectObject(buffer,oldBitmap);if(bitmap)DeleteObject(bitmap);DeleteDC(buffer);
+     buffer=nullptr;bitmap=nullptr;oldBitmap=nullptr;
+   }
+   if(!want&&wasGPU)g_gpu[2].reset();
+   g_gpuActive[2]=want;bw=w;bh=h;
+   const bool fast=meterOnlyPaint&&!fullRegion&&!changed&&!resized;meterOnlyPaint=false;
+   if(want){
+     if(!buffer)buffer=CreateCompatibleDC(dc);
+     if(buffer){
+       if(!fast){GPUPaintScope scope(2,true);paint(buffer,w,h);}
+       bool presented=false;
+       {PerfScope perf(PerfBlit);presented=g_gpu[2].setRamp(meterRamp(),g_rackTintRevision)&&g_gpu[2].present([&](NuageGPU::Renderer& out){
+         if(masterMeterTrack&&masterMeterPixels.channels>0){
+           const auto& r=masterMeterRect;
+           gpuPeakBars(out,masterMeterPixels,r.left,r.top,r.right-r.left,r.bottom-r.top,rgb(12,16,19),masterMeterInk,std::max(6,MulDiv(9,bh,480)),true);
+         }
+         out.liveScale(bw/800.f,bh/480.f);for(const auto& meter:g_masterLiveGR)gpuModuleGR(out,meter);out.liveScale(1.f,1.f);
+       });}
+       if(presented){EndPaint(hwnd,&ps);return 0;}
+     }
+     failGPU(2);InvalidateRect(hwnd,nullptr,FALSE);freeBuffer();bw=w;bh=h;
+   }
+   bool created=false;
+   if(!buffer||!bitmap||!oldBitmap){
+     freeBuffer();buffer=CreateCompatibleDC(dc);bitmap=CreateCompatibleBitmap(dc,w,h);
+     if(buffer&&bitmap){oldBitmap=SelectObject(buffer,bitmap);if(oldBitmap&&oldBitmap!=HGDI_ERROR){bw=w;bh=h;created=true;}else{oldBitmap=nullptr;freeBuffer();}}
+   }
+   if(buffer&&bitmap&&oldBitmap){
+     if(created||changed||!fast)paint(buffer,w,h);
+     const RECT& r=ps.rcPaint;PerfScope perf(PerfBlit);BitBlt(dc,r.left,r.top,r.right-r.left,r.bottom-r.top,buffer,r.left,r.top,SRCCOPY);
+   }else paint(dc,w,h);
   EndPaint(hwnd,&ps);return 0;}
  case WM_NCCALCSIZE:if(wp)return 0;break;
  case WM_GETMINMAXINFO:{

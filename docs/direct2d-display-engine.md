@@ -83,3 +83,16 @@ supported. The install action provisions the dedicated pair on selected
 tracks, PRE before EQ, skips legacy processors, validates I/O and rolls
 back a newly added PRE if EQ fails. It does not migrate existing automation
 or disable manually duplicated processing. Install the VST3s separately.
+
+
+## Phase 4: native ILP2 and Master scenes
+Normal ILP2 rendering no longer allocates or uploads a GDI framebuffer.
+Ordered GPU scene includes backgrounds, existing gradient steps, borders,
+labels, curves, sliders and knobs. Live peak, GR, fader arrows and gain
+readouts composite separately. Master normal pages use the same engine
+with 800x480 logical coordinates and GPU live metering. Its small GDI DC
+is for coordinate mapping only. Routing/insert pickers, notices, soft-key
+pages and special Master control page retain GDI temporarily. The existing
+GDI fallback, refresh cadence, hit regions and PRE/EQ binding are retained.
+No new render thread or REAPER API thread changes. Verify all layouts,
+resize, theme, popup transitions, Master navigation, and performance.

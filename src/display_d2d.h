@@ -20,20 +20,11 @@ inline D2D1_COLOR_F color(COLORREF c){
 inline D2D1_RECT_F bounds(int x,int y,int w,int h){
   return D2D1::RectF(float(x),float(y),float(x+w),float(y+h));
 }
-inline HBITMAP createFrame(HDC dc,int w,int h,void** bits){
-  *bits=nullptr;
-  BITMAPINFO info{};
-  info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
-  info.bmiHeader.biWidth=w;info.bmiHeader.biHeight=-h;
-  info.bmiHeader.biPlanes=1;info.bmiHeader.biBitCount=32;
-  info.bmiHeader.biCompression=BI_RGB;
-  return CreateDIBSection(dc,&info,DIB_RGB_COLORS,bits,nullptr,0);
-}
 class Renderer {
   ComPtr<ID2D1Factory> factory;
   ComPtr<IDWriteFactory> write;
   ComPtr<ID2D1HwndRenderTarget> target;
-  ComPtr<ID2D1Bitmap> frame,ramp;
+  ComPtr<ID2D1Bitmap> ramp;
   ComPtr<ID2D1SolidColorBrush> brush;
   std::map<int,ComPtr<IDWriteTextFormat>> formats;
   // Device-independent paths are recorded on full rack paints only.
@@ -44,14 +35,14 @@ class Renderer {
     float weight=1.f;
   };
   std::vector<Curve> curves;
-  enum class Kind {Fill,Line,Ellipse,Text};
+  enum class Kind {Fill,Line,Ellipse,Text,Curve,Round};
   struct Primitive {
     Kind kind=Kind::Fill;D2D1_RECT_F r{};COLORREF ink=0,face=0;
-    float weight=0;int font=0,align=0;bool bold=false;std::wstring text;
+    float weight=0,radius=0;int font=0,align=0;bool bold=false,filled=false;std::wstring text;size_t curve=0;
   };
   std::vector<Primitive> primitives;
   ComPtr<ID2D1BitmapRenderTarget> staticTarget;
-  ComPtr<ID2D1Bitmap> staticLayer;bool staticDirty=true;
+  ComPtr<ID2D1Bitmap> staticLayer;bool staticDirty=true,sceneFailed=false;float sceneX=1.f,sceneY=1.f;
   ComPtr<ID2D1PathGeometry> makePath(const std::vector<D2D1_POINT_2F>& points,bool closed){
     ComPtr<ID2D1PathGeometry> geometry;
     if(!factory||points.size()<2||FAILED(factory->CreatePathGeometry(geometry.GetAddressOf())))return {};
@@ -67,7 +58,6 @@ class Renderer {
   unsigned long long rampRevision=~0ULL;
   int width=0,height=0;
   HWND window=nullptr;
-  bool uploaded=false;
   static D2D1_PIXEL_FORMAT pixelFormat(){
     return D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_IGNORE);
   }
@@ -87,10 +77,10 @@ class Renderer {
   }
 public:
   void reset(){
-    staticLayer.Reset();staticTarget.Reset();primitives.clear();staticDirty=true;
-    brush.Reset();ramp.Reset();frame.Reset();target.Reset();
+    staticLayer.Reset();staticTarget.Reset();primitives.clear();staticDirty=true;sceneFailed=false;sceneX=sceneY=1.f;
+    brush.Reset();ramp.Reset();target.Reset();
     curves.clear();formats.clear();write.Reset();factory.Reset();
-    width=height=0;window=nullptr;uploaded=false;rampRevision=~0ULL;
+    width=height=0;window=nullptr;rampRevision=~0ULL;
   }
   bool prepare(HWND hwnd,int w,int h){
     if(target&&window==hwnd&&width==w&&height==h)return true;
@@ -104,8 +94,6 @@ public:
     const auto hwndProps=D2D1::HwndRenderTargetProperties(hwnd,D2D1::SizeU(UINT32(w),UINT32(h)),
         D2D1_PRESENT_OPTIONS_IMMEDIATELY);
     if(FAILED(factory->CreateHwndRenderTarget(props,hwndProps,target.GetAddressOf()))||
-       FAILED(target->CreateBitmap(D2D1::SizeU(UINT32(w),UINT32(h)),
-         D2D1::BitmapProperties(pixelFormat(),96.f,96.f),frame.GetAddressOf()))||
        FAILED(target->CreateSolidColorBrush(D2D1::ColorF(0.f,0.f,0.f),brush.GetAddressOf()))){
       reset();return false;
     }
@@ -113,21 +101,6 @@ public:
     target->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
     window=hwnd;width=w;height=h;
     return true;
-  }
-  bool upload(const void* bits,RECT dirty){
-    if(!target||!frame||!bits)return false;
-    if(!uploaded)dirty={0,0,width,height};
-    dirty.left=std::clamp(dirty.left,0L,LONG(width));
-    dirty.right=std::clamp(dirty.right,0L,LONG(width));
-    dirty.top=std::clamp(dirty.top,0L,LONG(height));
-    dirty.bottom=std::clamp(dirty.bottom,0L,LONG(height));
-    if(dirty.right<=dirty.left||dirty.bottom<=dirty.top)return uploaded;
-    // Flush batched GDI writes before accessing CreateDIBSection memory.
-    if(!GdiFlush())return false;
-    const auto area=D2D1::RectU(UINT32(dirty.left),UINT32(dirty.top),UINT32(dirty.right),UINT32(dirty.bottom));
-    auto* p=static_cast<const unsigned char*>(bits)+(size_t(dirty.top)*width+dirty.left)*4;
-    if(FAILED(frame->CopyFromMemory(&area,p,UINT32(width)*4)))return false;
-    uploaded=true;return true;
   }
   bool setRamp(const std::array<DWORD,256>& pixels,unsigned long long revision){
     if(ramp&&rampRevision==revision)return true;
@@ -153,7 +126,9 @@ public:
   }
   void clip(int x,int y,int w,int h){target->PushAxisAlignedClip(bounds(x,y,w,h),D2D1_ANTIALIAS_MODE_ALIASED);}
   void unclip(){target->PopAxisAlignedClip();}
-  void clearCurves(){curves.clear();primitives.clear();staticDirty=true;staticLayer.Reset();}
+  void clearCurves(){curves.clear();primitives.clear();staticDirty=true;sceneFailed=false;staticLayer.Reset();}
+  void setSceneScale(float x,float y){sceneX=x;sceneY=y;}
+  void liveScale(float x,float y){target->SetTransform(D2D1::Matrix3x2F::Scale(x,y));}
   void addFill(int x,int y,int w,int h,COLORREF c){
     if(w<1||h<1)return;
     Primitive p;p.kind=Kind::Fill;p.r=bounds(x,y,w,h);p.ink=c;primitives.push_back(std::move(p));staticDirty=true;
@@ -164,6 +139,19 @@ public:
   void addEllipse(float cx,float cy,float radius,COLORREF face,COLORREF edge=0,float weight=0.f){
     if(radius<=0.f)return;
     Primitive p;p.kind=Kind::Ellipse;p.r=D2D1::RectF(cx,cy,radius,radius);p.face=face;p.ink=edge;p.weight=weight;primitives.push_back(std::move(p));staticDirty=true;
+  }
+  void addRound(int x,int y,int w,int h,float radius,COLORREF edge,COLORREF face=0,bool filled=false){
+    if(w<3||h<3)return;
+    Primitive p;p.kind=Kind::Round;p.r=bounds(x,y,w,h);p.ink=edge;p.face=face;p.filled=filled;p.radius=radius;
+    primitives.push_back(std::move(p));staticDirty=true;
+  }
+  void triangle(int x,int y,int w,int radius,COLORREF c){
+    if(w<1||radius<1)return;
+    for(int dy=-radius;dy<=radius;++dy){
+      const int distance=dy<0?-dy:dy;
+      const int start=x+(distance*(w-1)+radius-1)/radius;
+      fill(start,y+dy,x+w-start,1,c);
+    }
   }
   void addText(const std::string& text,int x,int y,int w,int h,int font,COLORREF ink,int align=0,bool bold=false){
     if(w<1||h<1||font<1||text.empty())return;
@@ -177,28 +165,34 @@ public:
     if(points.size()<2)return false;
     Curve c;
     c.stroke=makePath(points,false);
-    if(!c.stroke)return false;
+    if(!c.stroke){sceneFailed=true;return true;}
     if(filled){
       auto polygon=points;
       polygon.push_back(D2D1::Point2F(points.back().x,baseline));
       polygon.push_back(D2D1::Point2F(points.front().x,baseline));
       c.area=makePath(polygon,true);
-      if(!c.area)return false;
+      if(!c.area){sceneFailed=true;return true;}
     }
     c.clip=clip;c.ink=ink;c.fill=fillColor;c.weight=weight;
-    curves.push_back(std::move(c));staticDirty=true;return true;
+    Primitive p;p.kind=Kind::Curve;p.curve=curves.size();curves.push_back(std::move(c));primitives.push_back(std::move(p));staticDirty=true;return true;
   }
   void drawStatic(ID2D1RenderTarget* rt,ID2D1SolidColorBrush* b){
     rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    for(const auto& c:curves){
-      rt->PushAxisAlignedClip(c.clip,D2D1_ANTIALIAS_MODE_ALIASED);
-      if(c.area){b->SetColor(color(c.fill));rt->FillGeometry(c.area.Get(),b);}
-      b->SetColor(color(c.ink));rt->DrawGeometry(c.stroke.Get(),b,c.weight);
-      rt->PopAxisAlignedClip();
-    }
     for(const auto& p:primitives){
       b->SetColor(color(p.ink));
       switch(p.kind){
+      case Kind::Curve:{
+        const auto& c=curves[p.curve];rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        rt->PushAxisAlignedClip(c.clip,D2D1_ANTIALIAS_MODE_ALIASED);
+        if(c.area){b->SetColor(color(c.fill));rt->FillGeometry(c.area.Get(),b);}
+        b->SetColor(color(c.ink));rt->DrawGeometry(c.stroke.Get(),b,c.weight);rt->PopAxisAlignedClip();break;
+      }
+      case Kind::Round:{
+        rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        const auto rr=D2D1::RoundedRect(D2D1::RectF(p.r.left+.5f,p.r.top+.5f,p.r.right-.5f,p.r.bottom-.5f),p.radius,p.radius);
+        if(p.filled){b->SetColor(color(p.face));rt->FillRoundedRectangle(rr,b);}
+        b->SetColor(color(p.ink));rt->DrawRoundedRectangle(rr,b,1.f);break;
+      }
       case Kind::Fill:rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);rt->FillRectangle(p.r,b);break;
       case Kind::Line:rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);rt->DrawLine(D2D1::Point2F(p.r.left,p.r.top),D2D1::Point2F(p.r.right,p.r.bottom),b,p.weight);break;
       case Kind::Ellipse:{
@@ -207,7 +201,7 @@ public:
         b->SetColor(color(p.face));rt->FillEllipse(e,b);
         if(p.weight>0.f){b->SetColor(color(p.ink));rt->DrawEllipse(e,b,p.weight);}break;
       }
-      case Kind::Text:{auto* f=format(p.font,p.bold,p.align);if(f)rt->DrawText(p.text.c_str(),UINT32(p.text.size()),f,p.r,b,D2D1_DRAW_TEXT_OPTIONS_CLIP);break;}
+      case Kind::Text:{auto* f=format(p.font,p.bold,p.align);if(f)rt->DrawText(p.text.c_str(),UINT32(p.text.size()),f,p.r,b,D2D1_DRAW_TEXT_OPTIONS_CLIP);else sceneFailed=true;break;}
       }
     }
     rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
@@ -225,21 +219,21 @@ public:
     if(FAILED(staticTarget->CreateSolidColorBrush(D2D1::ColorF(0.f,0.f,0.f),b.GetAddressOf())))return false;
     staticTarget->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
     staticTarget->BeginDraw();staticTarget->Clear(D2D1::ColorF(0.f,0.f,0.f,0.f));
-    staticTarget->SetTransform(D2D1::Matrix3x2F::Identity());drawStatic(staticTarget.Get(),b.Get());
+    staticTarget->SetTransform(D2D1::Matrix3x2F::Scale(sceneX,sceneY));drawStatic(staticTarget.Get(),b.Get());
     if(FAILED(staticTarget->EndDraw())||FAILED(staticTarget->GetBitmap(staticLayer.GetAddressOf()))){staticLayer.Reset();staticTarget.Reset();return false;}
     staticDirty=false;return true;
   }
   template<class Overlay> bool present(Overlay draw){
-    if(!target||!uploaded||!ramp)return false;
+    if(!target||!ramp||sceneFailed)return false;
     const bool cached=updateStatic();
     target->BeginDraw();
     target->SetTransform(D2D1::Matrix3x2F::Identity());
-    target->DrawBitmap(frame.Get(),bounds(0,0,width,height),1.f,D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+    target->Clear(D2D1::ColorF(0.f,0.f,0.f));
     if(cached)target->DrawBitmap(staticLayer.Get(),bounds(0,0,width,height),1.f,D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
-    else drawStatic(target.Get(),brush.Get());
+    else{target->SetTransform(D2D1::Matrix3x2F::Scale(sceneX,sceneY));drawStatic(target.Get(),brush.Get());target->SetTransform(D2D1::Matrix3x2F::Identity());}
     draw(*this);
     const HRESULT hr=target->EndDraw();
-    return SUCCEEDED(hr);
+    return SUCCEEDED(hr)&&!sceneFailed;
   }
 };
 } // namespace NuageGPU
