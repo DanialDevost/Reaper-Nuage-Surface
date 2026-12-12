@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <string>
 #include <cctype>
 #include <vector>
@@ -4448,6 +4449,14 @@ static void paintNuageEQGraph(HDC dc,MediaTrack* tr,int fx,int x,int y,int w,int
       cache.samples[i]=.5-std::clamp(db,-24.,24.)/48.;
     }
   }
+  if(g_gpuPaintPanel>=0){
+    std::vector<D2D1_POINT_2F> path;path.reserve(n);
+    for(int i=0;i<n;++i)path.push_back(D2D1::Point2F(float(gx+i*(gw-1.)/(n-1)),float(gy+cache.samples[i]*(gh-1))));
+    const COLORREF accent=rackTint(TintEQ);
+    if(g_gpu[g_gpuPaintPanel].addCurve(path,NuageGPU::bounds(gx,gy,gw,gh),
+        mixColor(accent,rgb(240,240,240),.25),1.2f,true,mixColor(bg,accent,.34),float(gy+gh/2)))return;
+    // Allocation/geometry failure: draw the same graph into the GDI backdrop.
+  }
   std::vector<POINT> points;points.reserve(n+2);
   for(int i=0;i<n;++i)points.push_back({gx+(LONG)std::lround(i*(gw-1.)/(n-1)),gy+(LONG)std::lround(cache.samples[i]*(gh-1))});
   // Batched GDI path instead of hundreds of individual line/pen selections.
@@ -5031,6 +5040,13 @@ static bool paintLiveGR(HDC dc,LiveGR& m){
   const int tenth=available?(int)std::lround(db*10.):-1;
   const bool barChanged=pixels!=m.lastPixels,textChanged=m.vertical&&tenth!=m.lastText;
   if(!barChanged&&!textChanged){++g_meterPerf.grSkips;return false;}
+  if(g_gpuPaintPanel>=0){
+    if(m.lastPixels<0){
+      rect(dc,m.x,m.y,m.w,m.h,m.bg);
+      if(m.vertical)rect(dc,m.tx,m.ty,m.tw,m.th,m.textBg);
+    }
+    m.lastPixels=pixels;m.lastText=tenth;++g_meterPerf.grDraws;return true;
+  }
   if(barChanged){
     const int old=std::max(0,m.lastPixels);
     if(m.lastPixels<0)rect(dc,m.x,m.y,m.w,m.h,m.bg);
@@ -5107,10 +5123,18 @@ static void paintStripResponse(HDC dc,MediaTrack* tr,int m,int gx,int gy,int gw,
         if(t>0.)points.push_back(std::max(0.,t-1e-7));points.push_back(t);
         std::sort(points.begin(),points.end());
       }
-      std::vector<POINT> path;path.reserve(points.size());
-      for(double n:points)path.push_back({plotX(n),plotY(response(n))});
-      auto pen=SelectObject(dc,cachedPen(enabled?accent:muted,2));
-      Polyline(dc,path.data(),(int)path.size());SelectObject(dc,pen);
+      bool gpuCurve=false;
+      if(g_gpuPaintPanel>=0){
+        std::vector<D2D1_POINT_2F> path;path.reserve(points.size());
+        for(double n:points)path.push_back(D2D1::Point2F(float(gx+clamp01(n)*(gw-1)),float(gy+(1.-clamp01(response(n)))*(gh-1))));
+        gpuCurve=g_gpu[g_gpuPaintPanel].addCurve(path,NuageGPU::bounds(gx,gy,gw,gh),enabled?accent:muted,1.8f);
+      }
+      if(!gpuCurve){
+        std::vector<POINT> path;path.reserve(points.size());
+        for(double n:points)path.push_back({plotX(n),plotY(response(n))});
+        auto pen=SelectObject(dc,cachedPen(enabled?accent:muted,2));
+        Polyline(dc,path.data(),(int)path.size());SelectObject(dc,pen);
+      }
     }
 
 }
@@ -5215,10 +5239,18 @@ static void paintFocusStrip(HDC dc,MediaTrack* tr,int panel,int active,int x,int
         if(t>0.)points.push_back(std::max(0.,t-1e-7));points.push_back(t);
         std::sort(points.begin(),points.end());
       }
-      std::vector<POINT> path;path.reserve(points.size());
-      for(double n:points)path.push_back({plotX(n),plotY(response(n))});
-      auto pen=SelectObject(dc,cachedPen(enabled?accent:muted,2));
-      Polyline(dc,path.data(),(int)path.size());SelectObject(dc,pen);
+      bool gpuCurve=false;
+      if(g_gpuPaintPanel>=0){
+        std::vector<D2D1_POINT_2F> path;path.reserve(points.size());
+        for(double n:points)path.push_back(D2D1::Point2F(float(gx+clamp01(n)*(gw-1)),float(gy+(1.-clamp01(response(n)))*(gh-1))));
+        gpuCurve=g_gpu[g_gpuPaintPanel].addCurve(path,NuageGPU::bounds(gx,gy,gw,gh),enabled?accent:muted,1.8f);
+      }
+      if(!gpuCurve){
+        std::vector<POINT> path;path.reserve(points.size());
+        for(double n:points)path.push_back({plotX(n),plotY(response(n))});
+        auto pen=SelectObject(dc,cachedPen(enabled?accent:muted,2));
+        Polyline(dc,path.data(),(int)path.size());SelectObject(dc,pen);
+      }
     }
     if(hasGR){
       const int mx=gx+gw+6,mw=std::max(3,meterW-5);
@@ -5743,7 +5775,21 @@ static void gpuCompressorGR(NuageGPU::Renderer& out,const MeterSideState& state,
     if(y>0)out.fill(gx,top+y,inner,1,mixColor(ink,bg,.35));
   }
 }
+static void gpuModuleGR(NuageGPU::Renderer& out,const LiveGR& m){
+  if(m.w<1||m.h<1||m.lastPixels<0)return;
+  const int n=std::clamp(m.lastPixels,0,m.vertical?m.h:m.w);
+  // Repaint only the live interior of the static meter well.
+  if(m.vertical)out.fill(m.x,m.y,m.w,n,m.fill);
+  else out.fill(m.x+m.w-n,m.y,n,m.h,m.fill);
+  if(m.vertical&&m.lastText!=-2){
+    wchar_t buf[32]{};
+    if(m.lastText>=0)std::swprintf(buf,32,L"GR %.1f dB",m.lastText/10.);
+    else std::swprintf(buf,32,L"GR --");
+    out.text(buf,UINT32(std::wcslen(buf)),m.tx,m.ty,m.tw,m.th,m.font,m.ink,true);
+  }
+}
 static void gpuPanelMeters(NuageGPU::Renderer& out,int panel){
+  for(const auto& meter:g_liveGR[panel])gpuModuleGR(out,meter);
   const auto& m=g_focusMeter[panel];
   if(m.track&&m.pixels.channels>0){
     gpuPeakBars(out,m.pixels,m.x,m.y,m.w,m.h,m.bg,m.ink,m.font,true);
@@ -5799,11 +5845,15 @@ static bool updateLivePanel(HWND hwnd,int panel,bool controls){
     if(!paintLiveGR(dc,m))continue;
     if(oldPixels!=m.lastPixels){
       const int lo=std::max(0,std::min(oldPixels,m.lastPixels)),hi=std::max(oldPixels,m.lastPixels);
-      if(oldPixels<0)meterDirty(hwnd,m.x,m.y,m.w,m.h);
-      else if(m.vertical)meterDirty(hwnd,m.x,m.y+lo,m.w,hi-lo);
-      else meterDirty(hwnd,m.x+m.w-hi,m.y,hi-lo,m.h);
+      auto invalidate=g_gpuPaintPanel>=0?gpuDirty:meterDirty;
+      if(oldPixels<0)invalidate(hwnd,m.x,m.y,m.w,m.h);
+      else if(m.vertical)invalidate(hwnd,m.x,m.y+lo,m.w,hi-lo);
+      else invalidate(hwnd,m.x+m.w-hi,m.y,hi-lo,m.h);
     }
-    if(m.vertical&&oldText!=m.lastText)meterDirty(hwnd,m.tx,m.ty,m.tw,m.th);
+    if(m.vertical&&oldText!=m.lastText){
+      auto invalidate=g_gpuPaintPanel>=0?gpuDirty:meterDirty;
+      invalidate(hwnd,m.tx,m.ty,m.tw,m.th);
+    }
     dirty=true;
   }
   return dirty;
@@ -5914,6 +5964,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
   std::array<MediaTrack*,8> previousTracks{};
   std::array<MeterPixels,8> previousPixels{};
   for(int i=0;i<8;++i){previousTracks[i]=g_liveMeters[panel][i].tr;previousPixels[i]=g_liveMeters[panel][i].pixels;}
+  g_gpu[panel].clearCurves();
   g_liveGR[panel].clear();g_stripHits[panel].clear();g_focusMeter[panel]=FocusMeter{};for(auto& m:g_liveMeters[panel])m=LiveMeterLayout{};
   RECT bounds{};GetClientRect(hwnd,&bounds);
   const int width=std::max(1,(int)bounds.right),height=std::max(1,(int)bounds.bottom);

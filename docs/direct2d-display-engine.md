@@ -32,3 +32,27 @@ resize/maximize/hide/show, and shutdown. Compare visual scale readability,
 gradient, GR and interaction. DirectWrite/GDI text rasterization and GR
 gradient sampling may look slightly different.
 The Windows build and actual performance must be verified before merging.
+
+
+## Phase 2: ILP2 module meters and curve geometry
+All existing ILP2 module GR bars (inline and focus, including overview
+mini-meters) now use GPU fills and the existing live samples. Any vertical
+GR readouts use DirectWrite. GR-only ticks do not mark the CPU backdrop
+dirty. The peak-adjacent GR remains compressor-only. No new plugin GR
+capability is inferred; unavailable measurements remain unavailable.
+
+EQ response and known legacy strip transfer curves now use antialiased
+Direct2D path geometry with fractional coordinates. Paths are built only on
+full rack paints, cached for all fast meter frames and discarded on a full
+repaint, resize, or device loss. The EQ coefficient/sample cache remains
+unchanged. Grids, labels, controls and plugin-curve-unavailable messages
+remain in the GDI backdrop. If a geometry allocation fails, that curve is
+drawn with the existing GDI path. Arbitrary XML-mapped FX still show the
+existing unavailable message rather than a fabricated curve. The Master
+MFD remains GDI in this phase.
+
+Validate EQ/Pre curves at extreme gains and filter frequencies, gate step
+edges, inline module meters, focus overview and expanded module meters,
+bypass, changes of module selection and bank, popup layering, resize,
+theme refresh, and GDI equivalence. Measure both rendering paths in the
+same project. No performance improvement is assumed until measured.

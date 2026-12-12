@@ -7,6 +7,9 @@
 #include <map>
 #include <array>
 #include <cstdint>
+#include <vector>
+#include <algorithm>
+#include <utility>
 
 namespace NuageGPU {
 using Microsoft::WRL::ComPtr;
@@ -32,6 +35,26 @@ class Renderer {
   ComPtr<ID2D1Bitmap> frame,ramp;
   ComPtr<ID2D1SolidColorBrush> brush;
   std::map<int,ComPtr<IDWriteTextFormat>> formats;
+  // Device-independent paths are recorded on full rack paints only.
+  struct Curve {
+    ComPtr<ID2D1PathGeometry> stroke,area;
+    D2D1_RECT_F clip{};
+    COLORREF ink=0,fill=0;
+    float weight=1.f;
+  };
+  std::vector<Curve> curves;
+  ComPtr<ID2D1PathGeometry> makePath(const std::vector<D2D1_POINT_2F>& points,bool closed){
+    ComPtr<ID2D1PathGeometry> geometry;
+    if(!factory||points.size()<2||FAILED(factory->CreatePathGeometry(geometry.GetAddressOf())))return {};
+    ComPtr<ID2D1GeometrySink> sink;
+    if(FAILED(geometry->Open(sink.GetAddressOf())))return {};
+    sink->SetFillMode(D2D1_FILL_MODE_ALTERNATE);
+    sink->BeginFigure(points[0],closed?D2D1_FIGURE_BEGIN_FILLED:D2D1_FIGURE_BEGIN_HOLLOW);
+    sink->AddLines(points.data()+1,UINT32(points.size()-1));
+    sink->EndFigure(closed?D2D1_FIGURE_END_CLOSED:D2D1_FIGURE_END_OPEN);
+    if(FAILED(sink->Close()))return {};
+    return geometry;
+  }
   unsigned long long rampRevision=~0ULL;
   int width=0,height=0;
   HWND window=nullptr;
@@ -39,20 +62,21 @@ class Renderer {
   static D2D1_PIXEL_FORMAT pixelFormat(){
     return D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_IGNORE);
   }
-  IDWriteTextFormat* format(int size){
-    auto it=formats.find(size);if(it!=formats.end())return it->second.Get();
+  IDWriteTextFormat* format(int size,bool bold){
+    const int key=size*2+(bold?1:0);
+    auto it=formats.find(key);if(it!=formats.end())return it->second.Get();
     ComPtr<IDWriteTextFormat> f;
-    if(!write||FAILED(write->CreateTextFormat(L"Segoe UI",nullptr,DWRITE_FONT_WEIGHT_NORMAL,
+    if(!write||FAILED(write->CreateTextFormat(L"Segoe UI",nullptr,bold?DWRITE_FONT_WEIGHT_BOLD:DWRITE_FONT_WEIGHT_NORMAL,
           DWRITE_FONT_STYLE_NORMAL,DWRITE_FONT_STRETCH_NORMAL,float(size),L"en-us",f.GetAddressOf())))return nullptr;
     f->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
     f->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     f->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-    auto* out=f.Get();formats.emplace(size,std::move(f));return out;
+    auto* out=f.Get();formats.emplace(key,std::move(f));return out;
   }
 public:
   void reset(){
     brush.Reset();ramp.Reset();frame.Reset();target.Reset();
-    formats.clear();write.Reset();factory.Reset();
+    curves.clear();formats.clear();write.Reset();factory.Reset();
     width=height=0;window=nullptr;uploaded=false;rampRevision=~0ULL;
   }
   bool prepare(HWND hwnd,int w,int h){
@@ -109,18 +133,47 @@ public:
     target->DrawBitmap(ramp.Get(),bounds(x,bottom-h,w,h),1.f,D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
       D2D1::RectF(0.f,start,1.f,256.f));
   }
-  void text(const wchar_t* s,UINT32 n,int x,int y,int w,int h,int size,COLORREF c){
+  void text(const wchar_t* s,UINT32 n,int x,int y,int w,int h,int size,COLORREF c,bool bold=false){
     if(w<1||h<1)return;
-    auto* f=format(size);if(!f)return;
+    auto* f=format(size,bold);if(!f)return;
     brush->SetColor(color(c));target->DrawText(s,n,f,bounds(x,y,w,h),brush.Get(),D2D1_DRAW_TEXT_OPTIONS_CLIP);
   }
   void clip(int x,int y,int w,int h){target->PushAxisAlignedClip(bounds(x,y,w,h),D2D1_ANTIALIAS_MODE_ALIASED);}
   void unclip(){target->PopAxisAlignedClip();}
+  void clearCurves(){curves.clear();}
+  bool addCurve(const std::vector<D2D1_POINT_2F>& points,D2D1_RECT_F clip,
+                COLORREF ink,float weight,bool filled=false,COLORREF fillColor=0,float baseline=0.f){
+    if(points.size()<2)return false;
+    Curve c;
+    c.stroke=makePath(points,false);
+    if(!c.stroke)return false;
+    if(filled){
+      auto polygon=points;
+      polygon.push_back(D2D1::Point2F(points.back().x,baseline));
+      polygon.push_back(D2D1::Point2F(points.front().x,baseline));
+      c.area=makePath(polygon,true);
+      if(!c.area)return false;
+    }
+    c.clip=clip;c.ink=ink;c.fill=fillColor;c.weight=weight;
+    curves.push_back(std::move(c));return true;
+  }
+  void drawCurves(){
+    target->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    for(const auto& c:curves){
+      target->PushAxisAlignedClip(c.clip,D2D1_ANTIALIAS_MODE_ALIASED);
+      if(c.area){brush->SetColor(color(c.fill));target->FillGeometry(c.area.Get(),brush.Get());}
+      brush->SetColor(color(c.ink));
+      target->DrawGeometry(c.stroke.Get(),brush.Get(),c.weight);
+      target->PopAxisAlignedClip();
+    }
+    target->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+  }
   template<class Overlay> bool present(Overlay draw){
     if(!target||!uploaded||!ramp)return false;
     target->BeginDraw();
     target->SetTransform(D2D1::Matrix3x2F::Identity());
     target->DrawBitmap(frame.Get(),bounds(0,0,width,height),1.f,D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+    drawCurves();
     draw(*this);
     const HRESULT hr=target->EndDraw();
     return SUCCEEDED(hr);
