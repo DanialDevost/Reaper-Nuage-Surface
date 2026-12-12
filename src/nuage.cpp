@@ -3563,6 +3563,9 @@ static COLORREF nuageInputColor(int input,int count){
 static void nuagePanDot(HDC dc,int gx,int gy,int side,double nx,double ny,COLORREF ink){
   const int radius=std::max(2,std::min(3,side/20)),inset=radius+1;
   const int range=std::max(0,side-2*inset);
+  if(g_gpuPaintPanel>=0){
+    g_gpu[g_gpuPaintPanel].addEllipse(float(gx+inset+clamp01(nx)*range)+.5f,float(gy+inset+clamp01(ny)*range)+.5f,float(radius)+.5f,ink);return;
+  }
   const int px=gx+inset+(int)std::lround(clamp01(nx)*range);
   const int py=gy+inset+(int)std::lround(clamp01(ny)*range);
   auto ob=SelectObject(dc,cachedBrush(ink));
@@ -4472,6 +4475,7 @@ static void paintNuageEQGraph(HDC dc,MediaTrack* tr,int fx,int x,int y,int w,int
  // and transparent foreground text. The label never reserves bar travel.
 static void slotText(HDC dc,const std::string& value,int x,int y,int w,int h,int px,COLORREF ink,bool right=false){
   if(w<1||h<1||value.empty())return;
+  if(g_gpuPaintPanel>=0){g_gpu[g_gpuPaintPanel].addText(value,x,y,w,h,px,ink,right?2:1);return;}
   auto old=SelectObject(dc,cachedFont(px,false));SetBkMode(dc,TRANSPARENT);SetTextColor(dc,ink);
   RECT r{x,y,x+w,y+h};
   DrawTextA(dc,value.c_str(),-1,&r,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX|(right?DT_RIGHT:DT_LEFT));
@@ -4484,8 +4488,12 @@ static void paintSlotFill(HDC dc,const Param& p,int x,int y,int w,int h,bool bip
   if(p.value!="--"){
     const int pos=std::clamp((int)std::lround(clamp01(p.norm)*(w-2)),0,w-2),origin=bipolar?(w-2)/2:0;
     const COLORREF fill=mixColor(bg,accent,on?.82:.10);
-    rect(dc,x+1+std::min(pos,origin),y+1,std::abs(pos-origin),h-2,fill);
-    if(bipolar)line(dc,x+1+origin,y+1,x+1+origin,y+h-1,shade(bg,45));
+    if(g_gpuPaintPanel>=0){
+      auto& out=g_gpu[g_gpuPaintPanel];const int l=std::max(2,1+std::min(pos,origin)),r=std::min(w-2,1+std::max(pos,origin));
+      out.addFill(x+l,y+1,r-l,h-2,fill);if(bipolar)out.addFill(x+1+origin,y+1,1,h-2,shade(bg,45));
+    }else{
+      rect(dc,x+1+std::min(pos,origin),y+1,std::abs(pos-origin),h-2,fill);if(bipolar)line(dc,x+1+origin,y+1,x+1+origin,y+h-1,shade(bg,45));
+    }
   }
   consoleOutline(dc,x,y,w,h,shade(base,-9),3);
 }
@@ -5316,6 +5324,11 @@ static std::vector<StripVisualControl> stripVisualControls(MediaTrack* tr,int m,
 }
 static void paintStripKnob(HDC dc,int cx,int cy,int r,double n,COLORREF base,COLORREF ink){
   if(r<3)return;
+  if(g_gpuPaintPanel>=0){
+    auto& out=g_gpu[g_gpuPaintPanel];out.addEllipse(cx+.5f,cy+.5f,float(r),mixColor(base,ink,.15),mixColor(base,ink,.35),1.f);
+    const double a=(-135.+270.*clamp01(n))*3.141592653589793/180.;const int r0=std::max(1,r-6),r1=std::max(2,r-2);
+    out.addLine(float(cx+.5+std::sin(a)*r0),float(cy+.5-std::cos(a)*r0),float(cx+.5+std::sin(a)*r1),float(cy+.5-std::cos(a)*r1),ink,2.f);return;
+  }
   auto pen=SelectObject(dc,cachedPen(mixColor(base,ink,.35),1));
   auto brush=SelectObject(dc,cachedBrush(mixColor(base,ink,.15)));
   Ellipse(dc,cx-r,cy-r,cx+r+1,cy+r+1);
@@ -5914,7 +5927,11 @@ static void paintChannelPanView(HDC dc,MediaTrack* tr,int panel,int x,int y,int 
   const COLORREF bg=rgb(17,21,24),grid=rgb(43,51,56),cross=rgb(75,88,96);
   const int side=std::max(8,std::min(w-8,h-8)),gx=x+(w-side)/2,gy=y+(h-side)/2;
   rect(dc,gx,gy,side,side,bg);
-  for(int j=0;j<=4;++j){const int d=j*(side-1)/4;line(dc,gx+d,gy,gx+d,gy+side-1,j==2?cross:grid);line(dc,gx,gy+d,gx+side-1,gy+d,j==2?cross:grid);}
+  for(int j=0;j<=4;++j){
+    const int d=j*(side-1)/4;const COLORREF c=j==2?cross:grid;
+    if(g_gpuPaintPanel>=0){auto& out=g_gpu[g_gpuPaintPanel];out.addLine(gx+d+.5f,gy+.5f,gx+d+.5f,gy+side-.5f,c);out.addLine(gx+.5f,gy+d+.5f,gx+side-.5f,gy+d+.5f,c);}
+    else{line(dc,gx+d,gy,gx+d,gy+side-1,c);line(dc,gx,gy+d,gx+side-1,gy+d,c);}
+  }
   const int fx=surroundPanFX(tr);
   if(tr&&fx>=0&&apiFXNormalized){
     const auto& map=nuagePanMap(panel*8,tr,fx);
@@ -5925,6 +5942,9 @@ static void paintChannelPanView(HDC dc,MediaTrack* tr,int panel,int x,int y,int 
       const double nx=apiFXNormalized(tr,fx,a.x),ny=apiFXNormalized(tr,fx,vertical);
       if(!std::isfinite(nx)||!std::isfinite(ny))continue;
       const int radius=std::clamp(side/44,2,7),inset=radius+1,range=std::max(0,side-2*inset);
+      if(g_gpuPaintPanel>=0){
+        g_gpu[g_gpuPaintPanel].addEllipse(float(gx+inset+clamp01(1.-nx)*range)+.5f,float(gy+inset+clamp01(1.-ny)*range)+.5f,float(radius)+.5f,nuageInputColor(e.first,count));continue;
+      }
       const int px=gx+inset+(int)std::lround(clamp01(1.-nx)*range),py=gy+inset+(int)std::lround(clamp01(1.-ny)*range);
       const auto ob=SelectObject(dc,cachedBrush(nuageInputColor(e.first,count))),op=SelectObject(dc,GetStockObject(NULL_PEN));
       Ellipse(dc,px-radius,py-radius,px+radius+1,py+radius+1);SelectObject(dc,op);SelectObject(dc,ob);
@@ -6168,8 +6188,12 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
     // Draw the spatial grid directly over the full-width pan well.
     for(int j=1;j<5;++j){
       const int d=j*graphSide/5;
-      line(dc,gx+d,gy,gx+d,gy+graphSide,shade(meterBg,22));
-      line(dc,gx,gy+d,gx+graphSide,gy+d,shade(meterBg,22));
+      if(g_gpuPaintPanel>=0){
+        auto& out=g_gpu[g_gpuPaintPanel];const COLORREF c=shade(meterBg,22);
+        out.addLine(gx+d+.5f,gy+.5f,gx+d+.5f,gy+graphSide-.5f,c);out.addLine(gx+.5f,gy+d+.5f,gx+graphSide-.5f,gy+d+.5f,c);
+      }else{
+        line(dc,gx+d,gy,gx+d,gy+graphSide,shade(meterBg,22));line(dc,gx,gy+d,gx+graphSide,gy+d,shade(meterBg,22));
+      }
     }
     const int panFX=tr?surroundPanFX(tr):-1;
     const NuagePanMap& panMap=nuagePanMap(panel*8+i,tr,panFX);
@@ -6248,14 +6272,18 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
       if(shapeChoice>=0&&i>=2){const int pf=surroundPanFX(focus);p={"Z SHAPE",panShapeLabel(focus,pf,shapeChoice,panShapeSteps(focus,pf)),0.};}
       if(p.value!="--"){
         const int fill=(int)std::lround(bw*clamp01(p.norm));
-        if(fill>0)rect(dc,bx,by,fill,bh,accent);
+        if(fill>0){
+          if(g_gpuPaintPanel>=0)g_gpu[g_gpuPaintPanel].addFill(bx,by,fill,bh,accent);else rect(dc,bx,by,fill,bh,accent);
+        }
       }
-      label(dc,p.value,bx,by,bw,g_flip?bh/2:bh,font(13),contrastInk(recess),true,true);
+      if(g_gpuPaintPanel>=0)g_gpu[g_gpuPaintPanel].addText(p.value,bx,by,bw,g_flip?bh/2:bh,font(13),contrastInk(recess),0,true);
+      else label(dc,p.value,bx,by,bw,g_flip?bh/2:bh,font(13),contrastInk(recess),true,true);
       if(g_flip&&tr&&apiGetVal){
         const double vol=surfaceVolume(tr);char v[40]{};
         if(vol>0)std::snprintf(v,sizeof(v),"ENC VOL %+.1f dB",ampDB(vol));
         else std::snprintf(v,sizeof(v),"ENC VOL -inf");
-        label(dc,v,bx,by+bh/2,bw,bh-bh/2,font(10),contrastInk(recess),true);
+        if(g_gpuPaintPanel>=0)g_gpu[g_gpuPaintPanel].addText(v,bx,by+bh/2,bw,bh-bh/2,font(10),contrastInk(recess));
+        else label(dc,v,bx,by+bh/2,bw,bh-bh/2,font(10),contrastInk(recess),true);
       }
     }
     if(focused||pluginEditing)line(dc,x,encoder,x,height,edge);

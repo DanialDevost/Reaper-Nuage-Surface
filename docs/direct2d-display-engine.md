@@ -56,3 +56,18 @@ edges, inline module meters, focus overview and expanded module meters,
 bypass, changes of module selection and bank, popup layering, resize,
 theme refresh, and GDI equivalence. Measure both rendering paths in the
 same project. No performance improvement is assumed until measured.
+
+
+## Phase 3: panners, knobs, parameter bars and static GPU cache
+Inline/focus panner grids and dots use fractional Direct2D coordinates with
+existing axis direction and input colors. Strip knobs use GPU ellipses and
+indicator lines. PRE/EQ/send/cue slot fills, foreground slot text, encoder
+parameter bars and readouts including Flip use GPU rendering. The GPU
+curves and controls are composited into a premultiplied transparent GPU
+bitmap on each full rack repaint and reused during meter-only frames. If
+compatible target creation or drawing fails, render primitives directly.
+The GDI device failure fallback remains. No extra REAPER API polling or
+render thread. Control refresh cadence is unchanged. Rack wells, borders,
+most labels and Master remain GDI. Check text clipping, panner polarity,
+theme/role colors, all encoder pages, Flip, rack sliders, menu overlays,
+blank channels, resize and both engines in the same benchmark project.
