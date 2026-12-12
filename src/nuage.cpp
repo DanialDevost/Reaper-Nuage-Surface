@@ -173,7 +173,7 @@ static bool g_perfDisplay=true,g_perfMap=true,g_perfFeedback=true;
 enum PerfBucket {PerfRun,PerfInput,PerfMixer,PerfChunk,PerfSelection,PerfFeedback,PerfFull,PerfLive,PerfBlit,PerfCount};
 struct PerfStat {long long ticks=0,max=0;unsigned long long calls=0;};
 static PerfStat g_perf[PerfCount]{};
-struct MeterPerf {unsigned long long peakQueries=0,cacheHits=0,silentSkips=0,grDraws=0,grSkips=0;};
+struct MeterPerf {unsigned long long peakQueries=0,cacheHits=0,silentSkips=0,grDraws=0,grSkips=0,grQueries=0,grCacheHits=0,grBinds=0,grIdleSkips=0;unsigned long long meterTicks[3]{};};
 static MeterPerf g_meterPerf{};
 static long long perfNow(){LARGE_INTEGER t{};QueryPerformanceCounter(&t);return t.QuadPart;}
 struct PerfScope {
@@ -1173,6 +1173,9 @@ static void reportPerf(bool force=false){
     for(int i=0;i<PerfCount;++i){const auto& p=g_perf[i];std::fprintf(out,"%-22s calls=%llu total=%.2f ms rate=%.2f ms/s max=%.3f ms\n",names[i],p.calls,p.ticks*ms,p.ticks*ms*1000./elapsed,p.max*ms);}
     std::fprintf(out,"Meter peak API=%llu cache hits=%llu silent polls skipped=%llu GR draws=%llu GR unchanged=%llu\n",
       g_meterPerf.peakQueries,g_meterPerf.cacheHits,g_meterPerf.silentSkips,g_meterPerf.grDraws,g_meterPerf.grSkips);
+    std::fprintf(out,"GR value API=%llu shared hits=%llu binding rebuilds=%llu idle/bypass skips=%llu | meter ticks/s L=%.1f R=%.1f Master=%.1f\n",
+      g_meterPerf.grQueries,g_meterPerf.grCacheHits,g_meterPerf.grBinds,g_meterPerf.grIdleSkips,
+      g_meterPerf.meterTicks[0]*1000./elapsed,g_meterPerf.meterTicks[1]*1000./elapsed,g_meterPerf.meterTicks[2]*1000./elapsed);
     std::fclose(out);
   }
   g_meterPerf=MeterPerf{};
@@ -1193,6 +1196,7 @@ static int channelEQFX(MediaTrack* tr);
 static int stripModuleFX(MediaTrack*,int);
 static int stripModuleRole(MediaTrack*,int);
 static void reloadStripMaps(bool);
+static void clearGRCache();
 static int g_stripReloadCommand=0;
 static gaccel_register_t g_stripReloadAccel{};
 static bool g_stripReloadRegistered=false;
@@ -1776,7 +1780,7 @@ static void shutdown(){close();for(auto& a:actions)if(a.registered){g_host->Regi
 }
 static bool stationaryCommandHook(int command,int){
   AutomationPanel::observeStopCommand(command);
-  if(g_stripReloadCommand&&command==g_stripReloadCommand){reloadStripMaps(true);return true;}
+  if(g_stripReloadCommand&&command==g_stripReloadCommand){reloadStripMaps(true);clearGRCache();return true;}
   if(g_eqInstallRegistered&&command==g_eqInstallCommand){installChannelEQSelected();return true;}
   if(AutomationPanel::command(command))return true;
   for(int i=0;i<5;++i)if(g_qActions[i].registered&&g_qActions[i].cmd==command){qLinkAction(i);return true;}
@@ -3245,6 +3249,73 @@ static COLORREF stripColor(){return rgb(191,95,47);}
 // Use the N8 pre-send blue for all ordinary sends; keep cue colours distinct.
 static COLORREF sendColor(bool cue,bool pre){return cue?(pre?rgb(47,191,95):rgb(47,191,167)):rgb(47,119,191);}
 #include "strip_runtime.h"
+// UI-thread-only gain reduction bindings and shared samples. No FX chain
+// enumeration or XML parameter-name/identifier verification on fast ticks
+// unless the project changes. Cache indices, never pointers into XML maps.
+enum GRSource {GRNone,GRNamed,GRRaw,GRLegacy};
+struct GRBinding {
+  GRSource source=GRNone;int fx=-1,param=-1,enable=-1;std::string key;
+  ULONGLONG sampled=0;double db=-1.;bool bypass=false;
+};
+struct GRTrackCache {
+  int state=-2;ULONGLONG bound=0;std::array<GRBinding,5> modules{};
+  std::array<bool,5> resolved{};
+};
+static std::map<MediaTrack*,GRTrackCache> g_grCache;
+static ReaProject* g_grProject=nullptr;
+static void clearGRCache(){g_grCache.clear();g_grProject=nullptr;}
+static double meterGR(MediaTrack* tr,int role){
+  if(!tr||role<0||role>=5)return -1.;
+  auto* project=wheelProject();
+  if(project!=g_grProject){clearGRCache();g_grProject=project;}
+  if(g_grCache.size()>=128&&g_grCache.find(tr)==g_grCache.end())g_grCache.clear();
+  const int state=apiProjectChangeCount?apiProjectChangeCount(project):-1;
+  const auto now=GetTickCount64();
+  auto& track=g_grCache[tr];
+  if(track.state!=state||!track.bound||(state<0&&now-track.bound>=250)){
+    track=GRTrackCache{};track.state=state;track.bound=now;
+  }
+  auto& b=track.modules[role];
+  if(!track.resolved[role]){
+    track.resolved[role]=true;++g_meterPerf.grBinds;
+    const auto c=stripResolved(tr);b.fx=c.fx[role]>=0?c.fx[role]:c.legacy;
+    if(b.fx>=0){
+      const int i=c.model[role];
+      if(i>=0&&i<(int)g_stripModels.size()){
+        const auto& m=g_stripModels[i];
+        if(m.meter=="host_named_config"&&apiFXNamedConfig){b.source=GRNamed;b.key=m.meterKey;}
+        else if(m.meter=="parameter"&&fxNativeRaw){
+          b.param=stripFindParam(tr,b.fx,m.meterIdent,m.meterName);
+          if(b.param>=0)b.source=GRRaw;
+        }
+      }else{
+        b.param=preParam(tr,b.fx,stripSpecs[role].meter);
+        b.enable=preParam(tr,b.fx,stripSpecs[role].enabled);
+        if(b.param>=0&&apiFXNormalized)b.source=GRLegacy;
+      }
+    }
+  }
+  if(b.source==GRNone)return -1.;
+  if(b.sampled&&now-b.sampled<=8){++g_meterPerf.grCacheHits;return b.db;}
+  const int play=apiPlayState?apiPlayState():0;
+  // Do not throttle a live processor during playback, even at zero GR.
+  // While stopped, still probe idle/bypassed processors for live monitoring.
+  if(b.sampled&&now-b.sampled<48&&(b.bypass||(!(play&5)&&b.db<=0.))){
+    ++g_meterPerf.grIdleSkips;return b.db;
+  }
+  b.sampled=now;b.bypass=apiFXGetEnabled&&!apiFXGetEnabled(tr,b.fx);
+  if(b.source==GRLegacy&&b.enable>=0&&apiFXNormalized)b.bypass|=apiFXNormalized(tr,b.fx,b.enable)<.5;
+  if(b.bypass){b.db=0.;++g_meterPerf.grIdleSkips;return b.db;}
+  double db=-1.;++g_meterPerf.grQueries;
+  if(b.source==GRNamed){
+    char buf[128]{};if(apiFXNamedConfig(tr,b.fx,b.key.c_str(),buf,sizeof(buf))){
+      char* end=nullptr;const double v=std::strtod(buf,&end);if(end!=buf&&std::isfinite(v))db=std::abs(v);
+    }
+  }else if(b.source==GRRaw){
+    double lo=0,hi=0;const double v=fxNativeRaw(tr,b.fx,b.param,&lo,&hi);if(std::isfinite(v))db=std::abs(v);
+  }else if(b.source==GRLegacy)db=clamp01(apiFXNormalized(tr,b.fx,b.param))*(role==0?80.:24.);
+  b.db=db;return db;
+}
 static bool stripOn(MediaTrack* tr,int fx,int page){
   fx=stripModuleFX(tr,page);if(stripModel(tr,page))return fx>=0&&apiFXGetEnabled&&apiFXGetEnabled(tr,fx);
   int p=preParam(tr,fx,stripSpecs[page].enabled);
@@ -3780,7 +3851,7 @@ static void installChannelEQSelected(){
     ++added;
   }
   if(undo)apiUndoEnd(project,"ReaNuage: Install Channel EQ (PRE + EQ) on selected tracks",-1);
-  g_renderEQFX.clear();g_renderStripFX.clear();g_renderParams.clear();g_stripCache.clear();
+  g_renderEQFX.clear();g_renderStripFX.clear();g_renderParams.clear();g_stripCache.clear();clearGRCache();
   std::string report="Channel EQ: "+std::to_string(added)+" installed, "+std::to_string(existing)+" existing, "+std::to_string(legacy)+" legacy kept, "+std::to_string(incompatible)+" incompatible, "+std::to_string(failed)+" failed";
   routeNotice(report.c_str());if(stripConsole)stripConsole((report+"\n").c_str());
   redrawNuageRacks();
@@ -4921,8 +4992,9 @@ struct LiveGR {
   int lastPixels=-1,lastText=-2;
 };
 static std::vector<LiveGR> g_liveGR[2];
+static std::vector<LiveGR> g_masterLiveGR;
 static bool paintLiveGR(HDC dc,LiveGR& m){
-  const double db=routeValid(m.tr)?stripGR(m.tr,m.module):-1.;
+  const double db=routeValid(m.tr)?meterGR(m.tr,m.module):-1.;
   const bool available=db>=0.;
   const double n=available?clamp01(db/(m.module==0?80.:24.)):0.;
   const int pixels=(int)std::lround((m.vertical?m.h:m.w)*n);
@@ -4930,9 +5002,12 @@ static bool paintLiveGR(HDC dc,LiveGR& m){
   const bool barChanged=pixels!=m.lastPixels,textChanged=m.vertical&&tenth!=m.lastText;
   if(!barChanged&&!textChanged){++g_meterPerf.grSkips;return false;}
   if(barChanged){
-    rect(dc,m.x,m.y,m.w,m.h,m.bg);
-    if(m.vertical)rect(dc,m.x,m.y,m.w,pixels,m.fill);
-    else rect(dc,m.x+m.w-pixels,m.y,pixels,m.h,m.fill);
+    const int old=std::max(0,m.lastPixels);
+    if(m.lastPixels<0)rect(dc,m.x,m.y,m.w,m.h,m.bg);
+    const int lo=std::min(old,pixels),hi=std::max(old,pixels);
+    const COLORREF color=pixels>old?m.fill:m.bg;
+    if(m.vertical)rect(dc,m.x,m.y+lo,m.w,hi-lo,color);
+    else rect(dc,m.x+m.w-hi,m.y,hi-lo,m.h,color);
   }
   if(textChanged){
     rect(dc,m.tx,m.ty,m.tw,m.th,m.textBg);
@@ -5042,7 +5117,7 @@ static void paintFocusStrip(HDC dc,MediaTrack* tr,int panel,int active,int x,int
     const int lamp=std::max(5,std::min(10,titleH-5));
     rect(dc,cx+5,cy+3+(titleH-lamp)/2,lamp,lamp,enabled?accent:bg);
     label(dc,model?model->name:titles[m],cx+lamp+9,cy+3,cw-lamp-12,titleH,tickFont,ink,true,selected);
-    const bool sat=m==3,hasGR=model?stripGR(tr,m)>=0:fx>=0&&stripSpecs[m].meter!=nullptr;
+    const bool sat=m==3,hasGR=model?meterGR(tr,m)>=0:fx>=0&&stripSpecs[m].meter!=nullptr;
     const int labelW=cw>=100?26:15;
     const int meterW=hasGR?std::clamp(cw/7,9,27):0;
     const int gx=cx+labelW,gy=cy+titleH+10;
@@ -5120,6 +5195,7 @@ static void paintFocusStrip(HDC dc,MediaTrack* tr,int panel,int active,int x,int
       LiveGR mtr{tr,m,mx,gy,mw,gh,true,cx+3,cy+ch-footH,cw-6,footH,tickFont,bg,grColor,shade(base,-8),ink};
       paintLiveGR(dc,mtr);
       if(panel>=0&&panel<2)g_liveGR[panel].push_back(mtr);
+       else if(single)g_masterLiveGR.push_back(mtr);
       for(int i=0;i<=4;++i){
         const int yy=gy+(gh-1)*i/4;
         line(dc,mx+mw,yy,mx+mw+3,yy,muted);
@@ -5195,7 +5271,7 @@ static void paintStripBody(HDC dc,MediaTrack* tr,int panel,int strip,int m,int x
     const int gh=std::max(12,h/4);
     paintStripResponse(dc,tr,m,x+2,top,w-4,gh,base,fg);top+=gh+3;
   }
-  if(stripGR(tr,m)>=0){
+  if(meterGR(tr,m)>=0){
     const int mh=std::clamp(h/35,3,6);
     const COLORREF grBg=themeColor("vu_gr_bgcol",well),grInk=themeColor("vu_gr_fgcol",rgb(208,45,49));
     consoleSlot(dc,x+2,top,w-4,mh+2,grBg,shade(base,-10));
@@ -5339,6 +5415,7 @@ struct MeterGradient {
   ~MeterGradient(){if(dc&&old)SelectObject(dc,old);if(bitmap)DeleteObject(bitmap);if(dc)DeleteDC(dc);}
 };
 static std::map<std::pair<int,int>,std::unique_ptr<MeterGradient>> g_meterGradients;
+static std::map<std::array<unsigned long long,4>,std::unique_ptr<MeterGradient>> g_grGradients;
 // Refresh at UI cadence, not for each bar or each changed pixel.
 static void refreshRackPalette(){
   static ULONGLONG checked=0;const auto now=GetTickCount64();
@@ -5349,6 +5426,7 @@ static void refreshRackPalette(){
   bool meterChanged=false;for(int i=TintMeterTop;i<TintCount;++i)meterChanged|=next[i]!=g_rackTint[i];
   g_rackTint=next;++g_rackTintRevision;
   if(meterChanged)g_meterGradients.clear();
+  g_grGradients.clear();
   for(int i=0;i<2;++i){g_livePaintPending[i]=false;if(g_windows[i])InvalidateRect(g_windows[i],nullptr,FALSE);}
 }
 static const std::array<DWORD,256>& meterRamp(){
@@ -5487,11 +5565,37 @@ static bool paintMeterBars(HDC dc,HWND hwnd,MediaTrack* tr,int left,int top,int 
   }
   return false;
 }
-// Actual per-module attenuation from the Channel Strip. The sum is a
-// useful channel-wide indication, not a claim of sample-aligned DSP gain.
-static double channelGR(MediaTrack* tr){
-  double db=0.;for(int m:{0,1,2,4}){double v=stripGR(tr,m);if(v>=0.)db+=v;}
-  return std::min(db,24.);
+// The side meter is compressor attenuation only, matching Nuage.
+static double channelGR(MediaTrack* tr){return std::clamp(meterGR(tr,1),0.,24.);}
+static HDC grGradient(HDC dc,int w,int h,COLORREF fill,COLORREF bg){
+  if(w<=0||h<=0)return nullptr;
+  const std::array<unsigned long long,4> key{{(unsigned long long)w,(unsigned long long)h,fill,bg}};
+  auto it=g_grGradients.find(key);if(it!=g_grGradients.end())return it->second->dc;
+  if(g_grGradients.size()>=64)g_grGradients.clear();
+  auto g=std::make_unique<MeterGradient>();g->dc=CreateCompatibleDC(dc);
+  if(!g->dc)return nullptr;
+  g->bitmap=CreateCompatibleBitmap(dc,w,h);if(!g->bitmap)return nullptr;
+  g->old=SelectObject(g->dc,g->bitmap);
+  if(!g->old||g->old==HGDI_ERROR){g->old=nullptr;return nullptr;}
+  nuageGradient(g->dc,0,0,w,h,shade(fill,-30),fill);
+  for(int y=4;y<h;y+=4)line(g->dc,0,y,w,y,mixColor(fill,bg,.35));
+  const auto out=g->dc;g_grGradients.emplace(key,std::move(g));return out;
+}
+static bool paintChannelGR(HDC dc,HWND hwnd,MediaTrack* tr,int left,int top,int height,int grW,COLORREF grInk,COLORREF grBg,MeterSideState& state,bool full){
+  if(grW<2||height<1)return false;
+  const int gx=left-grW,inner=std::max(1,grW-2);
+  const int pixels=(int)std::lround(height*channelGR(tr)/24.);
+  if(!full&&pixels==state.grPixels){++g_meterPerf.grSkips;return false;}
+  const int old=full?0:std::max(0,state.grPixels),lo=std::min(old,pixels),hi=std::max(old,pixels);
+  if(full||state.grPixels<0)rect(dc,gx,top,grW,height,grBg);
+  if(pixels>old){
+    HDC src=grGradient(dc,inner,height,grInk,grBg);
+    if(!src||!BitBlt(dc,gx+1,top+old,inner,pixels-old,src,0,old,SRCCOPY))
+      rect(dc,gx+1,top+old,inner,pixels-old,grInk);
+  }else if(pixels<old)rect(dc,gx+1,top+pixels,inner,old-pixels,grBg);
+  if(full||state.grPixels<0)meterDirty(hwnd,gx,top,grW,height);
+  else meterDirty(hwnd,gx+1,top+lo,inner,hi-lo);
+  state.grPixels=pixels;++g_meterPerf.grDraws;return true;
 }
 static bool paintMeterSides(HDC dc,HWND hwnd,MediaTrack* tr,int left,int top,int width,int height,
                             int grW,int arrowW,COLORREF bg,COLORREF ink,COLORREF grInk,COLORREF grBg,
@@ -5514,20 +5618,7 @@ static bool paintMeterSides(HDC dc,HWND hwnd,MediaTrack* tr,int left,int top,int
     else{const int lo=std::max(top,std::min(old,yy)-radius),hi=std::min(top+height,std::max(old,yy)+radius+1);meterDirty(hwnd,arrowX,lo,arrowW,hi-lo);}
     dirty=true;
   }
-  if(grW>=2){
-    const int gx=left-grW,inner=std::max(1,grW-2);
-    const int pixels=(int)std::lround(height*channelGR(tr)/24.);
-    if(full||pixels!=state.grPixels){
-      // GR grows downward from the top, with a fine segmented treatment.
-      rect(dc,gx,top,grW,height,grBg);
-      if(pixels>0){
-        nuageGradient(dc,gx+1,top,inner,pixels,shade(grInk,-30),grInk);
-        for(int y=top+4;y<top+pixels;y+=4)line(dc,gx+1,y,gx+1+inner,y,mixColor(grInk,grBg,.35));
-      }
-      state.grPixels=pixels;meterDirty(hwnd,gx,top,grW,height);dirty=true;
-      ++g_meterPerf.grDraws;
-    }else ++g_meterPerf.grSkips;
-  }
+  if(full)dirty|=paintChannelGR(dc,hwnd,tr,left,top,height,grW,grInk,grBg,state,true);
   return dirty;
 }
 static bool paintMeterFader(HDC dc,HWND hwnd,LiveMeterLayout& l,int panel,int strip,bool full){
@@ -5570,19 +5661,22 @@ static void paintFocusMeterLive(HDC dc,int panel){
 // Fast ticks modify the persistent bitmap directly, then request only
 // the changed rectangles. WM_PAINT simply copies those pixels to the screen.
 static bool updateLivePanel(HWND hwnd,int panel,bool controls){
-  PerfScope perf(PerfLive);HDC dc=g_frameDCs[panel];bool dirty=false;
+  PerfScope perf(PerfLive);HDC dc=g_frameDCs[panel];bool dirty=false;++g_meterPerf.meterTicks[panel];
   if(unitFocused(panel)){
     auto& m=g_focusMeter[panel];
-    if(m.track&&m.track==unitFocusTrack(panel)&&routeValid(m.track))
+    if(m.track&&m.track==unitFocusTrack(panel)&&routeValid(m.track)){
       dirty|=paintMeterBars(dc,hwnd,m.track,m.x,m.y,m.w,m.h,m.bg,m.pixels,false,true,m.ink,m.font);
+      dirty|=paintChannelGR(dc,hwnd,m.track,m.x,m.y,m.h,m.grW,m.grInk,m.grBg,m.side,false);
+    }
   }else for(int i=0;i<8;++i){
     auto& l=g_liveMeters[panel][i];
     if(!l.tr||l.tr!=trackAt(g_bank+panel*8+i)||!routeValid(l.tr))continue;
     const int left=l.x+l.scaleW,width=l.right-l.faderW-left;
     dirty|=paintMeterBars(dc,hwnd,l.tr,left,l.top,width,l.bottom-l.top,l.bg,l.pixels,false,false,l.ink,std::max(8,(int)std::lround(10*l.height/768.)));
+    dirty|=paintChannelGR(dc,hwnd,l.tr,left,l.top,l.bottom-l.top,l.scaleW-3,l.grInk,l.grBg,l.side,false);
   }
-  // Fader labels and plug-in GR retain their previous 20 Hz cadence.
-  // Avoid the FX/render-cache traversal on the 60 Hz peak-only ticks.
+  // Volume arrow/labels remain on the slow control cadence. GR and
+  // peak samples are independent and both run on the fast path.
   if(controls){
     RenderCacheScope scope;
     if(unitFocused(panel)){
@@ -5592,14 +5686,19 @@ static bool updateLivePanel(HWND hwnd,int panel,bool controls){
       if(l.tr&&l.tr==trackAt(g_bank+panel*8+i)&&routeValid(l.tr))
         dirty|=paintMeterFader(dc,hwnd,l,panel,i,false);
     }
-    for(auto& m:g_liveGR[panel]){
-      if(!routeValid(m.tr))continue;
-      const int oldPixels=m.lastPixels,oldText=m.lastText;
-      if(!paintLiveGR(dc,m))continue;
-      if(oldPixels!=m.lastPixels)meterDirty(hwnd,m.x,m.y,m.w,m.h);
-      if(m.vertical&&oldText!=m.lastText)meterDirty(hwnd,m.tx,m.ty,m.tw,m.th);
-      dirty=true;
+  }
+  for(auto& m:g_liveGR[panel]){
+    if(!routeValid(m.tr))continue;
+    const int oldPixels=m.lastPixels,oldText=m.lastText;
+    if(!paintLiveGR(dc,m))continue;
+    if(oldPixels!=m.lastPixels){
+      const int lo=std::max(0,std::min(oldPixels,m.lastPixels)),hi=std::max(oldPixels,m.lastPixels);
+      if(oldPixels<0)meterDirty(hwnd,m.x,m.y,m.w,m.h);
+      else if(m.vertical)meterDirty(hwnd,m.x,m.y+lo,m.w,hi-lo);
+      else meterDirty(hwnd,m.x+m.w-hi,m.y,hi-lo,m.h);
     }
+    if(m.vertical&&oldText!=m.lastText)meterDirty(hwnd,m.tx,m.ty,m.tw,m.th);
+    dirty=true;
   }
   return dirty;
 }
@@ -5693,7 +5792,7 @@ static void paintChannelMiniGraphs(HDC dc,MediaTrack* tr,int panel,int x,int y,i
         const int bx=left+6+m*cellW;const bool on=stripOn(tr,stripModuleFX(tr,m),m);
         rect(dc,bx+1,gy,cellW-2,gh,bg);
         label(dc,stripSpecs[m].title,bx+1,gy,cellW-2,std::max(10,gh/3),font,on?rackStripColor(m):ink,true,true);
-        if(stripGR(tr,m)>=0&&gh>16){
+        if(meterGR(tr,m)>=0&&gh>16){
           LiveGR meter{tr,m,bx+3,gy+gh/2,std::max(1,cellW-6),std::max(2,gh/3),false,0,0,0,0,font,bg,themeColor("vu_gr_fgcol",rgb(208,45,49)),0,0};
           paintLiveGR(dc,meter);g_liveGR[panel].push_back(meter);
         }else label(dc,on?"ON":"OFF",bx+1,gy+gh/2,cellW-2,gh/2,font,ink,true);
@@ -6477,6 +6576,9 @@ static MediaItem* (*itemAt)(ReaProject*,int)=nullptr;
 static double (*itemValue)(MediaItem*,const char*)=nullptr;
 static HDC buffer=nullptr;static HBITMAP bitmap=nullptr;static HGDIOBJ oldBitmap=nullptr;
 static int bw=0,bh=0;
+static bool meterOnlyPaint=false;static DWORD lastModelRefresh=0;
+static MediaTrack* masterMeterTrack=nullptr;static RECT masterMeterRect{};static MeterPixels masterMeterPixels{};static COLORREF masterMeterInk=0;
+static int meterPage=-1,meterSub=-1,meterModule=-1;
 struct Cell {int x,y,w,h;std::string name,value;int action;bool on;COLORREF color;};
 static std::vector<Cell> cells;
 static std::string fingerprint;
@@ -7086,7 +7188,7 @@ static void model(){
 // parameter bank. A change on a QCon or plug-in GUI must refresh the MFD
 // even when its corresponding parameter is not in the bottom eight cells.
 static void graphSignature(std::string& sig){
- if(page==0&&(graphPage()||sub==0)){MediaTrack* t=selected();if(routeValid(t)&&apiGetTrackUIPeak){int n=channelCount(t);const auto& sample=meterSample(t,n,GetTickCount64());for(int c=0;c<n;++c)sig+=":"+std::to_string((int)std::lround(ampDB(sample.peak[c])*2));}}
+ if(page==0&&(graphPage()||sub==0)){MediaTrack* t=selected();if(routeValid(t))sig+="|meter:"+focusGuid(t)+":"+std::to_string(channelCount(t));}
  if(!graphPage())return;
  RenderCacheScope cache;
  MediaTrack* tr=selected();sig+="|graph:"+std::to_string(sub)+":"+std::to_string(processingPage)+":"+focusGuid(tr);
@@ -7105,9 +7207,7 @@ static void graphSignature(std::string& sig){
  }else if(sub==2){
   const int mod=std::clamp(processingPage,0,4);
   append(preParam(tr,fx,stripSpecs[mod].enabled));
-  append(preParam(tr,fx,stripSpecs[mod].meter));
   for(int layer=0;layer<2;++layer)for(int i=0;i<8;++i){const auto d=mappedDynSpec(tr,mod,i,layer!=0);append(dynParam(tr,fx,mod,d.param));append(dynParam(tr,fx,mod,d.toggle));}
-  sig+=":gr:"+std::to_string((int)std::lround(stripGR(tr,mod)*10));
 
  }else{
   const auto& map=nuagePanMap(16,tr,fx);
@@ -7122,7 +7222,8 @@ static void refresh(bool force=false){
  refreshRackPalette();
  model();std::string sig=std::to_string(g_rackTintRevision)+"|";if(page==2){const auto p=AutomationPanel::palette();sig+=std::to_string(p.bg)+":"+std::to_string(p.ink)+"|";}if(page==4&&sub==1&&cursor)sig+=std::to_string(cursor(nullptr));if(page==1)for(const auto& id:gridGUIDs){sig+=id;sig+='|';}for(const auto& c:cells){sig+=c.name;sig+='|';sig+=c.value;sig+=c.on?'1':'0';sig+=std::to_string(c.action);sig+=std::to_string(c.color);}
  graphSignature(sig);
- if(force||sig!=fingerprint){fingerprint=std::move(sig);InvalidateRect(window,nullptr,FALSE);}
+ if(!g_routeNotice.empty()&&(LONG)(g_routeNoticeUntil-GetTickCount())>0)sig+="|notice:"+g_routeNotice;
+ if(force||sig!=fingerprint){fingerprint=std::move(sig);meterOnlyPaint=false;InvalidateRect(window,nullptr,FALSE);}
 }
 static void invoke(int a){
  if(a==29100&&page==0&&sub==2){MediaTrack* tr=selected();if(!routeValid(tr)||channelStripFX(tr)>=0)return;int role=std::clamp(processingPage,0,4);SelectionIdentity sel;sel.set(tr);const int state=apiProjectChangeCount?apiProjectChangeCount(nullptr):-1;HMENU menu=CreatePopupMenu();if(!menu)return;std::vector<std::string> ids{""};AppendMenuA(menu,MF_STRING,1,"No Module");auto cur=stripModel(tr,role);for(auto& m:g_stripModels)if(m.role==role){ids.push_back(m.id);AppendMenuA(menu,MF_STRING|(cur==&m?MF_CHECKED:0),(UINT_PTR)ids.size(),m.name.c_str());}POINT pt{};GetCursorPos(&pt);int pick=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY,pt.x,pt.y,0,window,nullptr);DestroyMenu(menu);if(pick>0&&pick<=(int)ids.size()&&sel.get()==selected()&&(!apiProjectChangeCount||state==apiProjectChangeCount(nullptr)))selectStrip(tr,role,ids[pick-1]);refresh(true);return;}
@@ -7203,16 +7304,53 @@ static void invoke(int a){
  }
  redrawNuageRacks();refresh(true);
 }
-static void freeBuffer(){if(buffer&&oldBitmap)SelectObject(buffer,oldBitmap);if(bitmap)DeleteObject(bitmap);if(buffer)DeleteDC(buffer);buffer=nullptr;bitmap=nullptr;oldBitmap=nullptr;bw=bh=0;}
+static void freeBuffer(){if(buffer&&oldBitmap)SelectObject(buffer,oldBitmap);if(bitmap)DeleteObject(bitmap);if(buffer)DeleteDC(buffer);buffer=nullptr;bitmap=nullptr;oldBitmap=nullptr;bw=bh=0;meterOnlyPaint=false;masterMeterTrack=nullptr;masterMeterPixels={};g_masterLiveGR.clear();}
 static void save(){if(!window)return;WINDOWPLACEMENT wp{};wp.length=sizeof(wp);if(!GetWindowPlacement(window,&wp))return;auto ini=windowSettingsPath();auto set=[&](const char* key,int v){auto str=std::to_string(v);WritePrivateProfileStringA("Master",key,str.c_str(),ini.c_str());};set("Left",wp.rcNormalPosition.left);set("Top",wp.rcNormalPosition.top);set("Right",wp.rcNormalPosition.right);set("Bottom",wp.rcNormalPosition.bottom);set("Maximized",IsZoomed(window)?1:0);}
 static void masterMeter(HDC dc,MediaTrack* tr,int x,int y,int w,int h){
- rect(dc,x,y,w,h,rgb(12,16,19));if(!routeValid(tr))return;
- const int n=apiGetVal?std::clamp((int)apiGetVal(tr,"I_NCHAN"),1,16):2;
- const int width=std::max(1,(w-6)/n),top=y+7,bottom=y+h-24,mh=bottom-top;
- const auto& sample=meterSample(tr,n,GetTickCount64());
-  for(int c=0;c<n;++c){int xx=x+3+c*width;double db=ampDB(sample.peak[c]);int fill=(int)std::lround(mh*(1.-nuageMeterDepth(db)));paintNuendoMeter(dc,xx,bottom,std::max(1,width-1),fill,mh);}
- paintNuageMeterScale(dc,x+3,top,n*width,mh,9,rgb(12,16,19),themeColor("col_vudbscale",rgb(166,169,170)),top,bottom,x+3,x+3+n*width);
- label(dc,"LEVEL",x,y+h-21,w,20,11,rgb(189,194,198),true,true);
+  const COLORREF bg=rgb(12,16,19);rect(dc,x,y,w,h,bg);if(!routeValid(tr))return;
+  POINT corners[2]={{x+3,y+7},{x+w-3,y+h-24}};
+  if(!LPtoDP(dc,corners,2))return;
+  masterMeterTrack=tr;masterMeterRect={corners[0].x,corners[0].y,corners[1].x,corners[1].y};
+  masterMeterInk=themeColor("col_vudbscale",rgb(166,169,170));
+  const int saved=SaveDC(dc);if(saved){
+    SetMapMode(dc,MM_TEXT);SetWindowOrgEx(dc,0,0,nullptr);SetViewportOrgEx(dc,0,0,nullptr);
+    const auto& r=masterMeterRect;
+    paintMeterBars(dc,nullptr,tr,r.left,r.top,r.right-r.left,r.bottom-r.top,bg,masterMeterPixels,true,true,masterMeterInk,std::max(6,MulDiv(9,bh,480)));
+    RestoreDC(dc,saved);
+  }
+  label(dc,"LEVEL",x,y+h-21,w,20,11,rgb(189,194,198),true,true);
+}
+// Master meter-only drawing uses device pixels for peak bars and the
+// existing logical coordinates for its GR graph. Never repaint the UI
+// or overwrite a picker/status overlay during these fast ticks.
+static void masterDirty(int x,int y,int w,int h){
+  if(w<=0||h<=0)return;
+  RECT r{MulDiv(x,bw,800)-1,MulDiv(y,bh,480)-1,MulDiv(x+w,bw,800)+1,MulDiv(y+h,bh,480)+1};
+  InvalidateRect(window,&r,FALSE);
+}
+static void masterFastMeters(){
+  if(!buffer||!bitmap||!oldBitmap||!IsWindowVisible(window)||IsIconic(window)||pickerOpen()||
+    GetUpdateRect(window,nullptr,FALSE)||page!=meterPage||sub!=meterSub||processingPage!=meterModule||
+    (!g_routeNotice.empty()&&(LONG)(g_routeNoticeUntil-GetTickCount())>0))return;
+  auto* tr=selected();if(!routeValid(tr)||tr!=masterMeterTrack)return;
+  PerfScope perf(PerfLive);++g_meterPerf.meterTicks[2];bool dirty=false;
+  const auto& r=masterMeterRect;
+  dirty|=paintMeterBars(buffer,window,tr,r.left,r.top,r.right-r.left,r.bottom-r.top,rgb(12,16,19),masterMeterPixels,false,true,masterMeterInk,std::max(6,MulDiv(9,bh,480)));
+  if(!g_masterLiveGR.empty()){
+    const int saved=SaveDC(buffer);if(saved){
+      SetMapMode(buffer,MM_ANISOTROPIC);SetWindowExtEx(buffer,800,480,nullptr);SetViewportExtEx(buffer,bw,bh,nullptr);
+      for(auto& m:g_masterLiveGR){
+        if(m.tr!=tr||m.module!=processingPage)continue;
+        const int old=m.lastPixels,oldText=m.lastText;
+        if(!paintLiveGR(buffer,m))continue;
+        if(old!=m.lastPixels)masterDirty(m.x,m.y+std::max(0,std::min(old,m.lastPixels)),m.w,std::abs(old-m.lastPixels));
+        if(oldText!=m.lastText&&m.vertical)masterDirty(m.tx,m.ty,m.tw,m.th);
+        dirty=true;
+      }
+      RestoreDC(buffer,saved);
+    }
+  }
+  meterOnlyPaint=dirty;
 }
 static void paintGraphs(HDC dc){
  if(page==0&&sub==0){masterMeter(dc,selected(),699,149,95,212);return;}
@@ -7265,6 +7403,7 @@ static void paintMarkerOverview(HDC dc){
  if(cursor){int xx=px(cursor(nullptr));line(dc,xx,y,xx,y+h-1,rgb(235,235,235));}
 }
 static void paint(HDC dc,int w,int h){
+ g_masterLiveGR.clear();masterMeterTrack=nullptr;meterPage=page;meterSub=sub;meterModule=processingPage;
  const int saved=SaveDC(dc);SetMapMode(dc,MM_ANISOTROPIC);SetWindowExtEx(dc,800,480,nullptr);SetViewportExtEx(dc,w,h,nullptr);
  rect(dc,0,0,800,480,rgb(0,0,0));rect(dc,5,36,790,358,rgb(91,91,91));line(dc,5,36,795,36,rgb(149,149,149));rect(dc,3,397,794,83,rgb(46,47,46));line(dc,4,397,796,397,rgb(160,160,160),2);
  paintGraphs(dc);paintMarkerOverview(dc);
@@ -7334,11 +7473,18 @@ static void paint(HDC dc,int w,int h){
 static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
  switch(msg){
  case WM_ERASEBKGND:return 1;
- case WM_TIMER:if(g_perfDisplay)refresh();return 0;
+ case WM_TIMER:if(g_perfDisplay&&IsWindowVisible(hwnd)&&!IsIconic(hwnd)){
+   const DWORD now=GetTickCount();if(!lastModelRefresh||now-lastModelRefresh>=100){lastModelRefresh=now;refresh();}
+   masterFastMeters();
+ }return 0;
  case WM_SIZE:refresh(true);InvalidateRect(hwnd,nullptr,FALSE);return 0;
  case WM_PAINT:{PAINTSTRUCT ps{};HDC dc=BeginPaint(hwnd,&ps);RECT r{};GetClientRect(hwnd,&r);int w=std::max(1,(int)r.right),h=std::max(1,(int)r.bottom);
   if(!buffer||bw!=w||bh!=h){freeBuffer();buffer=CreateCompatibleDC(dc);bitmap=CreateCompatibleBitmap(dc,w,h);if(buffer&&bitmap){oldBitmap=SelectObject(buffer,bitmap);bw=w;bh=h;}}
-  if(buffer&&bitmap&&oldBitmap){paint(buffer,w,h);BitBlt(dc,0,0,w,h,buffer,0,0,SRCCOPY);}else paint(dc,w,h);
+  if(buffer&&bitmap&&oldBitmap){
+    const bool fast=meterOnlyPaint&&!(ps.rcPaint.left==0&&ps.rcPaint.top==0&&ps.rcPaint.right>=w&&ps.rcPaint.bottom>=h);
+    meterOnlyPaint=false;if(!fast)paint(buffer,w,h);
+    const RECT& r=ps.rcPaint;PerfScope perf(PerfBlit);BitBlt(dc,r.left,r.top,r.right-r.left,r.bottom-r.top,buffer,r.left,r.top,SRCCOPY);
+  }else paint(dc,w,h);
   EndPaint(hwnd,&ps);return 0;}
  case WM_NCCALCSIZE:if(wp)return 0;break;
  case WM_GETMINMAXINFO:{
@@ -7419,7 +7565,7 @@ static void open(){
  auto ini=windowSettingsPath();RECT r{(LONG)GetPrivateProfileIntA("Master","Left",160,ini.c_str()),(LONG)GetPrivateProfileIntA("Master","Top",120,ini.c_str()),(LONG)GetPrivateProfileIntA("Master","Right",960,ini.c_str()),(LONG)GetPrivateProfileIntA("Master","Bottom",600,ini.c_str())};
  if(r.right-r.left>=400&&r.bottom-r.top>=240&&r.right-r.left<16000&&r.bottom-r.top<16000&&MonitorFromRect(&r,MONITOR_DEFAULTTONULL))SetWindowPos(window,nullptr,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOZORDER|SWP_NOACTIVATE);
  ShowWindow(window,GetPrivateProfileIntA("Master","Maximized",0,ini.c_str())?SW_SHOWMAXIMIZED:SW_SHOWNORMAL);
- refresh(true);SetTimer(window,1,100,nullptr);
+ lastModelRefresh=0;refresh(true);SetTimer(window,1,16,nullptr);
 }
 static void close(){endPanJoystick();SoftKeys::close();releaseCRTalk();closePicker();if(window){save();DestroyWindow(window);window=nullptr;}cells.clear();bindings.clear();fingerprint.clear();moving=editing=false;pressedAction=0;}
 }
@@ -7466,7 +7612,7 @@ static void unregisterSurfaceKeyboard(){
   if(g_host&&g_surfaceKeyboardRegistered)g_host->Register("-accelerator",&g_surfaceKeyboardRegistration);
   g_surfaceKeyboardRegistered=false;
 }
-static void closeWindows(){g_meterSamples.clear();MasterMFD::close();finishEQDrag();closeRouteMenu();for(HWND &w:g_windows){if(w){DestroyWindow(w);w=nullptr;}}for(int i=0;i<2;++i)releaseFrameBuffer(i);g_meterGradients.clear();clearArtCache();releaseDrawObjects();}
+static void closeWindows(){clearGRCache();g_meterSamples.clear();MasterMFD::close();finishEQDrag();closeRouteMenu();for(HWND &w:g_windows){if(w){DestroyWindow(w);w=nullptr;}}for(int i=0;i<2;++i)releaseFrameBuffer(i);g_meterGradients.clear();g_grGradients.clear();clearArtCache();releaseDrawObjects();}
 // Hardware bank: two individually connected MCU-compliant eight-fader QCons.
 class ILP2Surface final:public IReaperControlSurface{
   struct Unit {
