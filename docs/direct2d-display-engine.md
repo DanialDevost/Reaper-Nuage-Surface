@@ -71,3 +71,15 @@ render thread. Control refresh cadence is unchanged. Rack wells, borders,
 most labels and Master remain GDI. Check text clipping, panner polarity,
 theme/role colors, all encoder pages, Flip, rack sliders, menu overlays,
 blank channels, resize and both engines in the same benchmark project.
+
+
+## Independent Channel Pre and Channel EQ
+Both Independent Audio Tools products resolve by original name/bundle and
+exact independent parameter signatures. PRE and EQ racks, encoders, Flip,
+Master controls, automation grouping and same-product Q-Link target their
+own processor. The EQ graph includes PRE filters with independent bypass
+states; PRE focus displays filters only. Legacy combined products remain
+supported. The install action provisions the dedicated pair on selected
+tracks, PRE before EQ, skips legacy processors, validates I/O and rolls
+back a newly added PRE if EQ fails. It does not migrate existing automation
+or disable manually duplicated processing. Install the VST3s separately.

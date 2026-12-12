@@ -1224,6 +1224,7 @@ static void readMidiSettings(){
 
 static int channelStripFX(MediaTrack* tr);
 static int channelEQFX(MediaTrack* tr);
+static int channelPreFX(MediaTrack* tr);
 static int stripModuleFX(MediaTrack*,int);
 static int stripModuleRole(MediaTrack*,int);
 static void reloadStripMaps(bool);
@@ -1342,10 +1343,10 @@ static std::vector<std::pair<TrackEnvelope*,int>> collect(){
   const char* keys[]={"<VOLENV","<VOLENV2","<VOLENV3","<MASTERVOLENV","<PANENV","<PANENV2","<WIDTHENV","<WIDTHENV2","<MUTEENV"};
   const int cats[]={0,0,0,0,1,1,1,1,2};
   for(int k=0;k<9;++k)if(auto* e=builtinEnv(tr,keys[k]))categories[e]=cats[k];
-  int strip=channelStripFX(tr),eq=channelEQFX(tr),pan=surroundPanFX(tr);
+  int strip=channelStripFX(tr),eq=channelEQFX(tr),pre=channelPreFX(tr),pan=surroundPanFX(tr);
   if(apiFXCount&&apiFXNumParams&&apiFXName)for(int fx=0;fx<apiFXCount(tr);++fx)for(int p=0;p<apiFXNumParams(tr,fx);++p){
    auto* e=fxEnv(tr,fx,p,false);if(!e)continue;
-   int c=6;if(fx==pan)c=1;else if(fx==strip||fx==eq){char name[256]{};apiFXName(tr,fx,p,name,sizeof(name));std::string n=name;
+   int c=6;if(fx==pan)c=1;else if(fx==strip||fx==eq||fx==pre){char name[256]{};apiFXName(tr,fx,p,name,sizeof(name));std::string n=name;
     c=(n.rfind("Low ",0)==0||n.rfind("Low Mid ",0)==0||n.rfind("High Mid ",0)==0||n.rfind("High ",0)==0||n.rfind("EQ ",0)==0)?3:4;}
    if(c==6&&stripModuleRole(tr,fx)>=0)c=4;
    categories[e]=c;
@@ -1877,7 +1878,7 @@ static void registerStationaryAction(){
   g_stripReloadCommand=g_host->Register("command_id",(void*)"REANUAGE_RELOAD_MODULE_MAPS");
   if(g_stripReloadCommand){g_stripReloadAccel.accel.cmd=(WORD)g_stripReloadCommand;g_stripReloadAccel.desc="ReaNuage: Reload Module Maps";g_stripReloadRegistered=g_host->Register("gaccel",&g_stripReloadAccel)!=0;}
   g_eqInstallCommand=g_host->Register("command_id",(void*)"REANUAGE_INSTALL_CHANNEL_EQ_SELECTED");
-  if(g_eqInstallCommand){g_eqInstallAccel.accel.cmd=(WORD)g_eqInstallCommand;g_eqInstallAccel.desc="ReaNuage: Install Channel EQ (PRE + EQ) on selected tracks";g_eqInstallRegistered=g_host->Register("gaccel",&g_eqInstallAccel)!=0;}
+  if(g_eqInstallCommand){g_eqInstallAccel.accel.cmd=(WORD)g_eqInstallCommand;g_eqInstallAccel.desc="ReaNuage: Install Channel Pre and Channel EQ on selected tracks";g_eqInstallRegistered=g_host->Register("gaccel",&g_eqInstallAccel)!=0;}
   for(auto& a:g_qActions){a.cmd=g_host->Register("command_id",(void*)a.id);if(a.cmd){a.accel.accel.cmd=(WORD)a.cmd;a.accel.desc=a.name;a.registered=g_host->Register("gaccel",&a.accel)!=0;}}
   for(auto& a:g_wheelActions){
     a.command=g_host->Register("command_id",(void*)a.id);
@@ -2296,7 +2297,7 @@ struct RenderParamMap {
   std::map<std::string,int> exact,lower;
 };
 static std::map<std::pair<MediaTrack*,int>,RenderParamMap> g_renderParams;
-static std::map<MediaTrack*,int> g_renderStripFX,g_renderEQFX,g_renderPanFX;
+static std::map<MediaTrack*,int> g_renderStripFX,g_renderEQFX,g_renderPreFX,g_renderPanFX;
 static std::map<MediaTrack*,std::map<int,int>> g_renderSendSlots;
 static std::string lowerParam(std::string s){for(char& c:s)c=(char)std::tolower((unsigned char)c);return s;}
 static int renderParam(MediaTrack* tr,int fx,const char* name,bool insensitive){
@@ -2332,7 +2333,7 @@ struct RenderCacheScope {
   RenderCacheScope(){
     ++g_renderGeneration;g_renderingPanel=true;
     if(g_renderParams.size()>128)g_renderParams.clear();
-    g_renderStripFX.clear();g_renderEQFX.clear();g_renderPanFX.clear();g_renderSendSlots.clear();
+    g_renderStripFX.clear();g_renderEQFX.clear();g_renderPreFX.clear();g_renderPanFX.clear();g_renderSendSlots.clear();
   }
   ~RenderCacheScope(){g_renderingPanel=false;}
 };
@@ -2947,7 +2948,7 @@ static int channelStripFX(MediaTrack* tr){
 // Channel EQ is the primary PRE/EQ processor, independent of DYN.
 // Prefer the original host identity; permit known display variants and the
 // bundle filename, but never bind an unrelated EQ based on its name alone.
-static bool channelEQName(std::string name){
+static bool channelProcessorName(std::string name,bool pre){
   name=lowerParam(name);
   auto trim=[](std::string& s){while(!s.empty()&&std::isspace((unsigned char)s.back()))s.pop_back();size_t i=0;while(i<s.size()&&std::isspace((unsigned char)s[i]))++i;s.erase(0,i);};
   trim(name);
@@ -2961,16 +2962,16 @@ static bool channelEQName(std::string name){
       if(!tail.empty()&&std::all_of(tail.begin(),tail.end(),[](char c){return c>='0'&&c<='9';}))name.resize(suffix);
     }
   }
-  return name=="channel eq (independent audio tools)"||name=="channel eq";
+  return pre?(name=="channel pre (independent audio tools)"||name=="channel pre"):(name=="channel eq (independent audio tools)"||name=="channel eq");
 }
-static bool channelEQCandidate(MediaTrack* tr,int fx){
+static bool channelProcessorCandidate(MediaTrack* tr,int fx,bool pre){
   char name[1024]{};
-  if(apiFXNamedConfig&&apiFXNamedConfig(tr,fx,"original_name",name,sizeof(name))&&name[0]&&channelEQName(name))return true;
+  if(apiFXNamedConfig&&apiFXNamedConfig(tr,fx,"original_name",name,sizeof(name))&&name[0]&&channelProcessorName(name,pre))return true;
   // Bundle basename is stable even when an FX is renamed in the chain.
   char ident[2048]{};
   if(apiFXNamedConfig&&apiFXNamedConfig(tr,fx,"fx_ident",ident,sizeof(ident))&&ident[0]){
     std::string s=lowerParam(ident);
-    const std::string bundle="channel eq.vst3";
+    const std::string bundle=pre?"channel pre.vst3":"channel eq.vst3";
     size_t pos=s.find(bundle);
     while(pos!=std::string::npos){
       size_t end=pos+bundle.size();
@@ -2980,43 +2981,66 @@ static bool channelEQCandidate(MediaTrack* tr,int fx){
   }
   // Never prefer a user-editable label over a known nonmatching original.
   if(name[0])return false;
-  return apiFXGetName&&apiFXGetName(tr,fx,name,sizeof(name))&&channelEQName(name);
+  return apiFXGetName&&apiFXGetName(tr,fx,name,sizeof(name))&&channelProcessorName(name,pre);
 }
-static bool channelEQSignature(MediaTrack* tr,int fx){
-  // The current Channel EQ product exports these exact named parameters
-  // in Source/Plugin.cpp. Fixed 12 dB/oct PRE slopes and fixed mid-band
-  // types deliberately have no adjustable host parameter.
-  if(!apiFXName||!apiFXNumParams)return false;
-  const char* required[]={"EQ Enabled","Pre Enabled","Pre Gain","Pre Polarity Invert",
-    "Pre High Cut","Pre High Cut Enabled","Pre Low Cut","Pre Low Cut Enabled",
-    "Low Enabled","Low Frequency","Low Gain","Low Q","Low Type",
+static bool channelEQCandidate(MediaTrack* tr,int fx){return channelProcessorCandidate(tr,fx,false);}
+static bool channelPreCandidate(MediaTrack* tr,int fx){return channelProcessorCandidate(tr,fx,true);}
+static bool channelSignature(MediaTrack* tr,int fx,bool pre){
+  if(!tr||fx<0||!apiFXName||!apiFXNumParams)return false;
+  static const char* eq[]={"EQ Enabled","Low Enabled","Low Frequency","Low Gain","Low Q","Low Type",
     "Low Mid Enabled","Low Mid Frequency","Low Mid Gain","Low Mid Q",
     "High Mid Enabled","High Mid Frequency","High Mid Gain","High Mid Q",
     "High Enabled","High Frequency","High Gain","High Q","High Type"};
-  // During display rendering the existing parameter cache supplies all
-  // lookups without rescanning the plugin's parameter list.
-  if(g_renderingPanel){for(auto* p:required)if(renderParam(tr,fx,p,false)<0)return false;return true;}
+  static const char* filters[]={"Pre Enabled","Pre Gain","Pre Polarity Invert",
+    "Pre High Cut","Pre High Cut Enabled","Pre Low Cut","Pre Low Cut Enabled"};
+  const char* const* required=pre?filters:eq;
+  const unsigned int size=pre?sizeof(filters)/sizeof(filters[0]):sizeof(eq)/sizeof(eq[0]);
+  if(g_renderingPanel){for(unsigned int k=0;k<size;++k)if(renderParam(tr,fx,required[k],false)<0)return false;return true;}
   unsigned int mask=0;
   for(int p=0,n=apiFXNumParams(tr,fx);p<n;++p){
     char name[256]{};if(!apiFXName(tr,fx,p,name,sizeof(name)))continue;
-    for(unsigned int k=0;k<sizeof(required)/sizeof(required[0]);++k)if(std::strcmp(name,required[k])==0){mask|=1u<<k;break;}
+    for(unsigned int k=0;k<size;++k)if(std::strcmp(name,required[k])==0){mask|=1u<<k;break;}
   }
-  return mask==((1u<<(sizeof(required)/sizeof(required[0])))-1u);
+  return mask==((1u<<size)-1u);
 }
+static bool channelEQSignature(MediaTrack* tr,int fx){return channelSignature(tr,fx,false);}
+static bool channelPreSignature(MediaTrack* tr,int fx){return channelSignature(tr,fx,true);}
 static int scanStandaloneChannelEQ(MediaTrack* tr){
   if(!tr||!apiFXCount)return -1;
+  int combined=-1;
+  for(int fx=0,n=apiFXCount(tr);fx<n;++fx)if(channelEQCandidate(tr,fx)&&channelEQSignature(tr,fx)){
+    if(!channelPreSignature(tr,fx))return fx;
+    if(combined<0)combined=fx;
+  }
+  return combined;
+}
+static int scanStandaloneChannelPre(MediaTrack* tr){
+  if(!tr||!apiFXCount)return -1;
   for(int fx=0,n=apiFXCount(tr);fx<n;++fx)
-    if(channelEQCandidate(tr,fx)&&channelEQSignature(tr,fx))return fx;
+    if(channelPreCandidate(tr,fx)&&channelPreSignature(tr,fx))return fx;
   return -1;
 }
 static int scanChannelEQFX(MediaTrack* tr){
   const int fx=scanStandaloneChannelEQ(tr);
-  return fx>=0?fx:channelStripFX(tr);
+  if(fx>=0)return fx;
+  const int legacy=channelStripFX(tr);return channelEQSignature(tr,legacy)?legacy:-1;
 }
 static int channelEQFX(MediaTrack* tr){
   if(!g_renderingPanel)return scanChannelEQFX(tr);
   auto it=g_renderEQFX.find(tr);if(it!=g_renderEQFX.end())return it->second;
   return g_renderEQFX.emplace(tr,scanChannelEQFX(tr)).first->second;
+}
+static int scanChannelPreFX(MediaTrack* tr){
+  const int pre=scanStandaloneChannelPre(tr);
+  if(pre>=0)return pre;
+  if(tr&&apiFXCount)for(int fx=0,n=apiFXCount(tr);fx<n;++fx)
+    if(channelEQCandidate(tr,fx)&&channelPreSignature(tr,fx))return fx;
+  const int legacy=channelStripFX(tr);return channelPreSignature(tr,legacy)?legacy:-1;
+}
+static int channelPreFX(MediaTrack* tr){
+  if(!g_renderingPanel)return scanChannelPreFX(tr);
+  auto it=g_renderPreFX.find(tr);if(it!=g_renderPreFX.end())return it->second;
+  return g_renderPreFX.emplace(tr,scanChannelPreFX(tr)).first->second;
 }
 static int preParam(MediaTrack* tr,int fx,const char* name){
   return name?renderParam(tr,fx,name,false):-1;
@@ -3102,9 +3126,9 @@ static bool preActive(MediaTrack* tr,int fx,int index){
   const int p=preParam(tr,fx,preSpecs[index].press);
   return index==4|| (p>=0&&apiFXNormalized(tr,fx,p)>=.5);
 }
-static Param getInlineFilter(MediaTrack* tr){return preRead(tr,channelEQFX(tr),preIndex());}
+static Param getInlineFilter(MediaTrack* tr){return preRead(tr,channelPreFX(tr),preIndex());}
 static void changeInlinePre(MediaTrack* tr,int ticks){
-  const int fx=channelEQFX(tr),index=preIndex(),p=preParam(tr,fx,preSpecs[index].name);
+  const int fx=channelPreFX(tr),index=preIndex(),p=preParam(tr,fx,preSpecs[index].name);
   if(p<0||index==5||!apiFXNormalized||!apiFXSetNormalized)return;
   const double v=clamp01(apiFXNormalized(tr,fx,p));
   if(index==2||index==3){
@@ -3114,7 +3138,7 @@ static void changeInlinePre(MediaTrack* tr,int ticks){
   else qFXWrite(tr,fx,p,clamp01(v+ticks*.005));
 }
 static void pressInlineFilter(MediaTrack* tr){
-  const int fx=channelEQFX(tr),index=preIndex();
+  const int fx=channelPreFX(tr),index=preIndex();
   if(fx<0||!apiFXNormalized||!apiFXSetNormalized)return;
   if(index==4){const int p=preParam(tr,fx,"Pre Gain");if(p>=0)qFXWrite(tr,fx,p,.5,true);return;}
   const int p=preParam(tr,fx,preSpecs[index].press);
@@ -3844,49 +3868,61 @@ static void openInsertMenu(int panel,int strip,int slot,bool replace=false){
   g_routeMenu=std::move(m);redrawNuageRacks();
 }
 static bool insertProtected(MediaTrack* tr,int fx){
-  return fx>=0&&(fx==channelStripFX(tr)||fx==channelEQFX(tr)||stripModuleRole(tr,fx)>=0||fx==surroundPanFX(tr));
+  return fx>=0&&(fx==channelStripFX(tr)||fx==channelEQFX(tr)||fx==channelPreFX(tr)||stripModuleRole(tr,fx)>=0||fx==surroundPanFX(tr));
 }
 // Explicit installation, never during paint, banking, or project load.
 // Existing EQs, old Channel Strips and their automation stay in place.
 static void installChannelEQSelected(){
   if(!apiCountTracks||!apiGetTrack||!apiGetVal||!apiFXCount||!apiFXAdd||!apiFXDelete||!apiUndoBegin||!apiUndoEnd||!apiFXIOSize){
-    routeNotice("Channel EQ installation APIs unavailable");return;
+    routeNotice("Channel Pre/EQ installation APIs unavailable");return;
   }
-  if(apiPlayState&&apiPlayState()!=0){routeNotice("Stop playback before installing Channel EQ");return;}
+  if(apiPlayState&&apiPlayState()!=0){routeNotice("Stop playback before installing Channel Pre/EQ");return;}
   auto* project=wheelProject();if(!project)return;
-  std::vector<MediaTrack*> targets;
-  int existing=0,legacy=0,incompatible=0,failed=0,added=0;
+  bool undo=false;int added=0,existing=0,legacy=0,incompatible=0,failed=0;
   for(int i=0,n=apiCountTracks(project);i<n;++i){
     auto* tr=apiGetTrack(project,i);if(!routeValid(tr)||apiGetVal(tr,"I_SELECTED")<.5)continue;
-    if(scanStandaloneChannelEQ(tr)>=0){++existing;continue;}
-    if(channelStripFX(tr)>=0){++legacy;continue;}
-    bool candidate=false;for(int fx=0,n=apiFXCount(tr);fx<n;++fx)if(channelEQCandidate(tr,fx)){candidate=true;break;}
-    if(candidate){++incompatible;continue;}
-    targets.push_back(tr);
-  }
-  bool undo=false;
-  for(auto* tr:targets){
-    if(!routeValid(tr)){++failed;continue;}
+    int eq=scanStandaloneChannelEQ(tr),pre=scanStandaloneChannelPre(tr);
+    bool old=channelStripFX(tr)>=0,conflict=false;
+    for(int f=0,count=apiFXCount(tr);f<count;++f){
+      if(channelEQCandidate(tr,f)){
+        if(channelPreSignature(tr,f))old=true;
+        else if(!channelEQSignature(tr,f)||f!=eq)conflict=true;
+      }
+      if(channelPreCandidate(tr,f)&&(!channelPreSignature(tr,f)||f!=pre))conflict=true;
+    }
+    if(old){++legacy;continue;}
+    if(conflict){++incompatible;continue;}
+    if(eq>=0&&pre>=0){++existing;continue;}
     int channels=(int)apiGetVal(tr,"I_NCHAN");
     const int pan=surroundPanFX(tr);
     if(pan>=0){int input=nuagePanInputCount(tr,pan);if(input>0)channels=input;}
     if(channels<1||channels>16){++incompatible;continue;}
     if(!undo){apiUndoBegin(project);undo=true;}
-    const int count=apiFXCount(tr);
-    // PRE + EQ precedes DYN, ordinary inserts and the surround panner on
-    // newly provisioned tracks. Do not reorder any existing processor.
-    const int fx=apiFXAdd(tr,"VST3: Channel EQ (Independent Audio Tools)",false,-1000);
-    if(fx<0||apiFXCount(tr)!=count+1){++failed;continue;}
-    int ins=0,outs=0;
-    if(fx!=0||!channelEQCandidate(tr,fx)||!channelEQSignature(tr,fx)||
-       apiFXIOSize(tr,fx,&ins,&outs)<0||ins<channels||outs<channels){
-      apiFXDelete(tr,fx);++incompatible;continue;
+    int newPre=-1,newEQ=-1;
+    auto add=[&](bool isPre,int pos,int& created){
+      const int count=apiFXCount(tr);
+      const int f=apiFXAdd(tr,isPre?"VST3: Channel Pre (Independent Audio Tools)":"VST3: Channel EQ (Independent Audio Tools)",false,-1000-pos);
+      if(f<0||apiFXCount(tr)!=count+1)return false;
+      int ins=0,outs=0;
+      if(f!=pos||!(isPre?channelPreCandidate(tr,f)&&channelPreSignature(tr,f):channelEQCandidate(tr,f)&&channelEQSignature(tr,f)&&!channelPreSignature(tr,f))||
+         apiFXIOSize(tr,f,&ins,&outs)<0||ins<channels||outs<channels){
+        apiFXDelete(tr,f);return false;
+      }
+      created=f;return true;
+    };
+    if(pre<0){
+      if(!add(true,0,newPre)){++failed;continue;}
+      pre=newPre;if(eq>=0)++eq;
+    }
+    if(eq<0&&!add(false,pre+1,newEQ)){
+      if(newPre>=0)apiFXDelete(tr,newPre);
+      ++failed;continue;
     }
     ++added;
   }
-  if(undo)apiUndoEnd(project,"ReaNuage: Install Channel EQ (PRE + EQ) on selected tracks",-1);
-  g_renderEQFX.clear();g_renderStripFX.clear();g_renderParams.clear();g_stripCache.clear();clearGRCache();
-  std::string report="Channel EQ: "+std::to_string(added)+" installed, "+std::to_string(existing)+" existing, "+std::to_string(legacy)+" legacy kept, "+std::to_string(incompatible)+" incompatible, "+std::to_string(failed)+" failed";
+  if(undo)apiUndoEnd(project,"ReaNuage: Install Channel Pre and Channel EQ on selected tracks",-1);
+  g_renderEQFX.clear();g_renderPreFX.clear();g_renderStripFX.clear();g_renderParams.clear();g_stripCache.clear();clearGRCache();
+  std::string report="Channel Pre/EQ: "+std::to_string(added)+" provisioned, "+std::to_string(existing)+" existing, "+std::to_string(legacy)+" legacy kept, "+std::to_string(incompatible)+" incompatible, "+std::to_string(failed)+" failed";
   routeNotice(report.c_str());if(stripConsole)stripConsole((report+"\n").c_str());
   redrawNuageRacks();
 }
@@ -3920,7 +3956,7 @@ static bool qExcludedFX(MediaTrack* tr,int fx){
 static int qMatchingFX(MediaTrack* source,int fx,MediaTrack* target,const std::string& identity){
   if(identity.empty()||!routeValid(target))return -1;
   const int role=stripModuleRole(source,fx);
-  const int peer=role>=0?stripModuleFX(target,role):fx==channelStripFX(source)?channelStripFX(target):fx==channelEQFX(source)?channelEQFX(target):insertFX(target,insertSlot(source,fx));
+  const int peer=role>=0?stripModuleFX(target,role):fx==channelStripFX(source)?channelStripFX(target):fx==channelPreFX(source)&&fx!=channelEQFX(source)?channelPreFX(target):fx==channelEQFX(source)?channelEQFX(target):insertFX(target,insertSlot(source,fx));
   return peer>=0&&!qExcludedFX(target,peer)&&insertIdentity(target,peer)==identity?peer:-1;
 }
 static int qMatchingParam(MediaTrack* tr,int fx,const PluginEdit::Slot& slot){
@@ -4073,7 +4109,7 @@ static bool replaceInsertOne(MediaTrack* tr,int slot,const std::string& name){
 static void replaceInsert(MediaTrack* tr,int slot,const std::string& name){
   if(!routeValid(tr))return;
   const int old=insertFX(tr,slot);
-  if(insertProtected(tr,old)){routeNotice("Managed Channel EQ / Strip / Surround Panner is protected");return;}
+  if(insertProtected(tr,old)){routeNotice("Managed Channel Pre / EQ / Strip / Surround Panner is protected");return;}
   const auto original=insertIdentity(tr,old);
   const auto peers=qStructuralTargets(tr);
   if(apiUndoBegin&&apiUndoEnd)apiUndoBegin(nullptr);
@@ -4125,7 +4161,7 @@ static bool removeInsertOne(MediaTrack* tr,int slot,bool& slotShift){
 static void removeInsert(MediaTrack* tr,int slot){
   if(!routeValid(tr))return;
   const int old=insertFX(tr,slot);if(old<0)return;
-  if(insertProtected(tr,old)){routeNotice("Managed Channel EQ / Strip / Surround Panner is protected");return;}
+  if(insertProtected(tr,old)){routeNotice("Managed Channel Pre / EQ / Strip / Surround Panner is protected");return;}
   const auto identity=insertIdentity(tr,old);
   const auto peers=qStructuralTargets(tr);
   const bool undo=apiUndoBegin&&apiUndoEnd;if(undo)apiUndoBegin(nullptr);
@@ -4388,7 +4424,7 @@ static double nuageGraphValue(MediaTrack* tr,int fx,int param,double fallback,do
   }
   return lo+(hi-lo)*std::pow(clamp01(apiFXNormalized(tr,fx,param)),1./skew);
 }
-static void paintNuageEQGraph(HDC dc,MediaTrack* tr,int fx,int x,int y,int w,int h){
+static void paintNuageEQGraph(HDC dc,MediaTrack* tr,int fx,int x,int y,int w,int h,bool preOnly=false){
   if(w<8||h<8)return;
   const COLORREF bg=rgb(17,21,24),grid=rgb(43,51,56),zero=rgb(65,78,70);
   rect(dc,x,y,w,h,bg);
@@ -4402,27 +4438,29 @@ static void paintNuageEQGraph(HDC dc,MediaTrack* tr,int fx,int x,int y,int w,int
     const int yy=gy+(int)std::lround((.5-db/48.)*(gh-1));
     line(dc,gx,yy,gx+gw-1,yy,db==0?zero:grid);
   }
-  if(fx<0||!tr){label(dc,"NO EQ",x,y,w,h,10,rgb(103,118,128),true);return;}
+  const int pf=channelPreFX(tr);
+  if(!tr||(preOnly?pf<0:fx<0&&pf<0)){label(dc,preOnly?"NO PRE":"NO EQ",x,y,w,h,10,rgb(103,118,128),true);return;}
   const double sr=airEQSampleRate();
   const double freqSkew=std::log(.5)/std::log((632.4555-20.)/19980.);
   auto val=[&](const char* name,double fallback,double lo,double hi,double skew=1.){
-    return nuageGraphValue(tr,fx,preParam(tr,fx,name),fallback,lo,hi,skew);
+    return nuageGraphValue(tr,pf,preParam(tr,pf,name),fallback,lo,hi,skew);
   };
   auto on=[&](const char* name){
-    const int p=preParam(tr,fx,name);
-    return p>=0&&apiFXNormalized&&apiFXNormalized(tr,fx,p)>=.5;
+    const int p=preParam(tr,pf,name);
+    return p>=0&&apiFXNormalized&&apiFXNormalized(tr,pf,p)>=.5;
   };
   std::array<nuageCurve::Coeff,12> c{};
-  const bool fxOn=!apiFXGetEnabled||apiFXGetEnabled(tr,fx);
-  if(fxOn&&on("Pre Enabled")){
-    const int lp=preParam(tr,fx,"Pre Low Cut Slope"),hp=preParam(tr,fx,"Pre High Cut Slope");
-    const int ls=lp>=0&&apiFXNormalized?(int)std::lround(apiFXNormalized(tr,fx,lp)*4):1;
-    const int hs=hp>=0&&apiFXNormalized?(int)std::lround(apiFXNormalized(tr,fx,hp)*4):1;
+  const bool fxOn=fx>=0&&(!apiFXGetEnabled||apiFXGetEnabled(tr,fx));
+  const bool preOn=pf>=0&&(!apiFXGetEnabled||apiFXGetEnabled(tr,pf));
+  if(preOn&&on("Pre Enabled")){
+    const int lp=preParam(tr,pf,"Pre Low Cut Slope"),hp=preParam(tr,pf,"Pre High Cut Slope");
+    const int ls=lp>=0&&apiFXNormalized?(int)std::lround(apiFXNormalized(tr,pf,lp)*4):1;
+    const int hs=hp>=0&&apiFXNormalized?(int)std::lround(apiFXNormalized(tr,pf,hp)*4):1;
     const auto lc=cutStages(on("Pre Low Cut Enabled"),true,val("Pre Low Cut",20,20,20000,freqSkew),sr,ls);
     const auto hc=cutStages(on("Pre High Cut Enabled"),false,val("Pre High Cut",20000,20,20000,freqSkew),sr,hs);
     for(int j=0;j<4;++j){c[j]=lc[j];c[4+j]=hc[j];}
   }
-  if(fxOn&&nuageEQGlobalOn(tr,fx))for(int band=0;band<4;++band){
+  if(!preOnly&&fxOn&&nuageEQGlobalOn(tr,fx))for(int band=0;band<4;++band){
     const int tp=nuageEQParam(tr,fx,band,"Type");
     const int type=tp>=0&&apiFXNormalized?(int)std::lround(apiFXNormalized(tr,fx,tp)*2):0;
     const auto shape=type==0?nuageCurve::Type::Bell:type==1?(band==0?nuageCurve::Type::LowShelf:nuageCurve::Type::HighShelf):(band==0?nuageCurve::Type::HighPass:nuageCurve::Type::LowPass);
@@ -4436,7 +4474,7 @@ static void paintNuageEQGraph(HDC dc,MediaTrack* tr,int fx,int x,int y,int w,int
   struct CurveCache {std::array<nuageCurve::Coeff,12> coeff{};double sr=0.;int count=0;std::vector<double> samples;};
   static std::map<std::pair<MediaTrack*,int>,CurveCache> caches;
   if(caches.size()>64)caches.clear();
-  auto& cache=caches[{tr,fx}];
+  auto& cache=caches[{tr,preOnly?-2:fx}];
   const int n=std::min(gw,512);
   bool changed=cache.count!=n||cache.sr!=sr;
   for(size_t j=0;j<c.size()&&!changed;++j){
@@ -4670,7 +4708,7 @@ static EncoderSwitch encoderSwitch(MediaTrack* tr,int panel,int strip){
     return {"ON",valid,valid&&auxValue(tr,send,"B_MUTE",0)<.5};
   }
   if(g_filterMode){
-    const int fx=channelEQFX(tr),i=preIndex();
+    const int fx=channelPreFX(tr),i=preIndex();
     if(i==4){
       const int p=preParam(tr,fx,"Pre Gain");
       return {"RESET",p>=0,false};
@@ -4745,7 +4783,7 @@ static Param dynRead(MediaTrack* tr,int fx,const DynCellSpec& d){
 static FocusCell focusCell(MediaTrack* tr,int unit,int index){
   FocusCell c;if(!tr||!unitFocused(unit)||index<0||index>=8)return c;
   const auto& f=g_unitFocus[unit];const int rack=f.rack;
-  const int fx=rack==RackPre||rack==RackEQ?channelEQFX(tr):channelStripFX(tr);
+  const int fx=rack==RackPre?channelPreFX(tr):rack==RackEQ?channelEQFX(tr):channelStripFX(tr);
   auto fxCell=[&](const char* title,const char* name,const char* toggle,int steps=0){
     FocusCell v;v.kind=FocusFX;v.fx=fx;v.title=title;v.param=preParam(tr,fx,name);
     v.toggle=preParam(tr,fx,toggle);v.steps=steps;v.button=v.toggle>=0?"IN":"";return v;
@@ -4894,7 +4932,7 @@ static FlipBinding flipBinding(int unit,int strip){
   }else if(g_auxMode){
     b.slot=auxSendIndex();b.pan=isAltHeld();b.title=std::string(g_cueMode?"CUE ":"SEND ")+std::to_string(g_auxPage+1)+(b.pan?" PAN":" LVL");
   }else if(g_filterMode){
-    const int i=preIndex();b.fx=channelEQFX(tr);b.param=preParam(tr,b.fx,preSpecs[i].name);b.title=preSpecs[i].title;
+    const int i=preIndex();b.fx=channelPreFX(tr);b.param=preParam(tr,b.fx,preSpecs[i].name);b.title=preSpecs[i].title;
     b.steps=i==2||i==3?5:i==5?2:0;
   }else if(g_eqMode){
     b.fx=channelEQFX(tr);b.param=nuageEQParam(tr,b.fx,g_eqPage,isAltHeld()?"Frequency":"Gain");
@@ -5874,7 +5912,7 @@ static bool updateLivePanel(HWND hwnd,int panel,bool controls){
 
 // Persistent selected-channel overview, independent of the focused knobset.
 static void paintChannelOverview(HDC dc,MediaTrack* tr,int panel,int x,int y,int w,int h,COLORREF base,COLORREF ink){
-  const int fx=channelEQFX(tr),hh=std::max(13,h/12),pitch=std::max(8,(h-hh-3)/9),font=std::clamp(pitch-5,8,12);
+  const int fx=channelPreFX(tr),hh=std::max(13,h/12),pitch=std::max(8,(h-hh-3)/9),font=std::clamp(pitch-5,8,12);
   const int selected=g_unitFocus[panel].rack;
   const int columns[]={RackRouting,RackPre,RackInserts,RackSends,RackCues,RackVCA};
   const char* names[]={"ROUTING","PRE","INSERTS","SENDS","CUES","VCA"};
@@ -6071,7 +6109,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
             if(current)label(dc,"v",right-19,sy,12,sh,font(10),slotInk,true);
           }
         }else if(r==RackPre){
-          const int fx=channelEQFX(tr);const Param p=preRead(tr,fx,slot);
+          const int fx=channelPreFX(tr);const Param p=preRead(tr,fx,slot);
           const COLORREF accent=rackPreColor(slot);
           const bool active=preActive(tr,fx,slot);
           if(slot==5){
@@ -6322,7 +6360,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
       paintFocusDynamicsKnobs(dc,focus,panel,contentX+3,body,contentW-6,h,base,ink);
     }else if(rack==RackEQ||rack==RackPre){
       const int gx=contentX+Y(35),gy=body+Y(6),gw=contentRight-gx-Y(12),gh=std::max(8,h-Y(30));
-      paintNuageEQGraph(dc,focus,channelEQFX(focus),gx,gy,gw,gh);
+      paintNuageEQGraph(dc,focus,channelEQFX(focus),gx,gy,gw,gh,rack==RackPre);
       for(int db=-24;db<=24;db+=12){
         const int yy=gy+3+(int)std::lround((.5-db/48.)*(gh-7));
         label(dc,(db>0?"+":"")+std::to_string(db),contentX,yy-Y(6),gx-contentX-3,Y(12),font(10),ink,true);
@@ -7023,7 +7061,7 @@ static void openPicker(int action,const Cell& anchor){
  if(action>=InsertPicker){
   next.kind=PickerKind::Insert;next.slot=action-InsertPicker;
   const int fx=insertFX(tr,next.slot);next.replacing=fx>=0;
-  if(protectedFX(tr,fx)){routeNotice("Managed Channel EQ / Strip / Surround Panner is protected");return;}
+  if(protectedFX(tr,fx)){routeNotice("Managed Channel Pre / EQ / Strip / Surround Panner is protected");return;}
   if(!apiEnumFX||!apiFXAdd||!apiFXDelete||(next.replacing&&!apiFXGUID)){routeNotice("Plug-in browser unavailable");return;}
   if(next.replacing){const GUID* id=apiFXGUID(tr,fx);if(!id)return;next.oldFX=*id;}
   // Keep the managed surround panner last; an insertion after it would
@@ -7164,7 +7202,7 @@ static void model(){
   if(sub==2){for(int i=0;i<5;++i)add(74+i*114,75,111,32,stripSpecs[i].title,"",240+i,processingPage==i);add(644,75,38,32,"ALT","",245,dynAlt||isAltHeld());}
   if(sub==3||sub==5||sub==6){int count=sub==5?3:2;for(int i=0;i<count;++i)add(74+i*153,75,149,32,sub==3?(i==0?"LEVEL":"PAN"):sub==6?(i==0?"INSERT 1-8":"INSERT 9-16"):"Page "+std::to_string(i+1),"",240+i,processingPage==i);}
   if(tr&&sub==0){
-   const int fx=channelEQFX(tr);
+   const int fx=channelPreFX(tr);
    add(12,115,330,30,"IN");add(350,115,340,30,"OUT");
    add(12,149,330,43,"Input Routing",nuageInputRoute(tr),0,false,rackTint(TintInput));
    const int ids[]={0,1,4,5};
@@ -7197,7 +7235,7 @@ static void model(){
        if(steps>8)add(681,365,108,27,"Next shapes","",29002);
      }else add(17,365,658,27,"Z SHAPE: native control not exposed   /   Panner API diagnostic","",29001);
    }
-   const int fx=sub==1||sub==7?channelEQFX(tr):sub==2?stripModuleFX(tr,std::clamp(processingPage,0,4)):channelStripFX(tr);
+   const int fx=sub==7?channelPreFX(tr):sub==1?channelEQFX(tr):sub==2?stripModuleFX(tr,std::clamp(processingPage,0,4)):channelStripFX(tr);
    for(int i=0;i<8;++i){
     Param p{"","--",0};Binding b,sw;COLORREF col=rgb(47,119,191);std::string switchLabel="IN";
     if(sub==1){
@@ -7415,8 +7453,13 @@ static void graphSignature(std::string& sig){
  sig+=apiFXGetEnabled&&!apiFXGetEnabled(tr,fx)?"off":"on";
  auto append=[&](int p){if(p>=0){sig+=":"+std::to_string(apiFXNormalized(tr,fx,p));}};
  if(sub==1){
-  append(preParam(tr,fx,"EQ Enabled"));append(preParam(tr,fx,"Pre Enabled"));
-  for(const auto& pre:preSpecs){append(preParam(tr,fx,pre.name));append(preParam(tr,fx,pre.press));}
+  append(preParam(tr,fx,"EQ Enabled"));
+   const int pf=channelPreFX(tr);sig+="|pre:"+std::to_string(pf);
+   if(pf>=0){if(apiFXGUID){if(const GUID* id=apiFXGUID(tr,pf))sig.append(reinterpret_cast<const char*>(id),sizeof(GUID));}
+    sig+=apiFXGetEnabled&&!apiFXGetEnabled(tr,pf)?"off":"on";
+    auto preAppend=[&](const char* name){const int k=preParam(tr,pf,name);if(k>=0)sig+=":"+std::to_string(apiFXNormalized(tr,pf,k));};
+    preAppend("Pre Enabled");for(const auto& pre:preSpecs){preAppend(pre.name);preAppend(pre.press);}}
+  
   for(int band=0;band<4;++band)for(const char* suffix:{"Enabled","Gain","Frequency","Type","Q"})append(nuageEQParam(tr,fx,band,suffix));
   sig+=":"+std::to_string(airEQSampleRate());
  }else if(sub==2){
