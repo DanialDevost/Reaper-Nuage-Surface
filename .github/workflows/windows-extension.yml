@@ -3,7 +3,7 @@ name: Build ReaNuage Surface (Windows x64)
 on:
   workflow_dispatch:
   push:
-    branches: [main, master, plugin-edit-knobsets, standalone-channel-eq]
+    branches: [main, master, plugin-edit-knobsets, standalone-channel-eq, direct2d-display-engine]
     paths:
       - 'src/**'
       - 'maps/**'

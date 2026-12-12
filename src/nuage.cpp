@@ -19,6 +19,7 @@
 #include <vector>
 #include <map>
 #include "strip_xml.h"
+#include "display_d2d.h"
 #include "reaper_plugin.h"
 
 static reaper_plugin_info_t* g_host = nullptr;
@@ -164,6 +165,33 @@ static void drawPanDot(HDC dc,int centerX,int centerY,int diameter){
 }
 static HWND g_windows[2]{};
 static HBITMAP g_frameBuffers[2]{};
+static void* g_frameBits[2]{};
+static NuageGPU::Renderer g_gpu[2];
+static bool g_gpuActive[2]{},g_gpuFailed[2]{};
+static RECT g_gpuBaseDirty[2]{};
+static int g_gpuPaintPanel=-1;
+static std::string windowSettingsPath();
+static bool gpuRequested(){
+  static const bool enabled=[](){
+    char value[32]{};
+    GetPrivateProfileStringA("Display","Engine","Direct2D",value,sizeof(value),windowSettingsPath().c_str());
+    return lstrcmpiA(value,"Direct2D")==0;
+  }();
+  return enabled;
+}
+struct GPUPaintScope {
+  int prior;
+  explicit GPUPaintScope(int p):prior(g_gpuPaintPanel){g_gpuPaintPanel=g_gpuActive[p]?p:-1;}
+  ~GPUPaintScope(){g_gpuPaintPanel=prior;}
+};
+static void gpuDirty(HWND hwnd,int x,int y,int w,int h){
+  if(!hwnd||w<=0||h<=0)return;
+  RECT r{x,y,x+w,y+h};InvalidateRect(hwnd,&r,FALSE);
+}
+static void failGPU(int panel){
+  g_gpu[panel].reset();g_gpuActive[panel]=false;g_gpuFailed[panel]=true;
+  OutputDebugStringA("[ReaNuage] Direct2D failed; ILP2 reverted to GDI for this session.\n");
+}
 static HDC g_frameDCs[2]{};
 static HGDIOBJ g_frameOld[2]{};
 static int g_frameW[2]{},g_frameH[2]{};
@@ -183,6 +211,8 @@ struct PerfScope {
 };
 static bool g_livePaintPending[2]{};
 static void releaseFrameBuffer(int panel){
+  if(panel<0||panel>=2)return;
+  g_gpu[panel].reset();g_gpuActive[panel]=false;g_frameBits[panel]=nullptr;g_gpuBaseDirty[panel]={};
   if(g_frameDCs[panel]){
     if(g_frameOld[panel])SelectObject(g_frameDCs[panel],g_frameOld[panel]);
     DeleteDC(g_frameDCs[panel]);g_frameDCs[panel]=nullptr;
@@ -5488,7 +5518,12 @@ static void paintNuendoMeter(HDC dc,int x,int bottom,int w,int h,int fullH){
 }
 static void meterDirty(HWND hwnd,int x,int y,int w,int h){
   if(!hwnd||w<=0||h<=0)return;
-  RECT r{x,y,x+w,y+h};InvalidateRect(hwnd,&r,FALSE);
+  RECT r{x,y,x+w,y+h};
+  if(g_gpuPaintPanel>=0){
+    auto& dirty=g_gpuBaseDirty[g_gpuPaintPanel];RECT merged{};
+    UnionRect(&merged,&dirty,&r);dirty=merged;
+  }
+  InvalidateRect(hwnd,&r,FALSE);
 }
 static bool paintMeterBars(HDC dc,HWND hwnd,MediaTrack* tr,int left,int top,int width,int height,
                            COLORREF bg,MeterPixels& state,bool full,bool focus,COLORREF scaleInk,int scaleFont){
@@ -5518,8 +5553,10 @@ static bool paintMeterBars(HDC dc,HWND hwnd,MediaTrack* tr,int left,int top,int 
     signal|=h>0;
     const int old=state.height[c];
     if(h==old)continue;
-    if(h>old){if(!paintMeterSlice(dc,bx,bottom,barW,height,old,h))continue;}
-    else rect(dc,bx,bottom-old,barW,old-h,bg);
+    if(g_gpuPaintPanel<0){
+      if(h>old){if(!paintMeterSlice(dc,bx,bottom,barW,height,old,h))continue;}
+      else rect(dc,bx,bottom-old,barW,old-h,bg);
+    }
     state.height[c]=h;
     if(!reset)changedSlices[changedCount++]={bx,bottom-std::max(h,old),bx+barW,bottom-std::min(h,old)};
     dirtyTop=std::min(dirtyTop,bottom-std::max(h,old));
@@ -5527,6 +5564,11 @@ static bool paintMeterBars(HDC dc,HWND hwnd,MediaTrack* tr,int left,int top,int 
     dirtyLeft=std::min(dirtyLeft,bx);dirtyRight=std::max(dirtyRight,bx+barW);
   }
   if(signal)state.quietSince=0;else if(!state.quietSince||transportChanged)state.quietSince=now;
+  if(g_gpuPaintPanel>=0){
+    if(reset){gpuDirty(hwnd,left,top,width,height);return true;}
+    if(dirtyBottom>dirtyTop){gpuDirty(hwnd,dirtyLeft,dirtyTop,dirtyRight-dirtyLeft,dirtyBottom-dirtyTop);return true;}
+    return false;
+  }
   // The bars are drawn first. Reapply the same scale only to the changed
   // rectangle so partial 60 Hz blits cannot erase its lines or numbers.
   if(reset){
@@ -5588,6 +5630,11 @@ static bool paintChannelGR(HDC dc,HWND hwnd,MediaTrack* tr,int left,int top,int 
   if(!full&&pixels==state.grPixels){++g_meterPerf.grSkips;return false;}
   const int old=full?0:std::max(0,state.grPixels),lo=std::min(old,pixels),hi=std::max(old,pixels);
   if(full||state.grPixels<0)rect(dc,gx,top,grW,height,grBg);
+  if(g_gpuPaintPanel>=0){
+    if(full||state.grPixels<0)gpuDirty(hwnd,gx,top,grW,height);
+    else gpuDirty(hwnd,gx+1,top+lo,inner,hi-lo);
+    state.grPixels=pixels;++g_meterPerf.grDraws;return true;
+  }
   if(pixels>old){
     HDC src=grGradient(dc,inner,height,grInk,grBg);
     if(!src||!BitBlt(dc,gx+1,top+old,inner,pixels-old,src,0,old,SRCCOPY))
@@ -5652,6 +5699,64 @@ static void paintLiveMeter(HDC dc,LiveMeterLayout& l,int panel,int strip){
   paintMeterBars(dc,nullptr,l.tr,left,l.top,width,l.bottom-l.top,l.bg,l.pixels,true,false,l.ink,std::max(8,(int)std::lround(10*l.height/768.)));
   paintMeterFader(dc,nullptr,l,panel,strip,true);
 }
+// GPU drawing consumes only the pixel state already sampled on the UI thread.
+static void gpuPeakBars(NuageGPU::Renderer& out,const MeterPixels& state,int left,int top,int width,int height,
+                        COLORREF bg,COLORREF ink,int font,bool focus){
+  if(state.channels<1||width<1||height<1)return;
+  const int ch=std::min(state.channels,width);
+  const int gap=focus?(width>=ch*3?1:0):(width>=ch*4?2:width>=ch*2?1:0);
+  const int usable=std::max(ch,width-gap*(ch-1)),bottom=top+height;
+  out.clip(left,top,width,height);
+  for(int c=0;c<ch;++c){
+    const int bx=left+c*usable/ch+c*gap,barW=(c+1)*usable/ch-c*usable/ch;
+    out.peak(bx,bottom,barW,height,std::clamp(state.height[c],0,height));
+  }
+  if(width>=2){
+    const int l=left+1,r=left+width-1,mid=left+width/2;
+    const int fs=std::max(5,std::min({font,width-2,std::max(5,height/15)}));
+    const double lum=.2126*GetRValue(ink)+.7152*GetGValue(ink)+.0722*GetBValue(ink);
+    const COLORREF number=lum<190.?mixColor(ink,RGB(255,255,255),(190.-lum)/(255.-lum)):ink;
+    const COLORREF tick=mixColor(bg,number,.73);
+    const int halfGap=std::min((width-2)/2,std::max(3,fs*3/4));
+    for(int db=0;db>=-60;db-=6){
+      const int y=std::clamp(top+(int)std::lround(height*nuageMeterDepth(db)),top,bottom-1);
+      const bool named=width>=12&&(db==0||height*6./63.>=fs+1||db%12==0);
+      if(named){
+        const int ty=std::clamp(y-fs/2,top,std::max(top,bottom-fs-1));
+        out.fill(l,y,mid-halfGap-l,1,tick);out.fill(mid+halfGap,y,r-mid-halfGap,1,tick);
+        const auto name=std::to_wstring(-db);
+        out.text(name.c_str(),UINT32(name.size()),mid-halfGap,ty+1,2*halfGap+1,fs+1,fs,RGB(12,12,12));
+        out.text(name.c_str(),UINT32(name.size()),mid-halfGap,ty,2*halfGap+1,fs+1,fs,number);
+      }else out.fill(l,y,r-l,1,tick);
+    }
+  }
+  out.unclip();
+}
+static void gpuCompressorGR(NuageGPU::Renderer& out,const MeterSideState& state,int left,int top,int height,
+                             int grW,COLORREF ink,COLORREF bg){
+  if(grW<2||height<1||state.grPixels<=0)return;
+  const int gx=left-grW+1,inner=std::max(1,grW-2),n=std::min(height,state.grPixels);
+  // Match the legacy segmented GR tint; native GPU fills, no readback.
+  for(int y=0;y<n;y+=4){
+    const int h=std::min(4,n-y);
+    out.fill(gx,top+y,inner,h,mixColor(shade(ink,-30),ink,double(y)/std::max(1,height-1)));
+    if(y>0)out.fill(gx,top+y,inner,1,mixColor(ink,bg,.35));
+  }
+}
+static void gpuPanelMeters(NuageGPU::Renderer& out,int panel){
+  const auto& m=g_focusMeter[panel];
+  if(m.track&&m.pixels.channels>0){
+    gpuPeakBars(out,m.pixels,m.x,m.y,m.w,m.h,m.bg,m.ink,m.font,true);
+    gpuCompressorGR(out,m.side,m.x,m.y,m.h,m.grW,m.grInk,m.grBg);
+    return;
+  }
+  for(const auto& l:g_liveMeters[panel]){
+    if(!l.tr||l.pixels.channels<1||l.bottom<=l.top)continue;
+    const int left=l.x+l.scaleW,width=l.right-l.faderW-left,h=l.bottom-l.top;
+    gpuPeakBars(out,l.pixels,left,l.top,width,h,l.bg,l.ink,std::max(8,(int)std::lround(10*l.height/768.)),false);
+    gpuCompressorGR(out,l.side,left,l.top,h,l.scaleW-3,l.grInk,l.grBg);
+  }
+}
 static void paintFocusMeterLive(HDC dc,int panel){
   auto& m=g_focusMeter[panel];
   if(!m.track||m.track!=unitFocusTrack(panel)||!routeValid(m.track)||m.w<1||m.h<1)return;
@@ -5661,6 +5766,7 @@ static void paintFocusMeterLive(HDC dc,int panel){
 // Fast ticks modify the persistent bitmap directly, then request only
 // the changed rectangles. WM_PAINT simply copies those pixels to the screen.
 static bool updateLivePanel(HWND hwnd,int panel,bool controls){
+  GPUPaintScope gpuScope(panel);
   PerfScope perf(PerfLive);HDC dc=g_frameDCs[panel];bool dirty=false;++g_meterPerf.meterTicks[panel];
   if(unitFocused(panel)){
     auto& m=g_focusMeter[panel];
@@ -6436,28 +6542,58 @@ static LRESULT CALLBACK winProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
     case WM_PAINT:{PAINTSTRUCT ps{};HDC dc=BeginPaint(hwnd,&ps);RECT r{};GetClientRect(hwnd,&r);
       int w=std::max(1,static_cast<int>(r.right)),h=std::max(1,static_cast<int>(r.bottom));
       const int panel=(int)GetWindowLongPtr(hwnd,GWLP_USERDATA);
-      if(!g_frameDCs[panel]||g_frameW[panel]!=w||g_frameH[panel]!=h){
+      if(panel<0||panel>=2){EndPaint(hwnd,&ps);return 0;}
+      if(!g_frameDCs[panel]||!g_frameBuffers[panel]||g_frameW[panel]!=w||g_frameH[panel]!=h){
         releaseFrameBuffer(panel);
         g_frameDCs[panel]=CreateCompatibleDC(dc);
-        g_frameBuffers[panel]=CreateCompatibleBitmap(dc,w,h);
+        if(gpuRequested()&&!g_gpuFailed[panel])
+          g_frameBuffers[panel]=NuageGPU::createFrame(dc,w,h,&g_frameBits[panel]);
+        if(!g_frameBuffers[panel]||!g_frameBits[panel]){
+          if(g_frameBuffers[panel])DeleteObject(g_frameBuffers[panel]);
+          g_frameBits[panel]=nullptr;g_frameBuffers[panel]=CreateCompatibleBitmap(dc,w,h);
+        }
         if(g_frameDCs[panel]&&g_frameBuffers[panel]){
           g_frameOld[panel]=SelectObject(g_frameDCs[panel],g_frameBuffers[panel]);
-          g_frameW[panel]=w;g_frameH[panel]=h;
+          if(g_frameOld[panel]&&g_frameOld[panel]!=HGDI_ERROR){g_frameW[panel]=w;g_frameH[panel]=h;}
+          else {g_frameOld[panel]=nullptr;releaseFrameBuffer(panel);}
         }
       }
       if(g_frameDCs[panel]&&g_frameBuffers[panel]){
         const bool fullRegion=ps.rcPaint.left==0&&ps.rcPaint.top==0&&ps.rcPaint.right>=w&&ps.rcPaint.bottom>=h;
-        const bool fast=g_livePaintPending[panel]&&!fullRegion&&g_lastFullPaint[panel]!=0&&!(g_routeMenu.open&&g_routeMenu.panel==panel);
+        const bool menu=g_routeMenu.open&&g_routeMenu.panel==panel;
+        bool want=gpuRequested()&&!g_gpuFailed[panel]&&g_frameBits[panel]&&!menu;
+        if(want&&!g_gpu[panel].prepare(hwnd,w,h)){failGPU(panel);want=false;}
+        const bool modeChanged=want!=g_gpuActive[panel];
+        if(!want&&g_gpuActive[panel])g_gpu[panel].reset();
+        g_gpuActive[panel]=want;
+        const bool fast=!modeChanged&&g_livePaintPending[panel]&&!fullRegion&&g_lastFullPaint[panel]!=0&&!menu;
         g_livePaintPending[panel]=false;
-        if(!fast&&(g_perfDisplay||!g_lastFullPaint[panel])){
-          paintPanel(g_frameDCs[panel],hwnd,panel);
+        if(modeChanged||(!fast&&(g_perfDisplay||!g_lastFullPaint[panel]))){
+          {GPUPaintScope scope(panel);paintPanel(g_frameDCs[panel],hwnd,panel);}
+          if(want)g_gpuBaseDirty[panel]={0,0,w,h};
           g_lastFullPaint[panel]=g_lastControlPaint[panel]=GetTickCount();
           auto& refresh=g_panelRefresh[panel];refresh.project=wheelProject();
           refresh.change=apiProjectChangeCount?apiProjectChangeCount(refresh.project):-1;
           refresh.play=apiPlayState?apiPlayState():0;refresh.lastProbe=g_lastFullPaint[panel];refresh.changed=false;
         }
         const RECT& dirty=ps.rcPaint;
-        {PerfScope perf(PerfBlit);BitBlt(dc,dirty.left,dirty.top,dirty.right-dirty.left,dirty.bottom-dirty.top,g_frameDCs[panel],dirty.left,dirty.top,SRCCOPY);}
+        {PerfScope perf(PerfBlit);
+          bool presented=false;
+          if(g_gpuActive[panel]){
+            auto& renderer=g_gpu[panel];
+            presented=renderer.upload(g_frameBits[panel],g_gpuBaseDirty[panel])&&
+              renderer.setRamp(meterRamp(),g_rackTintRevision)&&
+              renderer.present([&](NuageGPU::Renderer& out){gpuPanelMeters(out,panel);});
+            g_gpuBaseDirty[panel]={};
+            if(!presented){
+              failGPU(panel);
+              paintPanel(g_frameDCs[panel],hwnd,panel);
+              // A partially validated paint must not leave blank GPU-only wells.
+              InvalidateRect(hwnd,nullptr,FALSE);
+            }
+          }
+          if(!presented)BitBlt(dc,dirty.left,dirty.top,dirty.right-dirty.left,dirty.bottom-dirty.top,g_frameDCs[panel],dirty.left,dirty.top,SRCCOPY);
+        }
       }
       EndPaint(hwnd,&ps);return 0;}
     case WM_KEYDOWN:{
