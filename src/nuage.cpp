@@ -5454,13 +5454,80 @@ static void paintStripKnob(HDC dc,int cx,int cy,int r,double n,COLORREF base,COL
   const int r0=std::max(1,r-6),r1=std::max(2,r-2);
   line(dc,cx+(int)std::lround(std::sin(a)*r0),cy-(int)std::lround(std::cos(a)*r0),cx+(int)std::lround(std::sin(a)*r1),cy-(int)std::lround(std::cos(a)*r1),ink,2);
 }
+// A Focus module card uses the same explicit geometry as Channel Settings.
+// No encoder-layer or encoder-order input is accepted here. Keep switches
+// attached to their own knob and preserve holes in the two-column layout.
+static int focusSettingsSwitchRows(const StripXML::SettingsLayout& layout,int row){
+  int n=0;
+  for(int col=1;col<=2;++col){
+    auto it=layout.knobs.find({row,col});
+    if(it!=layout.knobs.end())n=std::max(n,int(layout.switches.count(it->second)));
+  }
+  return n;
+}
+static void paintFocusSettingsControls(HDC dc,MediaTrack* tr,int panel,int strip,int m,int fx,
+  const StripXML::Model& model,int x,int top,int w,int bottom,COLORREF base,COLORREF fg){
+  const auto& layout=model.settings;
+  const int available=bottom-top;
+  if(layout.rows<1||available<1)return;
+  int switchRows=0;
+  for(int row=1;row<=layout.rows;++row)switchRows+=focusSettingsSwitchRows(layout,row);
+  // Give every declared row room even on dense Gate/Comp modules.
+  const int fs=std::clamp(available/std::max(1,layout.rows*4+switchRows),7,11);
+  const int swH=switchRows?std::clamp(available/std::max(1,layout.rows*3+switchRows),8,fs+4):0;
+  const int knobSpace=std::max(0,available-switchRows*swH);
+  auto hit=[&](const StripXML::Parameter& p,int index,bool toggle,int bx,int by,int bw,int bh){
+    if(index>=0&&bw>0&&bh>0)g_stripHits[panel].push_back({{bx,by,bx+bw,by+bh},tr,fx,m,strip,index,p.id,toggle,true});
+  };
+  int by=top;
+  for(int row=1;row<=layout.rows;++row){
+    const int kh=row*knobSpace/layout.rows-(row-1)*knobSpace/layout.rows;
+    const int extra=focusSettingsSwitchRows(layout,row)*swH;
+    for(int col=1;col<=2;++col){
+      auto it=layout.knobs.find({row,col});
+      if(it==layout.knobs.end())continue; // intentional blank cell
+      const auto* p=model.param(it->second);if(!p)continue;
+      const int index=stripParam(tr,fx,p);
+      const int bx=x+(col-1)*w/2,bw=x+col*w/2-bx;
+      if(bw<5)continue;
+      const auto value=stripMappedRead(tr,fx,p);
+      const int textH=std::max(1,std::min(fs+1,kh/3));
+      const int radius=std::max(0,std::min({18,bw/2-3,(kh-2*textH-2)/2}));
+      if(index>=0&&value.value!="--"&&radius>=3)
+        paintStripKnob(dc,bx+bw/2,by+radius+1,radius,value.norm,base,fg);
+      if(kh>=2*textH){
+        label(dc,p->label,bx+1,by+kh-2*textH,bw-2,textH,fs,fg,true);
+        label(dc,value.value,bx+1,by+kh-textH,bw-2,textH,fs,fg,true,true);
+      }
+      hit(*p,index,p->kind=="toggle",bx,by,bw,kh);
+      int sy=by+kh;
+      auto switches=layout.switches.equal_range(p->id);
+      for(auto sw=switches.first;sw!=switches.second;++sw,sy+=swH){
+        const auto* sp=model.param(sw->second);if(!sp)continue;
+        const int pi=stripParam(tr,fx,sp);
+        const bool on=pi>=0&&apiFXNormalized&&apiFXNormalized(tr,fx,pi)>=.5;
+        const COLORREF face=on?mixColor(base,fg,.75):shade(base,-16);
+        consoleSlot(dc,bx+2,sy,bw-4,std::max(1,swH-1),face,mixColor(base,fg,.28),3);
+        label(dc,sp->label,bx+3,sy,bw-6,std::max(1,swH-1),fs,contrastInk(face),true);
+        hit(*sp,pi,true,bx,sy,bw,swH);
+      }
+    }
+    by+=kh+extra;
+  }
+}
 static void paintStripBody(HDC dc,MediaTrack* tr,int panel,int strip,int m,int x,int y,int w,int h,COLORREF base,COLORREF ink,bool focus,bool alt){
   if(w<20||h<20||panel<0||panel>=2)return;
   const int fx=stripModuleFX(tr,m);if(!stripAvailable(tr,fx,m))return;
   const COLORREF fg=mixColor(ink,contrastInk(base),.65),well=shade(base,-25);
   int top=y+2;
+  const auto* settings=focus?stripModel(tr,m):nullptr;
   if(focus){
-    const int gh=std::max(12,h/4);
+    int gh=std::max(12,h/4);
+    if(settings){
+      int sr=0;for(int row=1;row<=settings->settings.rows;++row)sr+=focusSettingsSwitchRows(settings->settings,row);
+      const int need=settings->settings.rows*30+sr*12+16;
+      gh=std::max(12,std::min(gh,h-need));
+    }
     paintStripResponse(dc,tr,m,x+2,top,w-4,gh,base,fg);top+=gh+3;
   }
   if(meterGR(tr,m)>=0){
@@ -5470,7 +5537,13 @@ static void paintStripBody(HDC dc,MediaTrack* tr,int panel,int strip,int m,int x
     LiveGR bar{tr,m,x+3,top+1,w-6,mh,false,0,0,0,0,10,grBg,grInk,0,0};
     paintLiveGR(dc,bar);g_liveGR[panel].push_back(bar);top+=mh+5;
   }
-  const auto controls=stripVisualControls(tr,m,focus,alt);
+  if(settings){
+    paintFocusSettingsControls(dc,tr,panel,strip,m,fx,*settings,x,top,w,y+h-2,base,fg);
+    return;
+  }
+  // The legacy combined strip lacks XML ChannelSettings geometry; retain
+  // its stable original layout instead of rearranging it when Alt is held.
+  const auto controls=stripVisualControls(tr,m,focus,focus?false:alt);
   std::vector<StripVisualControl> knobs,switches;
   for(const auto& c:controls)(c.toggle?switches:knobs).push_back(c);
   const int fs=std::clamp(h/17,8,11),swH=std::max(11,fs+3);
@@ -5536,7 +5609,7 @@ static void paintFocusDynamicsKnobs(HDC dc,MediaTrack* tr,int panel,int x,int y,
     rect(dc,left+1,y,cw-2,h,shade(base,-8));
     consoleSlot(dc,left+3,y+2,cw-6,hh,head,mixColor(head,ink,.3),5);
     label(dc,stripTitle(tr,m),left+5,y+2,cw-10,hh,std::clamp(hh-5,8,11),contrastInk(head),true,true);
-    paintStripBody(dc,tr,panel,-1,m,left+4,y+hh+4,cw-8,h-hh-6,base,ink,true,m==active&&isAltHeld());
+    paintStripBody(dc,tr,panel,-1,m,left+4,y+hh+4,cw-8,h-hh-6,base,ink,true,false);
     if(m==active)consoleOutline(dc,left+1,y,cw-2,h,mixColor(base,contrastInk(base),.45),5);
   }
 }

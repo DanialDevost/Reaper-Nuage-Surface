@@ -25,6 +25,26 @@ int main(int argc,char** argv){
       }
     }
     check(corrected==22&&gate&&comp&&limit);
+    // ChannelSettings preserves independent geometry (including empty
+    // cells) rather than packing the Focus encoder assignments into rows.
+    check(gate->settings.rows==6&&gate->settings.knobs.size()==11);
+    check(comp->settings.rows==6&&comp->settings.knobs.size()==11);
+    check(comp->settings.knobs.count({3,1})==0);
+    check(comp->settings.knobs.at({3,2})=="11:_Wet");
+    check(comp->settings.knobs.at({4,2})=="13:_RMS_size");
+    check(comp->settings.knobs.at({6,1})=="10:_Dry");
+    check(comp->settings.knobs.at({6,2})=="4:_Pre_comp");
+    check(comp->settings.switches.count("3:_Release")==1);
+    check(comp->settings.switches.find("3:_Release")->second=="16:_Auto_Release");
+    check(comp->settings.switches.find("11:_Wet")->second=="15:_Auto_Make_Up_Gain");
+    check(comp->settings.switches.find("7:_Hipass")->second=="12:_Filter_Preview");
+    check(comp->normal[4].param=="3:_Release"&&comp->alt[4].param=="6:_Lowpass");
+    check(limit->settings.knobs.at({1,2})=="2:_Release"&&limit->settings.knobs.at({2,1})=="1:_Ceiling");
+    for(const auto& m:models){
+      check(m.settings.rows>0);
+      for(const auto& pos:m.settings.knobs)check(m.param(pos.second)!=nullptr);
+      for(const auto& sw:m.settings.switches)check(m.param(sw.first)&&m.param(sw.second)&&m.param(sw.second)->kind=="toggle");
+    }
     auto* th=comp->param("0:_Threshold");
     for(double db:{-70.,-54.,-40.,-20.,0.}){
       double n=std::pow(10.,db/20.)/2.;

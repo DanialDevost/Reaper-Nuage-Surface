@@ -154,12 +154,21 @@ inline double encoderStep(double n,int ticks,bool fine,const Parameter* p){
   return n;
 }
 struct Encoder {std::string param,push;};
+// Visual positions and hardware assignments are separate contracts.
+// The key is the literal 1-based ChannelSettings row and column, not
+// a packed list: intentional empty cells must remain empty.
+struct SettingsLayout {
+  std::map<std::pair<int,int>,std::string> knobs;
+  std::multimap<std::string,std::string> switches; // anchor parameter -> switch parameter
+  int rows=0;
+};
 struct Model {
   std::string id,name,original,identity,meter,meterKey,meterIdent,meterName;
   int role=-1;
   std::map<std::string,Parameter> params;
   std::array<std::string,2> in,inSwitch;
   std::array<Encoder,8> normal,alt;
+  SettingsLayout settings;
   const Parameter* param(const std::string& id)const{auto i=params.find(id);return i==params.end()?nullptr:&i->second;}
 };
 inline int integer(const std::string& s,int lo,int hi,int def=-1){
@@ -191,10 +200,23 @@ inline std::vector<Model> parse(const std::string& text){
     if(m.meter=="host_named_config")need(m.meterKey=="GainReduction_dB");
     need(in->get("from")=="ChannelSettings"&&in->get("press")=="module_bypass");
     const int row=integer(in->get("row"),1,32);
-    std::map<std::pair<int,int>,std::string> knobs;
+    std::map<std::string,bool> visualParams;
     for(auto& k:cs->children){auto id=k.get("param");need(m.param(id)!=nullptr);
-      if(k.name=="Knob"){int r=integer(k.get("row"),1,32),c=integer(k.get("column"),1,2);need(knobs.emplace(std::make_pair(r,c),id).second);if(r==row)m.in[c-1]=id;}
-      else if(k.name=="Switch")need(m.param(k.get("anchor"))!=nullptr&&m.param(id)->kind=="toggle");else need(false);}
+      if(k.name=="Knob"){
+        int r=integer(k.get("row"),1,32),c=integer(k.get("column"),1,2);
+        need(m.settings.knobs.emplace(std::make_pair(r,c),id).second);
+        need(visualParams.emplace(id,true).second);
+        m.settings.rows=std::max(m.settings.rows,r);
+        if(r==row)m.in[c-1]=id;
+      }else if(k.name=="Switch"){
+        const auto anchor=k.get("anchor");
+        need(m.param(anchor)!=nullptr&&m.param(id)->kind=="toggle");
+        need(visualParams.emplace(id,false).second);
+        m.settings.switches.emplace(anchor,id);
+      }else need(false);}
+    for(const auto& sw:m.settings.switches){
+      auto anchor=visualParams.find(sw.first);need(anchor!=visualParams.end()&&anchor->second);
+    }
     need(!m.in[0].empty()&&!m.in[1].empty());
     for(auto& k:cs->children)if(k.name=="Switch")for(int i=0;i<2;++i)if(k.get("anchor")==m.in[i]){need(m.inSwitch[i].empty());m.inSwitch[i]=k.get("param");}
     bool type=false;

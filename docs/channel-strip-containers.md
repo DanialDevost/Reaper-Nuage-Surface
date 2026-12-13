@@ -22,3 +22,15 @@ Older loose strips remain supported; they cannot be reordered by this UI.
 Setup/Inspector scripts use the same role IDs and metadata. The Inspector
 update is based on the available v0.3 script (file named v0.2); other
 unavailable local revisions are not incorporated. 
+
+## Channel Focus module layout
+The Focus dynamics cards now use the explicit ChannelSettings Knob row/column
+and Switch anchor entries in the shared XML for every mapped processor.
+Intentional blank cells remain blank. All mapped knobs are displayed even
+if they are not assigned to a hardware encoder on the current layer.
+Anchored switches sit beneath their own knob; hit testing uses the same
+positions. Graphs and GR remain above the control grid. The Focus Encoder
+normal/alt mappings and Inline assignments are unchanged. Legacy combined
+strip fallback uses the original normal-layer layout. Verify ReaComp's
+empty third-row left cell, Makeup on the right, and anchored Auto Release,
+Auto Makeup and Filter Preview switches, including after module replacement.
