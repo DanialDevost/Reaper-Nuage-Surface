@@ -96,3 +96,16 @@ pages and special Master control page retain GDI temporarily. The existing
 GDI fallback, refresh cadence, hit regions and PRE/EQ binding are retained.
 No new render thread or REAPER API thread changes. Verify all layouts,
 resize, theme, popup transitions, Master navigation, and performance.
+
+
+## Consolidated Surface build (2026-12-13)
+Merge main 3abd2ef51d2ead79d6988d3ae54c64c8fb4b62e2 into Direct2D d1e067a1ef50d646ff612234944a7da8fc922039. Main's newer four-cue Control
+Room remote and MFD headers are incorporated verbatim. The older main
+rack styling and two-row cue changes are already present in the more
+recent modular/Direct2D UI, so that implementation is retained.
+All standalone-channel-eq and plugin-edit-knobsets commits are already
+ancestors of Direct2D. Existing MIDI control room mapping is unchanged.
+The latest four-cue Control Room Diagnostic VST3 is a separate install;
+older two-cue versions retain their original MFD controls. Verify cue
+1-4 auditions, source stepping, level/mute/talkback, Mute All and legacy
+mode on Windows alongside the separated EQ/PRE and display fallback.
