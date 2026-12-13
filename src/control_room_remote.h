@@ -3,10 +3,10 @@ namespace CRRemote {
  struct Link{MediaTrack* track=nullptr;int fx=-1;GUID guid{};std::map<std::string,int> params;};
  static Link cached;
  static int (*recCount)(MediaTrack*)=nullptr;
- static const char* levels[]={"CR Main Level","CR Phones Level","CR Cue 1 Level","CR Cue 2 Level"};
- static const char* mutes[]={"CR Main Mute","CR Phones Mute","CR Cue 1 Mute","CR Cue 2 Mute"};
- static const char* sources[]={"CR Phones Source","CR Cue 1 Source","CR Cue 2 Source"};
- static const char* tb[]={"CR Phones Talkback","CR Cue 1 Talkback","CR Cue 2 Talkback"};
+ static const char* levels[]={"CR Main Level","CR Phones Level","CR Cue 1 Level","CR Cue 2 Level","CR Cue 3 Level","CR Cue 4 Level"};
+ static const char* mutes[]={"CR Main Mute","CR Phones Mute","CR Cue 1 Mute","CR Cue 2 Mute","CR Cue 3 Mute","CR Cue 4 Mute"};
+ static const char* sources[]={"CR Phones Source","CR Cue 1 Source","CR Cue 2 Source","CR Cue 3 Source","CR Cue 4 Source"};
+ static const char* tb[]={"CR Phones Talkback","CR Cue 1 Talkback","CR Cue 2 Talkback","CR Cue 3 Talkback","CR Cue 4 Talkback"};
  static const char* roles[]={"L","R","C","LFE","Ls","Rs","Lrs","Rrs","Tfl","Tfr","Tml","Tmr","Trl","Trr","Lw","Rw"};
  static const char* formats[]={"Mono","Stereo","5.1","7.1","5.1.2","5.1.4","7.1.2","7.1.4","9.1.6"};
  static unsigned maskFor(int f){
@@ -46,7 +46,18 @@ namespace CRRemote {
   return p>=0&&nativeFXFormatted&&nativeFXFormatted(cached.track,cached.fx,p,b,sizeof(b))&&*b?std::string(b):fallback;
  }
  static std::string mixName(int i){return formatted("CR Mix "+std::to_string(i+1)+" Name","Mix "+std::to_string(i+1));}
- static std::string sourceName(int v){if(v==0)return "Follow Main";if(v<=7)return mixName(v-1);const char* n[]={"External 7.1","External Stereo","Cue 1","Cue 2"};return n[std::clamp(v-8,0,3)];}
+ static bool fourCues(){return param("CR Main Cue")>=0;}
+ static int cueCount(){return fourCues()?4:2;}
+ static int mainCue(){return fourCues()?integer("CR Main Cue",4):0;}
+ static std::string sourceParam(int d){std::string n=sources[d];return param(n+" Extended")>=0?n+" Extended":n;}
+ static int sourceMax(int d){return param(std::string(sources[d])+" Extended")>=0?13:11;}
+ static int sourceValue(int d){return integer(sourceParam(d),sourceMax(d));}
+ static void stepSource(int d,int step){
+  const int max=sourceMax(d);int v=sourceValue(d);
+  for(int j=0;j<=max;++j){v=(v+step+max+1)%(max+1);if(v<12||on("CR Extra Cue Inputs")){set(sourceParam(d),double(v)/max);break;}}
+ }
+ static std::string sourceName(int v){if(v==0)return "Follow Main";if(v<=7)return mixName(v-1);const char* n[]={"External 7.1","External Stereo","Cue 1","Cue 2","Cue 3","Cue 4"};return n[std::clamp(v-8,0,5)];}
+ static std::string mainName(){int c=mainCue();return c?"Cue "+std::to_string(c):on("CR External Active")?(on("CR External Source")?"External Stereo":"External 7.1"):mixName(integer("CR Mix Source",6));}
  static int soloFormat(){return integer("CR Solo Format",8);}
  static unsigned soloMask(){return unsigned(integer("CR Solo Mask",65535))&maskFor(soloFormat());}
  static void setMask(unsigned m){set("CR Solo Mask",double(m&maskFor(soloFormat()))/65535.);}
