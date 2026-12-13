@@ -20,3 +20,5 @@ Install all scripts together in Scripts/ReaNuage and the XML in
 ReaNuage/Maps under the REAPER resource directory. ReaImGui required.
 Windows CI builds the DLL and validates C++ XML; interactive ReaImGui,
 drag/drop, automation and routing must still be verified in REAPER.
+
+CI additionally syntax-checks all packaged Lua scripts and tests the shared XML layout and curve transforms using Lua 5.4. Module GR stays above the knob grid, matching Channel Focus. Runtime host behavior remains unverified.

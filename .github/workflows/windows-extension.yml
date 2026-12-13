@@ -13,7 +13,24 @@ on:
       - '.github/workflows/windows-extension.yml'
 
 jobs:
+  lua-validation:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Lua 5.4
+        run: sudo apt-get update && sudo apt-get install -y lua5.4
+      - name: Validate ReaScript syntax and shared XML geometry
+        shell: bash
+        run: |
+          for script in scripts/*.lua tests/strip_layout_test.lua; do luac5.4 -p "$script" || exit 1; done
+          mkdir -p "$RUNNER_TEMP/reaper-resource/ReaNuage/Maps"
+          cp 'maps/Channel Strip.xml' "$RUNNER_TEMP/reaper-resource/ReaNuage/Maps/"
+          lua5.4 tests/strip_layout_test.lua "$RUNNER_TEMP/reaper-resource"
+
   windows-extension:
+    needs: lua-validation
     runs-on: windows-2022
     permissions:
       contents: read

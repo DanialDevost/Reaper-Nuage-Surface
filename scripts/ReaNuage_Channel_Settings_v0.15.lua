@@ -103,7 +103,7 @@ local function refreshTheme()
  C.dark=blend(C.bg,0x000000ff,.62);C.panel=blend(C.bg,C.dark,.16)
  C.border=blend(C.bg,C.text,.28);C.empty=blend(C.bg,C.dark,.18)
  rackBG=blend(C.bg,C.dark,.30);slotBG=blend(C.bg,C.dark,.15)
- local keys={insert='col_env14',send='col_env7',pre='col_env9',direct='col_env11',directsum='col_env12',eq='col_env13',filter='env_trim_vol',gain='env_trim_vol',gate='env_item_vol',comp='env_item_pan',tools='env_item_mute',sat='env_item_pitch',limit='env_item_sampleedit',cue='col_env15',cuepre='col_env8'}
+ local keys={insert='col_env14',send='col_env9',pre='col_env7',direct='col_env12',directsum='col_env12',eq='col_env15',filter='col_env13',gain='env_trim_vol',gate='env_item_vol',comp='env_item_pan',tools='env_item_mute',sat='env_item_pitch',limit='env_item_sampleedit',cue='col_env10',cuepre='col_env8'}
  for k,v in pairs(keys) do C[k]=themeRGBA(v,C[k] or C.comp) end
  meterClip=themeRGBA('col_vuclip',meterClip);meterHigh=themeRGBA('col_vutop',meterHigh);meterMid=themeRGBA('col_vumid',meterMid);meterLow=themeRGBA('col_vubot',meterLow)
  grInk=themeRGBA('vu_gr_fgcol',grInk);grBG=themeRGBA('vu_gr_bgcol',grBG)
@@ -404,7 +404,7 @@ local function mappedKnob(t,f,model,p,w,h,col)
  end
  local d=mappedDrag;local ours=d and d.t==t and d.guid==r.TrackFX_GetFXGUID(t,f) and d.param==p.id
  if ours and r.ImGui_IsItemActive(ctx) and r.ImGui_IsMouseDragging(ctx,0) then
-  local mx,my=r.ImGui_GetMousePos(ctx);local fine=(r.ImGui_GetKeyMods(ctx)&r.ImGui_Mod_Shift())~=0
+  local mx,my=r.ImGui_GetMousePos(ctx);local fine=r.ImGui_GetKeyMods and r.ImGui_Mod_Shift and (r.ImGui_GetKeyMods(ctx)&r.ImGui_Mod_Shift())~=0
   mappedWrite(d.targets,Strip.nativePosition(d.start+((mx-d.x)-(my-d.y))/(fine and 800 or 160),p),p,p.kind=='toggle')
  end
  if r.ImGui_IsItemHovered(ctx) then
@@ -491,6 +491,7 @@ local function moduleCard(t,st,role,w,h)
  for row=1,layout.rows do local cells=layout.knobs[row] or {};local n=0
   for c=1,2 do n=math.max(n,#(layout.switches[cells[c] or ''] or {})) end;swrows=swrows+n
  end
+ grbar(t,item,w)
  local _,available=r.ImGui_GetContentRegionAvail(ctx)
  local kh=math.max(39,math.min(58,math.floor((available-swrows*18-12-layout.rows*2)/layout.rows)))
  local cw=math.max(18,(w-2)/2)
@@ -509,7 +510,6 @@ local function moduleCard(t,st,role,w,h)
    end
    r.ImGui_EndGroup(ctx)
   end
-  if row==1 then grbar(t,item,w) end
  end
  r.ImGui_PopStyleVar(ctx)
  return pending
@@ -579,7 +579,7 @@ end
 local function channel(t,w,h)
  r.ImGui_SetNextItemWidth(ctx,w-16);local ch,v=r.ImGui_SliderDouble(ctx,'##pan',get(t,'D_PAN'),-1,1,'Pan %.2f');if ch then r.SetTrackUIPan(t,v,false,false,3) end
  toggle(t,'B_MUTE','M',w*.4,0xd6b34aff);same();toggle(t,'I_SOLO','S',w*.4,0xc54d4dff)
- local x,y=r.ImGui_GetCursorScreenPos(ctx);local mh=math.max(150,h-175);local dl=r.ImGui_GetWindowDrawList(ctx);local fw=23;local n=math.min(16,math.max(1,get(t,'I_NCHAN')));local mw=(w-fw-37)/n;local function yy(d)return y+(12-math.max(-72,math.min(12,d)))/84*mh end
+ local x,y=r.ImGui_GetCursorScreenPos(ctx);local mh=math.max(150,h-175);local dl=r.ImGui_GetWindowDrawList(ctx);local fw=23;local n=math.min(16,math.max(1,get(t,'I_NCHAN')));local mw=(w-fw-42)/n;local function yy(d)return y+(12-math.max(-72,math.min(12,d)))/84*mh end
  r.ImGui_DrawList_AddRectFilled(dl,x+9,y,x+15,y+mh,C.dark);local vd=db(get(t,'D_VOL'));local fy=yy(vd);r.ImGui_DrawList_AddRectFilled(dl,x,fy-9,x+fw,fy+9,t==r.GetMasterTrack(0) and C.output or (get(t,'I_FOLDERDEPTH')>0 and C.group or C.audio),2);r.ImGui_DrawList_AddLine(dl,x,fy,x+fw,fy,C.dark,1)
  r.ImGui_InvisibleButton(ctx,'fader',fw,mh);if r.ImGui_IsItemActive(ctx) then local _,my=r.ImGui_GetMousePos(ctx);r.SetTrackUIVolume(t,amp(math.max(-72,math.min(12,12-(my-y)/mh*84))),false,false,3) end;if r.ImGui_IsItemHovered(ctx) and r.ImGui_IsMouseDoubleClicked(ctx,0) then r.SetTrackUIVolume(t,1,false,true,3) end;if r.ImGui_IsItemDeactivated(ctx) then r.SetTrackUIVolume(t,get(t,'D_VOL'),false,true,3) end
  for i=0,n-1 do local xx=x+fw+27+i*mw;local peak=db(r.Track_GetPeakInfo(t,i));r.ImGui_DrawList_AddRectFilled(dl,xx,y,xx+mw-1,y+mh,C.dark);local start=math.max(0,math.min(1,(3-peak)/63));local steps=64
@@ -595,7 +595,6 @@ local function channel(t,w,h)
 end
 local function loop()
  refreshTheme()
- if mappedDrag and not r.ImGui_IsMouseDown(ctx,0) then finishMapped() end
  local t=r.GetSelectedTrack2(0,0,true);local title='Channel Settings : '..(t and name(t) or 'No channel')..'###NuageChannelSettings'
  r.ImGui_SetNextWindowSize(ctx,WINDOW_W,WINDOW_H,r.ImGui_Cond_Always());r.ImGui_PushStyleColor(ctx,r.ImGui_Col_WindowBg(),C.bg);r.ImGui_PushStyleColor(ctx,r.ImGui_Col_ChildBg(),C.panel);r.ImGui_PushStyleColor(ctx,r.ImGui_Col_Border(),C.border);r.ImGui_PushStyleColor(ctx,r.ImGui_Col_FrameBg(),C.dark);r.ImGui_PushStyleColor(ctx,r.ImGui_Col_Text(),C.text)
  r.ImGui_PushStyleColor(ctx,r.ImGui_Col_Header(),rackBG)
@@ -604,7 +603,9 @@ local function loop()
  r.ImGui_PushStyleColor(ctx,r.ImGui_Col_ButtonActive(),blend(slotBG,C.border,.7))
  r.ImGui_PushStyleVar(ctx,r.ImGui_StyleVar_FrameRounding(),2)
  r.ImGui_PushStyleVar(ctx,r.ImGui_StyleVar_FrameBorderSize(),1)
- local visible,open=r.ImGui_Begin(ctx,title,true,r.ImGui_WindowFlags_NoResize() | r.ImGui_WindowFlags_NoCollapse() | r.ImGui_WindowFlags_NoDocking());if visible then if t then
+ local visible,open=r.ImGui_Begin(ctx,title,true,r.ImGui_WindowFlags_NoResize() | r.ImGui_WindowFlags_NoCollapse() | r.ImGui_WindowFlags_NoDocking());if visible then
+ if mappedDrag and (not r.ImGui_IsMouseDown(ctx,0) or mappedDrag.t~=t or not strip) then finishMapped() end
+ if t then
  local idx=get(t,'IP_TRACKNUMBER');if r.ImGui_Button(ctx,'<') then local p=idx>1 and r.GetTrack(0,idx-2) or r.GetMasterTrack(0);r.SetOnlyTrackSelected(p) end;same();if r.ImGui_Button(ctx,'>') then local p=r.GetTrack(0,math.max(0,idx));if p then r.SetOnlyTrackSelected(p) end end;same();r.ImGui_Text(ctx,name(t));same();if t~=r.GetMasterTrack(0) then toggle(t,'B_MAINSEND','Parent / Master',125,C.direct) end
  r.ImGui_Dummy(ctx,0,10);local _,h=r.ImGui_GetContentRegionAvail(ctx);local widths={195,592,195,195,120};local funcs={insertpanel,center,function(a,b,c)sendpanel(a,b,c,false)end,function(a,b,c)sendpanel(a,b,c,true)end,channel};for j,fn in ipairs(funcs) do if j>1 then r.ImGui_SameLine(ctx,0,5) end;local isRack=j==1 or j==3 or j==4;if isRack then r.ImGui_PushStyleColor(ctx,r.ImGui_Col_ChildBg(),rackBG) end;local childVisible=r.ImGui_BeginChild(ctx,'panel'..j,widths[j],h,(r.ImGui_ChildFlags_Borders and r.ImGui_ChildFlags_Borders() or (r.ImGui_ChildFlags_Border and r.ImGui_ChildFlags_Border() or true)));if childVisible then fn(t,widths[j],h);r.ImGui_Dummy(ctx,0,0) end;r.ImGui_EndChild(ctx);if isRack then r.ImGui_PopStyleColor(ctx) end end
  else r.ImGui_Text(ctx,'Select a track to edit its channel settings.') end;r.ImGui_Dummy(ctx,0,0);r.ImGui_End(ctx) end;r.ImGui_PopStyleVar(ctx,2);r.ImGui_PopStyleColor(ctx,9);if open then r.defer(loop) end
