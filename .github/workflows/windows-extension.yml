@@ -7,6 +7,7 @@ on:
     paths:
       - 'src/**'
       - 'maps/**'
+      - 'scripts/**'
       - 'tests/**'
       - 'CMakeLists.txt'
       - '.github/workflows/windows-extension.yml'
@@ -54,6 +55,8 @@ jobs:
           Copy-Item $dll 'distribution/'
           New-Item -ItemType Directory -Force 'distribution/ReaNuage/Maps' | Out-Null
           Copy-Item 'maps/Channel Strip.xml' 'distribution/ReaNuage/Maps/'
+          New-Item -ItemType Directory -Force 'distribution/Scripts/ReaNuage' | Out-Null
+          Copy-Item 'scripts/*.lua' 'distribution/Scripts/ReaNuage/'
           Compress-Archive -Path 'distribution/*' -DestinationPath 'Reaper-Nuage-Surface-Windows-x64.zip' -Force
 
       - name: Upload compiled DLL

@@ -263,7 +263,7 @@ static constexpr int NuageEQFieldH=17;
 static constexpr int NuageEQBandH=4*NuageEQFieldH;
 static_assert(3+20+NuageEQGraphH+4*NuageEQBandH<=NuageMixNameY,"Expanded EQ must fit above fixed meter section");
 // Use identical design coordinates for painting and mouse hit-testing.
-static int stripRowHeight(int slot){return 20+(g_stripMode&&slot==g_stripPage?150:0);}
+static int stripRowHeight(int slot){return 20+(g_stripMode&&slot==g_stripPage?130:0);}
 static int rackRowTop(int rack,int slot){
   int y=0;for(int i=0;i<slot;++i)y+=rack==RackStrip?stripRowHeight(i):rack==RackEQ?NuageEQBandH:rack==RackCues?40:21;return y;
 }
@@ -4668,6 +4668,8 @@ static const StripOrderHit* stripOrderHit(int panel,int x,int y){
 }
 static bool startStripOrderDrag(HWND hwnd,int panel,int x,int y){
   auto* hit=stripOrderHit(panel,x,y);if(!hit)return false;
+  if(PluginEdit::active(panel)||(!unitFocused(panel)&&g_openRack!=RackStrip)||(unitFocused(panel)&&(g_unitFocus[panel].rack!=RackStrip||unitFocusTrack(panel)!=hit->tr)))return false;
+  if(!unitFocused(panel)){RECT b{};GetClientRect(hwnd,&b);int strip=std::clamp(x*8/std::max(1,(int)b.right),0,7);if(trackAt(g_bank+panel*8+strip)!=hit->tr)return false;}
   g_stripOrderDrag={};g_stripOrderDrag.hwnd=hwnd;g_stripOrderDrag.track.set(hit->tr);g_stripOrderDrag.panel=panel;g_stripOrderDrag.role=hit->role;g_stripOrderDrag.x=x;g_stripOrderDrag.y=y;g_stripOrderDrag.menu=x>=hit->r.right-22;
   SetCapture(hwnd);return true;
 }
@@ -4683,7 +4685,7 @@ static void finishStripOrderDrag(HWND hwnd,int x,int y,bool cancel){
   if(drag.role==5){
     const int fx=channelEQFX(tr);if(fx<0)return;
     if(drag.menu&&apiFXShow)apiFXShow(tr,fx,3);
-    else{const int p=preParam(tr,fx,"EQ Enabled");if(p>=0&&apiFXNormalized)qFXWrite(tr,fx,p,apiFXNormalized(tr,fx,p)<.5?1.:0.,true);}
+    else{const int p=preParam(tr,fx,"EQ Enabled");if(p>=0&&apiFXNormalized){if(apiUndoBegin&&apiUndoEnd)apiUndoBegin(nullptr);qFXWrite(tr,fx,p,apiFXNormalized(tr,fx,p)<.5?1.:0.,true);if(apiUndoBegin&&apiUndoEnd)apiUndoEnd(nullptr,"ReaNuage EQ enable",-1);}}
   }else{
     const int role=drag.role,fx=stripModuleFX(tr,role);
     if(drag.menu||fx<0){
@@ -4700,7 +4702,7 @@ static bool beginExtraRack(HWND hwnd,int panel,int px,int py,int width,int heigh
   const int top=rackHeaderTop(rack)+20;
   int strip=0;while(strip<7&&px>=(strip+1)*width/8)++strip;
   MediaTrack* tr=trackAt(g_bank+panel*8+strip);if(!routeValid(tr))return true;
-  int slot=-1,sub=0,y0=top;const auto order=stripOrder(tr);
+  int slot=-1,sub=0,y0=top;const auto order=rack==RackStrip?stripOrder(tr):std::array<int,6>{{0,1,5,2,3,4}};
   for(int i=0;i<rackSlots(rack);++i){
     const int role=rack==RackStrip?order[i]:i,sy=y0,sh=rackRowHeight(rack,role);y0+=sh;
     if(py>=Y(sy)&&py<Y(sy+sh-2)){slot=role;sub=py-Y(sy);break;}
@@ -6170,7 +6172,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
       const int start=designTop+20+(r==RackEQ?NuageEQGraphH:0);
       rect(dc,x,Y(designTop+20),w,Y(designTop+20+rackContentHeight(r))-Y(designTop+20),shade(base,i%2?-19:-12));
       if(r==RackEQ)paintNuageEQGraph(dc,tr,channelEQFX(tr),x+4,Y(designTop+20),w-8,Y(NuageEQGraphH-3));
-      const auto order=stripOrder(tr);int nextRow=start;
+      const auto order=r==RackStrip?stripOrder(tr):std::array<int,6>{{0,1,5,2,3,4}};int nextRow=start;
       for(int row=0;row<rackSlots(r);++row){
         const int slot=r==RackStrip?order[row]:row;
         const int pitch=rackRowHeight(r,slot),rowTop=nextRow;nextRow+=pitch;

@@ -23,12 +23,13 @@ static bool selectStripOne(MediaTrack* tr,int role,const std::string& id){
     const auto before=stripChildren(tr,c.container);
     int sameRole=0;for(int f:before){int m=stripModelIndex(tr,f);if(m>=0&&g_stripModels[m].role==role)++sameRole;}
     if(sameRole>(old>=0?1:0))return false;
+    if(apiPlayState&&apiPlayState()!=0){routeNotice("Stop playback before changing a container module");return false;}
     if(!wanted){
+      if(!stripSaveOrder(tr,c.order))return false;
       if(old>=0&&!apiFXDelete(tr,old))return false;
       const bool ok=stripSave(tr,role,"");g_stripCache.erase(tr);return ok;
     }
     if(old>=0&&c.model[role]>=0&&g_stripModels[c.model[role]].id==id)return stripSave(tr,role,stripGuid(tr,old));
-    if(apiPlayState&&apiPlayState()!=0){routeNotice("Stop playback before changing a container module");return false;}
     // Avoid changing unverified pin routing when replacing a multichannel FX.
     const int nch=stripConfigInt(tr,c.container,"container_nch");
     if(nch<1||nch>2){routeNotice("Replace multichannel container modules manually until pin routing is verified");return false;}
@@ -40,9 +41,13 @@ static bool selectStripOne(MediaTrack* tr,int role,const std::string& id){
     const std::string oldGuid=old>=0?stripGuid(tr,old):"";
     const bool on=old>=0&&(!apiFXGetEnabled||apiFXGetEnabled(tr,old));
     std::vector<std::string> guids;for(int f:before)guids.push_back(stripGuid(tr,f));
-    apiFXAdd(tr,wanted->original.c_str(),false,-1000-stripChildAddress(tr,c.container,pos));
+    const int rootCount=apiFXCount(tr);
+    const int result=apiFXAdd(tr,wanted->original.c_str(),false,-1000-stripChildAddress(tr,c.container,pos));
     auto after=stripChildren(tr,c.container);
-    if(after.size()!=before.size()+1){routeNotice("Container insertion failed");return false;}
+    if(after.size()!=before.size()+1||apiFXCount(tr)!=rootCount){
+      if(apiFXCount(tr)==rootCount+1&&result>=0&&result<apiFXCount(tr)&&stripModelIndex(tr,result)>=0)apiFXDelete(tr,result);
+      g_stripCache.erase(tr);routeNotice("Container insertion failed; check FX chain or undo");return false;
+    }
     int added=-1;for(int f:after)if(std::find(guids.begin(),guids.end(),stripGuid(tr,f))==guids.end()){if(added>=0)return false;added=f;}
     if(added<0)return false;
     apiFXSetEnabled(tr,added,false);
