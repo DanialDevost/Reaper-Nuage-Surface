@@ -256,7 +256,7 @@ static int g_insertPage=0,g_vcaPage=0;
 static int g_previewRack=RackPre;
 static int g_routingPage=0;
 static const char* g_rackNames[RackCount]={"Routing","Pre","Inserts","EQ","Strip","Sends","Cues","VCA"};
-static int rackSlots(int rack){return rack==RackRouting?9:rack==RackPre?6:rack==RackEQ?4:rack==RackStrip?5:rack==RackSends||rack==RackInserts?8:rack==RackCues||rack==RackVCA?4:1;}
+static int rackSlots(int rack){return rack==RackRouting?9:rack==RackPre?6:rack==RackEQ?4:rack==RackStrip?6:rack==RackSends||rack==RackInserts?8:rack==RackCues||rack==RackVCA?4:1;}
 static constexpr int NuageMixNameY=360;
 static constexpr int NuageEQGraphH=60;
 static constexpr int NuageEQFieldH=17;
@@ -519,6 +519,7 @@ static bool (*apiFXSetConfig)(MediaTrack*,int,const char*,const char*)=nullptr;
 static bool (*apiEnumFX)(int,const char**,const char**)=nullptr;
 static int (*apiFXAdd)(MediaTrack*,const char*,bool,int)=nullptr;
 static bool (*apiFXDelete)(MediaTrack*,int)=nullptr;
+static void (*apiFXCopy)(MediaTrack*,int,MediaTrack*,int,bool)=nullptr;
 using TrackFX_GetNamedConfigParm_t=bool (*)(MediaTrack*,int,const char*,char*,int);
 using TrackFX_GetIOSize_t=int (*)(MediaTrack*,int,int*,int*);
 static TrackFX_GetNamedConfigParm_t apiFXNamedConfig{};
@@ -1223,6 +1224,9 @@ static void readMidiSettings(){
 
 static int channelStripFX(MediaTrack* tr);
 static int channelEQFX(MediaTrack* tr);
+static int stripContainer(MediaTrack* tr);
+static std::vector<int> stripChildren(MediaTrack* tr,int container);
+static std::vector<int> stripAllFX(MediaTrack* tr);
 static int channelPreFX(MediaTrack* tr);
 static int stripModuleFX(MediaTrack*,int);
 static int stripModuleRole(MediaTrack*,int);
@@ -1343,7 +1347,7 @@ static std::vector<std::pair<TrackEnvelope*,int>> collect(){
   const int cats[]={0,0,0,0,1,1,1,1,2};
   for(int k=0;k<9;++k)if(auto* e=builtinEnv(tr,keys[k]))categories[e]=cats[k];
   int strip=channelStripFX(tr),eq=channelEQFX(tr),pre=channelPreFX(tr),pan=surroundPanFX(tr);
-  if(apiFXCount&&apiFXNumParams&&apiFXName)for(int fx=0;fx<apiFXCount(tr);++fx)for(int p=0;p<apiFXNumParams(tr,fx);++p){
+  if(apiFXCount&&apiFXNumParams&&apiFXName)for(int fx:stripAllFX(tr))for(int p=0;p<apiFXNumParams(tr,fx);++p){
    auto* e=fxEnv(tr,fx,p,false);if(!e)continue;
    int c=6;if(fx==pan)c=1;else if(fx==strip||fx==eq||fx==pre){char name[256]{};apiFXName(tr,fx,p,name,sizeof(name));std::string n=name;
     c=(n.rfind("Low ",0)==0||n.rfind("Low Mid ",0)==0||n.rfind("High Mid ",0)==0||n.rfind("High ",0)==0||n.rfind("EQ ",0)==0)?3:4;}
@@ -3007,9 +3011,40 @@ static bool channelSignature(MediaTrack* tr,int fx,bool pre){
 }
 static bool channelEQSignature(MediaTrack* tr,int fx){return channelSignature(tr,fx,false);}
 static bool channelPreSignature(MediaTrack* tr,int fx){return channelSignature(tr,fx,true);}
+static int stripConfigInt(MediaTrack* tr,int fx,const std::string& key){
+  char b[64]{};if(!apiFXNamedConfig||!apiFXNamedConfig(tr,fx,key.c_str(),b,sizeof(b)))return -1;
+  char* end=nullptr;const long n=std::strtol(b,&end,10);
+  return end!=b&&!*end&&n>=0&&n<=0x7fffffff?int(n):-1;
+}
+static int stripContainer(MediaTrack* tr){
+  if(!tr||!apiFXCount||!apiFXNamedConfig)return -1;
+  int found=-1;
+  for(int fx=0,n=apiFXCount(tr);fx<n;++fx){
+    char name[256]{};
+    if(apiFXNamedConfig(tr,fx,"renamed_name",name,sizeof(name))&&std::strcmp(name,"ReaNuage Channel Strip")==0&&stripConfigInt(tr,fx,"container_count")>=0){
+      if(found>=0)return -1;found=fx;
+    }
+  }
+  return found;
+}
+static std::vector<int> stripChildren(MediaTrack* tr,int container){
+  std::vector<int> out;if(container<0)return out;
+  const int n=stripConfigInt(tr,container,"container_count");if(n<0||n>1024)return out;
+  for(int j=0;j<n;++j){int fx=stripConfigInt(tr,container,"container_item."+std::to_string(j));if(fx<0){out.clear();return out;}out.push_back(fx);}
+  return out;
+}
+static std::vector<int> stripAllFX(MediaTrack* tr){
+  std::vector<int> out;if(!tr||!apiFXCount)return out;
+  for(int j=0,n=apiFXCount(tr);j<n;++j)out.push_back(j);
+  const auto children=stripChildren(tr,stripContainer(tr));out.insert(out.end(),children.begin(),children.end());return out;
+}
+static int stripChildAddress(MediaTrack* tr,int container,int ordinal){
+  return 0x2000000+(ordinal+1)*(apiFXCount(tr)+1)+container+1;
+}
 static int scanStandaloneChannelEQ(MediaTrack* tr){
   if(!tr||!apiFXCount)return -1;
   int combined=-1;
+  for(int fx:stripChildren(tr,stripContainer(tr)))if(channelEQCandidate(tr,fx)&&channelEQSignature(tr,fx)&&!channelPreSignature(tr,fx))return fx;
   for(int fx=0,n=apiFXCount(tr);fx<n;++fx)if(channelEQCandidate(tr,fx)&&channelEQSignature(tr,fx)){
     if(!channelPreSignature(tr,fx))return fx;
     if(combined<0)combined=fx;
@@ -3872,7 +3907,7 @@ static void openInsertMenu(int panel,int strip,int slot,bool replace=false){
   g_routeMenu=std::move(m);redrawNuageRacks();
 }
 static bool insertProtected(MediaTrack* tr,int fx){
-  return fx>=0&&(fx==channelStripFX(tr)||fx==channelEQFX(tr)||fx==channelPreFX(tr)||stripModuleRole(tr,fx)>=0||fx==surroundPanFX(tr));
+  return fx>=0&&(fx==stripContainer(tr)||fx==channelStripFX(tr)||fx==channelEQFX(tr)||fx==channelPreFX(tr)||stripModuleRole(tr,fx)>=0||fx==surroundPanFX(tr));
 }
 // Explicit installation, never during paint, banking, or project load.
 // Existing EQs, old Channel Strips and their automation stay in place.
@@ -3991,7 +4026,7 @@ static void qFXGestureService(bool all=false){
   for(auto it=g_qFXGestures.begin();it!=g_qFXGestures.end();){
     if(it->project!=wheelProject()||all||now-it->touched>=250){
       if(it->project==wheelProject()&&PluginEdit::endEdit&&apiFXGUID&&apiFXCount){
-        if(auto* t=it->track.get())for(int fx=0;fx<apiFXCount(t);++fx){
+        if(auto* t=it->track.get())for(int fx:stripAllFX(t)){
           const GUID* id=apiFXGUID(t,fx);
           if(id&&!std::memcmp(id,&it->fx,sizeof(GUID))){
             if(apiFXNumParams&&it->param<apiFXNumParams(t,fx))PluginEdit::endEdit(t,fx,it->param);
@@ -4622,19 +4657,55 @@ static SendRow sendRowGeometry(int x,int w){
   const int remain=std::max(2,w-12-2*controls),name=remain*55/100;
   return {left,left+controls+1,left+2*controls+2,name,left+2*controls+4+name,remain-name};
 }
+struct StripOrderHit {RECT r{};MediaTrack* tr=nullptr;int role=-1;};
+static std::vector<StripOrderHit> g_stripOrderHits[2];
+struct StripOrderDrag {HWND hwnd=nullptr;SelectionIdentity track;int panel=-1,role=-1,x=0,y=0;bool move=false,menu=false;};
+static StripOrderDrag g_stripOrderDrag;
+static const StripOrderHit* stripOrderHit(int panel,int x,int y){
+  if(panel<0||panel>1)return nullptr;POINT pt{x,y};
+  for(const auto& h:g_stripOrderHits[panel])if(PtInRect(&h.r,pt)&&routeValid(h.tr))return &h;
+  return nullptr;
+}
+static bool startStripOrderDrag(HWND hwnd,int panel,int x,int y){
+  auto* hit=stripOrderHit(panel,x,y);if(!hit)return false;
+  g_stripOrderDrag={};g_stripOrderDrag.hwnd=hwnd;g_stripOrderDrag.track.set(hit->tr);g_stripOrderDrag.panel=panel;g_stripOrderDrag.role=hit->role;g_stripOrderDrag.x=x;g_stripOrderDrag.y=y;g_stripOrderDrag.menu=x>=hit->r.right-22;
+  SetCapture(hwnd);return true;
+}
+static void finishStripOrderDrag(HWND hwnd,int x,int y,bool cancel){
+  const auto drag=g_stripOrderDrag;g_stripOrderDrag={};if(GetCapture()==hwnd)ReleaseCapture();
+  if(cancel)return;auto* tr=drag.track.get();if(!routeValid(tr))return;
+  const auto* hit=stripOrderHit(drag.panel,x,y);
+  if(drag.move||std::abs(x-drag.x)>5||std::abs(y-drag.y)>5){
+    if(hit&&hit->tr==tr&&hit->role!=drag.role)reorderStrip(tr,drag.role,hit->role);
+    return;
+  }
+  if(!hit||hit->tr!=tr||hit->role!=drag.role)return;
+  if(drag.role==5){
+    const int fx=channelEQFX(tr);if(fx<0)return;
+    if(drag.menu&&apiFXShow)apiFXShow(tr,fx,3);
+    else{const int p=preParam(tr,fx,"EQ Enabled");if(p>=0&&apiFXNormalized)qFXWrite(tr,fx,p,apiFXNormalized(tr,fx,p)<.5?1.:0.,true);}
+  }else{
+    const int role=drag.role,fx=stripModuleFX(tr,role);
+    if(drag.menu||fx<0){
+      RECT r{};GetClientRect(hwnd,&r);const int strip=std::clamp(drag.x*8/std::max(1,(int)r.right),0,7);
+      openStripMenu(drag.panel,strip,role);
+    }else{if(apiUndoBegin&&apiUndoEnd)apiUndoBegin(nullptr);toggleStrip(tr,role);if(apiUndoBegin&&apiUndoEnd)apiUndoEnd(nullptr,"ReaNuage strip enable",-1);}
+  }
+  redrawNuageRacks();
+}
 static bool beginExtraRack(HWND hwnd,int panel,int px,int py,int width,int height){
   const int rack=g_openRack;
   if((rack!=RackStrip&&rack!=RackSends&&rack!=RackCues&&rack!=RackVCA&&rack!=RackInserts)||panel<0||panel>1||width<=0||height<=0||px<0||px>=width)return false;
   auto Y=[height](int v){return (int)std::lround(v*height/768.0);};
   const int top=rackHeaderTop(rack)+20;
-  int slot=-1,sub=0;
-  for(int i=0;i<rackSlots(rack);++i){
-    const int sy=top+rackRowTop(rack,i),sh=rackRowHeight(rack,i);
-    if(py>=Y(sy)&&py<Y(sy+sh-2)){slot=i;sub=py-Y(sy);break;}
-  }
-  if(slot<0)return false;
   int strip=0;while(strip<7&&px>=(strip+1)*width/8)++strip;
   MediaTrack* tr=trackAt(g_bank+panel*8+strip);if(!routeValid(tr))return true;
+  int slot=-1,sub=0,y0=top;const auto order=stripOrder(tr);
+  for(int i=0;i<rackSlots(rack);++i){
+    const int role=rack==RackStrip?order[i]:i,sy=y0,sh=rackRowHeight(rack,role);y0+=sh;
+    if(py>=Y(sy)&&py<Y(sy+sh-2)){slot=role;sub=py-Y(sy);break;}
+  }
+  if(slot<0)return false;
   const int x=strip*width/8,w=(strip+1)*width/8-x;
   if(rack==RackVCA){
     if(slot==0)openVCAMenu(panel,strip);else toggleVCA(tr,slot-1);
@@ -4648,6 +4719,7 @@ static bool beginExtraRack(HWND hwnd,int panel,int px,int py,int width,int heigh
     return true;
   }
   if(rack==RackStrip){
+    if(slot==5)return true;
     const int fx=stripModuleFX(tr,slot);
     if(sub<Y(18)&&(px>=x+w-24||fx<0)){openStripMenu(panel,strip,slot);return true;}
     if(fx<0)return true;
@@ -5448,8 +5520,14 @@ static bool beginStripBody(HWND hwnd,int panel,int px,int py,bool focus){
 }
 static void paintFocusDynamicsKnobs(HDC dc,MediaTrack* tr,int panel,int x,int y,int w,int h,COLORREF base,COLORREF ink){
   const int active=g_unitFocus[panel].page,hh=std::clamp(h/14,12,20);
-  for(int m=0;m<5;++m){
-    const int left=x+m*w/5,right=x+(m+1)*w/5,cw=right-left;
+  const auto order=stripOrder(tr);
+  for(int j=0;j<6;++j){
+    const int m=order[j],left=x+j*w/6,right=x+(j+1)*w/6,cw=right-left;
+    g_stripOrderHits[panel].push_back({{left+3,y+2,right-3,y+2+hh},tr,m});
+    if(m==5){const int eq=channelEQFX(tr);const COLORREF head=nuageEQGlobalOn(tr,eq)?rackTint(TintEQ):shade(base,7);
+      rect(dc,left+1,y,cw-2,h,shade(base,-8));consoleSlot(dc,left+3,y+2,cw-6,hh,head,mixColor(head,ink,.3),5);
+      label(dc,"EQ",left+5,y+2,cw-10,hh,std::clamp(hh-5,8,11),contrastInk(head),true,true);
+      paintNuageEQGraph(dc,tr,eq,left+4,y+hh+4,cw-8,h-hh-6);continue;}
     const int fx=stripModuleFX(tr,m);const bool on=stripOn(tr,fx,m)&&(!apiFXGetEnabled||apiFXGetEnabled(tr,fx));
     const COLORREF accent=rackStripColor(m),head=on?accent:shade(base,7);
     rect(dc,left+1,y,cw-2,h,shade(base,-8));
@@ -6037,7 +6115,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
   std::array<MeterPixels,8> previousPixels{};
   for(int i=0;i<8;++i){previousTracks[i]=g_liveMeters[panel][i].tr;previousPixels[i]=g_liveMeters[panel][i].pixels;}
   g_gpu[panel].clearCurves();g_gpu[panel].setSceneScale(1.f,1.f);
-  g_liveGR[panel].clear();g_stripHits[panel].clear();g_focusMeter[panel]=FocusMeter{};for(auto& m:g_liveMeters[panel])m=LiveMeterLayout{};
+  g_liveGR[panel].clear();g_stripHits[panel].clear();g_stripOrderHits[panel].clear();g_focusMeter[panel]=FocusMeter{};for(auto& m:g_liveMeters[panel])m=LiveMeterLayout{};
   RECT bounds{};GetClientRect(hwnd,&bounds);
   const int width=std::max(1,(int)bounds.right),height=std::max(1,(int)bounds.bottom);
   auto Y=[height](int y){return (int)std::lround(y*height/768.0);};
@@ -6092,8 +6170,10 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
       const int start=designTop+20+(r==RackEQ?NuageEQGraphH:0);
       rect(dc,x,Y(designTop+20),w,Y(designTop+20+rackContentHeight(r))-Y(designTop+20),shade(base,i%2?-19:-12));
       if(r==RackEQ)paintNuageEQGraph(dc,tr,channelEQFX(tr),x+4,Y(designTop+20),w-8,Y(NuageEQGraphH-3));
-      for(int slot=0;slot<rackSlots(r);++slot){
-        const int pitch=rackRowHeight(r,slot),rowTop=start+rackRowTop(r,slot);
+      const auto order=stripOrder(tr);int nextRow=start;
+      for(int row=0;row<rackSlots(r);++row){
+        const int slot=r==RackStrip?order[row]:row;
+        const int pitch=rackRowHeight(r,slot),rowTop=nextRow;nextRow+=pitch;
         const int sy=Y(rowTop),sh=std::max(1,Y(rowTop+pitch-2)-sy);
         line(dc,x,sy+sh+(r==RackEQ?1:0),right,sy+sh+(r==RackEQ?1:0),mixColor(base,header,.17));
         COLORREF bg=recess,fg=ink;
@@ -6169,8 +6249,17 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
             label(dc,insertName(tr,fx),x+(current?26:9),sy,std::max(1,w-(current?52:18)),sh,font(10),contrastInk(slotBg));
           }else if(current)label(dc,"v",right-23,sy,18,sh,font(10),contrastInk(slotBg),true);
         }else if(r==RackStrip){
-          const int fx=stripModuleFX(tr,slot);const auto& spec=stripSpecs[slot];const bool on=stripOn(tr,fx,slot);
           const int hh=std::min(sh,std::max(1,Y(18)));
+          g_stripOrderHits[panel].push_back({{x+5,sy,right-5,sy+hh},tr,slot});
+          if(slot==5){
+            const int eq=channelEQFX(tr);const bool on=nuageEQGlobalOn(tr,eq);
+            const COLORREF bg=on?mixColor(recess,rackTint(TintEQ),.86):mixColor(base,header,.30);
+            consoleSlot(dc,x+5,sy+1,w-10,std::max(1,hh-2),bg,mixColor(bg,ink,.35),7);
+            label(dc,"EQ",x+10,sy,w-34,hh,font(10),contrastInk(bg),false,true);
+            label(dc,"E",right-22,sy,18,hh,font(10),contrastInk(bg),true);
+            continue;
+          }
+          const int fx=stripModuleFX(tr,slot);const auto& spec=stripSpecs[slot];const bool on=stripOn(tr,fx,slot);
           const COLORREF accent=rackStripColor(slot);
           const COLORREF moduleBg=on?mixColor(recess,accent,.86):mixColor(base,header,.30);
           consoleSlot(dc,x+5,sy+1,w-10,std::max(1,hh-2),moduleBg,mixColor(moduleBg,ink,.35),7);
@@ -6609,6 +6698,7 @@ static LRESULT CALLBACK winProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
       return 0;
     }
     case WM_MOUSEMOVE:{
+      if(g_stripOrderDrag.hwnd==hwnd){if(!(wp&MK_LBUTTON))finishStripOrderDrag(hwnd,0,0,true);else if(std::abs((short)LOWORD(lp)-g_stripOrderDrag.x)>5||std::abs((short)HIWORD(lp)-g_stripOrderDrag.y)>5)g_stripOrderDrag.move=true;return 0;}
       if(g_eqDrag.hwnd==hwnd){
         if(!(wp&MK_LBUTTON))finishEQDrag();
         else updateEQDrag((short)LOWORD(lp));
@@ -6632,10 +6722,12 @@ static LRESULT CALLBACK winProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
     case WM_RBUTTONUP:
     case WM_NCRBUTTONUP:
     case WM_CAPTURECHANGED:
+      if(g_stripOrderDrag.hwnd==hwnd)finishStripOrderDrag(hwnd,0,0,true);
       if(g_eqDrag.hwnd==hwnd)finishEQDrag(false);
       endILP2Drag(hwnd);
       return 0;
     case WM_LBUTTONUP:
+      if(g_stripOrderDrag.hwnd==hwnd){finishStripOrderDrag(hwnd,(short)LOWORD(lp),(short)HIWORD(lp),false);return 0;}
       if(g_eqDrag.hwnd==hwnd){finishEQDrag();return 0;}
       break;
     case WM_LBUTTONDOWN:{
@@ -6644,6 +6736,7 @@ static LRESULT CALLBACK winProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
       const int px=(short)LOWORD(lp),py=(short)HIWORD(lp);
       if(PluginEdit::active(panel)&&py>=(int)std::lround(755*b.bottom/768.0)){PluginEdit::editor(panel);return 0;}
       if(routeMenuClick(panel,px,py,(int)b.right,(int)b.bottom))return 0;
+      if(startStripOrderDrag(hwnd,panel,px,py))return 0;
       if(unitFocused(panel)){if(!PluginEdit::active(panel))beginStripBody(hwnd,panel,px,py,true);return 0;}
       if(panel>=0&&panel<2&&b.right>0&&px>=0&&px<b.right){
         int strip=0;while(strip<7&&px>=(strip+1)*b.right/8)++strip;
@@ -6922,7 +7015,7 @@ static bool valid(const Binding& b){
   if(b.kind==BCR)return CRRemote::ready()&&b.track==CRRemote::cached.track&&b.fx==CRRemote::cached.fx&&b.hasFXGuid&&!std::memcmp(&b.fxGuid,&CRRemote::cached.guid,sizeof(GUID))&&b.param>=0&&b.param<apiFXNumParams(b.track,b.fx);
  if(b.kind==BNone||!routeValid(b.track)||selected()!=b.track||b.trackGuid.empty()||focusGuid(b.track)!=b.trackGuid)return false;
  if(b.kind==BFX||b.kind==BInsert||b.kind==BModule){
-  if(!b.hasFXGuid||!apiFXGUID||!apiFXCount||b.fx<0||b.fx>=apiFXCount(b.track))return false;
+  if(!b.hasFXGuid||!apiFXGUID||!apiFXCount||b.fx<0)return false;
   const GUID* g=apiFXGUID(b.track,b.fx);if(!g||std::memcmp(g,&b.fxGuid,sizeof(GUID)))return false;
   if(b.kind==BFX&&(!apiFXNumParams||b.param<0||b.param>=apiFXNumParams(b.track,b.fx)))return false;
   if(b.kind==BInsert&&insertFX(b.track,b.logical)!=b.fx)return false;
@@ -9336,6 +9429,7 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
   apiEnumFX=(decltype(apiEnumFX))load("EnumInstalledFX");
   apiFXAdd=(decltype(apiFXAdd))load("TrackFX_AddByName");
   apiFXDelete=(decltype(apiFXDelete))load("TrackFX_Delete");
+  apiFXCopy=(decltype(apiFXCopy))load("TrackFX_CopyToTrack");
   apiFXNamedConfig=(TrackFX_GetNamedConfigParm_t)load("TrackFX_GetNamedConfigParm");
   apiResourcePath=(decltype(apiResourcePath))load("GetResourcePath");
   stripGetIdent=(decltype(stripGetIdent))load("TrackFX_GetParamIdent");

@@ -4,7 +4,7 @@ static bool (*stripGetIdent)(MediaTrack*,int,int,char*,int)=nullptr;
 static int (*stripFromIdent)(MediaTrack*,int,const char*)=nullptr;
 static void (*stripConsole)(const char*)=nullptr;
 static void routeNotice(const char*);
-struct StripCache {int state=-1;ReaProject* project=nullptr;std::array<int,5> fx{{-1,-1,-1,-1,-1}},model{{-1,-1,-1,-1,-1}};int legacy=-1;};
+struct StripCache {int state=-1;ReaProject* project=nullptr;std::array<int,5> fx{{-1,-1,-1,-1,-1}},model{{-1,-1,-1,-1,-1}};int legacy=-1,container=-1;std::array<int,6> order{{0,1,5,2,3,4}};};
 static std::map<MediaTrack*,StripCache> g_stripCache;
 static void reloadStripMaps(bool notify){
   try{
@@ -46,16 +46,47 @@ static StripCache stripResolved(MediaTrack* tr){
   int state=apiProjectChangeCount?apiProjectChangeCount(nullptr):-1;auto project=wheelProject();
   auto it=g_stripCache.find(tr);
   if(state>=0&&it!=g_stripCache.end()&&it->second.state==state&&it->second.project==project)return it->second;
-  StripCache c;c.state=state;c.project=project;c.legacy=channelStripFX(tr);
+  StripCache c;c.state=state;c.project=project;c.legacy=channelStripFX(tr);c.container=stripContainer(tr);
   if(c.legacy<0&&apiFXCount&&!g_stripModels.empty()){
     std::array<std::string,5> saved;std::array<int,5> hits{};
     for(int m=0;m<5;++m)saved[m]=stripSaved(tr,m);
-    for(int fx=0,n=apiFXCount(tr);fx<n;++fx){int i=stripModelIndex(tr,fx);if(i<0)continue;int m=g_stripModels[i].role;
+    std::vector<int> candidates;
+    if(c.container>=0)candidates=stripChildren(tr,c.container);
+    else for(int i=0,n=apiFXCount(tr);i<n;++i)candidates.push_back(i);
+    for(int fx:candidates){int i=stripModelIndex(tr,fx);if(i<0)continue;int m=g_stripModels[i].role;
       if(!saved[m].empty()&&saved[m]!=stripGuid(tr,fx))continue;
       ++hits[m];c.fx[m]=fx;c.model[m]=i;}
     for(int m=0;m<5;++m)if(hits[m]!=1)c.fx[m]=c.model[m]=-1;
   }
+  if(c.container>=0){
+    char saved[64]{};
+    if(apiTrackString&&apiTrackString(tr,"P_EXT:ReaNuage_StripOrder",saved,false)&&std::strlen(saved)==6){
+      unsigned mask=0;std::array<int,6> v{};
+      for(int i=0;i<6;++i){v[i]=saved[i]-'0';if(v[i]>=0&&v[i]<6)mask|=1u<<v[i];}
+      if(mask==63)c.order=v;
+    }
+    // Physical order is authoritative for populated roles. Empty roles retain
+    // their saved slots, so deleting and re-adding does not reset the layout.
+    std::vector<int> actual;unsigned present=0;
+    for(int fx:stripChildren(tr,c.container)){
+      int role=-1;
+      if(channelEQCandidate(tr,fx)&&channelEQSignature(tr,fx)&&!channelPreSignature(tr,fx))role=5;
+      else for(int i=0;i<5;++i)if(c.fx[i]==fx)role=i;
+      if(role>=0&&!(present&(1u<<role))){actual.push_back(role);present|=1u<<role;}
+    }
+    size_t j=0;for(int& role:c.order)if(present&(1u<<role))role=actual[j++];
+  }
   if(g_stripCache.size()>256)g_stripCache.clear();g_stripCache[tr]=c;return c;
+}
+static std::array<int,6> stripOrder(MediaTrack* tr){return stripResolved(tr).order;}
+static bool stripSaveOrder(MediaTrack* tr,const std::array<int,6>& order){
+  std::string v;for(int role:order)v+=char('0'+role);
+  return apiTrackString&&apiTrackString(tr,"P_EXT:ReaNuage_StripOrder",v.data(),true);
+}
+static int stripRoleFX(MediaTrack* tr,int role){
+  if(role==5)return channelEQFX(tr);
+  if(role<0||role>=5)return -1;
+  auto c=stripResolved(tr);return c.fx[role]>=0?c.fx[role]:c.legacy;
 }
 static const StripXML::Model* stripModel(MediaTrack* tr,int role){
   if(role<0||role>=5)return nullptr;int i=stripResolved(tr).model[role];
