@@ -219,9 +219,15 @@ local function eqgraph(t,f,p,gw,gh)
  for i,n in ipairs(bandnames) do local h=hzval(val(t,f,p,n..' Frequency',hznorm(({100,500,2000,10000})[i])));local g=48*val(t,f,p,n..' Gain',.5)-24;local q=.1+9.9*val(t,f,p,n..' Q',.3)^(1/.45);local on=val(t,f,p,n..' Enabled',0)>.5;local ty=math.floor(val(t,f,p,n..' Type',0)*2+.5);local typ=ty==0 and 0 or (ty==1 and (i==1 and 1 or 2) or (i==1 and 3 or 4));nodes[i]={X(h),Y(typ>=3 and 0 or g),on,typ};if eq and on then cs[#cs+1]=coeff(h,g,q,typ,sr) end end
  r.ImGui_DrawList_AddRectFilled(dl,x,y,x+gw,y+gh,C.dark)
  for _,h in ipairs({20,50,100,200,500,1000,2000,5000,10000,20000}) do local xx=X(h);r.ImGui_DrawList_AddLine(dl,xx,top,xx,bottom,C.border,.6);r.ImGui_DrawList_AddText(dl,math.min(xx,right-25),bottom+2,C.text,h>=1000 and (h/1000)..'k' or tostring(h)) end
- for g=-24,24,6 do local yy=Y(g);r.ImGui_DrawList_AddLine(dl,left,yy,right,yy,g==0 and C.eq or C.border,.6);r.ImGui_DrawList_AddText(dl,x+2,yy-6,C.text,tostring(g)) end
- local px,py;local zero=Y(0);local steps=math.min(400,math.floor(W));for j=0,steps do local h=20*1000^(j/steps);local g=0;for _,b in ipairs(cs) do g=g+response(b,h,sr) end;local xx,yy=X(h),Y(g);if px then r.ImGui_DrawList_AddLine(dl,xx,zero,xx,yy,0x376f2b88,2);r.ImGui_DrawList_AddLine(dl,px,py,xx,yy,eq and 0x71aa50ff or C.border,1.5) end;px,py=xx,yy end
- for i,n in ipairs(nodes) do local col=n[3] and eq and 0xa0ca86ff or C.border;r.ImGui_DrawList_AddCircleFilled(dl,n[1],n[2],4,col);r.ImGui_DrawList_AddText(dl,n[1]-3,n[2]-17,C.text,tostring(i)) end
+ for g=-24,24,6 do local yy=Y(g);r.ImGui_DrawList_AddLine(dl,left,yy,right,yy,g==0 and blend(C.dark,C.eq,.35) or C.border,.6);r.ImGui_DrawList_AddText(dl,x+2,yy-6,C.text,tostring(g)) end
+ -- Match the Surface renderer: theme EQ tint, 25% white stroke,
+ -- and a 34% accent fill against the graph background.
+ local active=eq or #cs>0
+ local curveInk=active and blend(C.eq,0xf0f0f0ff,.25) or C.border
+ local curveFill=active and blend(C.dark,C.eq,.34) or C.dark
+ local nodeInk=blend(C.eq,0xf0f0f0ff,.50)
+ local px,py;local zero=Y(0);local steps=math.min(400,math.floor(W));for j=0,steps do local h=20*1000^(j/steps);local g=0;for _,b in ipairs(cs) do g=g+response(b,h,sr) end;local xx,yy=X(h),Y(g);if px then r.ImGui_DrawList_AddLine(dl,xx,zero,xx,yy,curveFill,2);r.ImGui_DrawList_AddLine(dl,px,py,xx,yy,curveInk,1.5) end;px,py=xx,yy end
+ for i,n in ipairs(nodes) do local col=n[3] and eq and nodeInk or C.border;r.ImGui_DrawList_AddCircleFilled(dl,n[1],n[2],4,col);r.ImGui_DrawList_AddText(dl,n[1]-3,n[2]-17,C.text,tostring(i)) end
  r.ImGui_InvisibleButton(ctx,'eqgraph',gw,gh);local mx,my=r.ImGui_GetMousePos(ctx);local near,dist=nil,15;for i,n in ipairs(nodes) do local d=math.sqrt((mx-n[1])^2+(my-n[2])^2);if d<dist then near,dist=i,d end end
  local function write(n,v,finish) local id=p[n];if f and id~=nil then r.TrackFX_SetParamNormalized(t,f,id,clamp(v,0,1));if finish then r.TrackFX_EndParamEdit(t,f,id) end end end
  if f and r.ImGui_IsItemHovered(ctx) and near then local n=bandnames[near];if r.ImGui_IsMouseDoubleClicked(ctx,0) then write(n..' Enabled',nodes[near][3] and 0 or 1,true) end;local wheel=r.ImGui_GetMouseWheel(ctx);if wheel~=0 then write(n..' Q',val(t,f,p,n..' Q',.3)+wheel*.02,true) end end
@@ -500,7 +506,7 @@ end
 local function loop()
  if r.GetThemeColor then
   local function rgba(k,fallback)local native=r.GetThemeColor(k,0);if native<0 then return fallback end;local a,b,c=r.ColorFromNative(native);return (a<<24)|(b<<16)|(c<<8)|255 end
-  C.bg=rgba('col_main_bg2',C.bg);C.text=rgba('col_main_text2',C.text);C.panel=blend(C.bg,C.dark,.18)
+  C.bg=rgba('col_main_bg2',C.bg);C.text=rgba('col_main_text2',C.text);C.eq=rgba('col_env15',C.eq);C.dark=blend(C.bg,0x000000ff,.62);C.border=blend(C.bg,C.text,.28);C.panel=blend(C.bg,C.dark,.18)
   rackBG=blend(C.bg,C.dark,.30);slotBG=blend(C.bg,C.dark,.15)
  end
  r.ImGui_SetNextWindowSize(ctx,205,780,r.ImGui_Cond_FirstUseEver());if dockRequest~=nil and r.ImGui_SetNextWindowDockID then r.ImGui_SetNextWindowDockID(ctx,dockRequest);dockRequest=nil end
