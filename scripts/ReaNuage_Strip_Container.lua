@@ -24,13 +24,25 @@ function M.reload()
   if not file then return false end
   local xml=file:read('*a');file:close();local out={}
   for tag,body in xml:gmatch('<Module%s+([^>]+)>(.-)</Module>') do
-    local m=attrs(tag);m.role=roles[m.role];m.params={};m.controls={}
+    local m=attrs(tag);m.role=roles[m.role];m.params={};m.controls={};m.layout={rows=0,knobs={},switches={}}
     if m.role~=nil and m.identitySuffix and m.originalName then
       local pblock=body:match('<Parameters>(.-)</Parameters>') or ''
       for p in pblock:gmatch('<Parameter%s+([^>]+)') do local a=attrs(p);if a.id then m.params[a.id]=a end end
       local controls=body:match('<ChannelSettings[^>]*>(.-)</ChannelSettings>') or ''
-      for p in controls:gmatch('<Knob%s+([^>]+)') do local a=attrs(p);if m.params[a.param] then m.controls[#m.controls+1]=m.params[a.param] end end
-      for p in controls:gmatch('<Switch%s+([^>]+)') do local a=attrs(p);if m.params[a.param] then m.controls[#m.controls+1]=m.params[a.param] end end
+      for p in controls:gmatch('<Knob%s+([^>]+)') do
+        local a=attrs(p);local row,col=tonumber(a.row),tonumber(a.column)
+        if m.params[a.param] and row and col and row>=1 and row<=32 and (col==1 or col==2) then
+          m.controls[#m.controls+1]=m.params[a.param]
+          m.layout.rows=math.max(m.layout.rows,row);m.layout.knobs[row]=m.layout.knobs[row] or {};m.layout.knobs[row][col]=a.param
+        end
+      end
+      for p in controls:gmatch('<Switch%s+([^>]+)') do
+        local a=attrs(p)
+        if m.params[a.param] and m.params[a.anchor] then
+          m.controls[#m.controls+1]=m.params[a.param]
+          local sw=m.layout.switches[a.anchor] or {};sw[#sw+1]=a.param;m.layout.switches[a.anchor]=sw
+        end
+      end
       m.meter=attrs(body:match('<Meter%s+([^>]+)') or '')
       out[#out+1]=m
     end
@@ -38,6 +50,47 @@ function M.reload()
   if #out==0 then return false end;models=out;return true
 end
 M.reload()
+local function clamp(x)return math.max(0,math.min(1,x)) end
+function M.displayPosition(n,p)
+  n=clamp(n);local curve=p and p.curve
+  local step=tonumber(p and p.step) or .005
+  if curve=='amplitude_db' or curve=='inverse_db' then
+    local bottom=10^(((tonumber(p.floor) or -80)-(curve=='amplitude_db' and 20*math.log(2,10) or 0))/20)
+    if n<bottom then return 0 end
+    return clamp((step+20*math.log(n/bottom,10))/(-20*math.log(bottom,10)+step))
+  elseif curve=='logarithmic' then
+    local k=tonumber(p.range)/tonumber(p.offset);return clamp(math.log(1+n*k)/math.log(1+k))
+  elseif curve=='ratio' then
+    local k,maximum=tonumber(p.range),tonumber(p.finiteMax);if n>maximum*(1+1e-9) then return 1 end
+    return clamp(math.log(1+n*k)/math.log(1+k*maximum)/(1+step))
+  end
+  return n
+end
+function M.nativePosition(x,p)
+  x=clamp(x);local curve=p and p.curve
+  local step=tonumber(p and p.step) or .005
+  if curve=='amplitude_db' or curve=='inverse_db' then
+    local bottom=10^(((tonumber(p.floor) or -80)-(curve=='amplitude_db' and 20*math.log(2,10) or 0))/20)
+    local pos=x*(-20*math.log(bottom,10)+step)
+    if pos<step*.5 then return 0 end
+    return clamp(bottom*10^(math.max(0,pos-step)/20))
+  elseif curve=='logarithmic' then
+    local k=tonumber(p.range)/tonumber(p.offset);return clamp(((1+k)^x-1)/k)
+  elseif curve=='ratio' then
+    local k,maximum=tonumber(p.range),tonumber(p.finiteMax);local y=x*(1+step)
+    if y>1+step*.5 then return 1 end
+    return math.max(0,math.min(maximum,((1+k*maximum)^math.min(1,y)-1)/k))
+  end
+  return x
+end
+function M.mappedParam(t,f,p)
+  if not f or not p or not r.TrackFX_GetParamFromIdent then return nil end
+  local id=r.TrackFX_GetParamFromIdent(t,f,p.id)
+  if not id or id<0 then return nil end
+  local _,name=r.TrackFX_GetParamName(t,f,id)
+  if name~=p.name then return nil end
+  return id
+end
 function M.models(role)local out={} for _,m in ipairs(models) do if m.role==role then out[#out+1]=m end end return out end
 local function param(t,f,name)
   for p=0,r.TrackFX_GetNumParams(t,f)-1 do local _,n=r.TrackFX_GetParamName(t,f,p);if n==name then return p end end
