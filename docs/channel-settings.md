@@ -22,3 +22,12 @@ Windows CI builds the DLL and validates C++ XML; interactive ReaImGui,
 drag/drop, automation and routing must still be verified in REAPER.
 
 CI additionally syntax-checks all packaged Lua scripts and tests the shared XML layout and curve transforms using Lua 5.4. Module GR stays above the knob grid, matching Channel Focus. Runtime host behavior remains unverified.
+
+## Inspector E launcher
+The channel-header E button registers and invokes the packaged Channel
+Settings v0.15 ReaScript, never TrackFX_Show. A running instance receives
+a nonpersistent focus request instead of being invoked again. If the
+script is missing, the Inspector reports the missing file; it does not
+fall back to opening any plug-in. Individual insert/module edit buttons
+remain unchanged. Verify first launch, repeated E, close/reopen and
+selection following in REAPER.

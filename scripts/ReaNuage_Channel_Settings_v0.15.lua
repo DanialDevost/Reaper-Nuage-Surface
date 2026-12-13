@@ -595,6 +595,10 @@ local function channel(t,w,h)
 end
 local function loop()
  refreshTheme()
+ if r.GetExtState('ReaNuage_Channel_Settings','FocusRequest')=='1' then
+  r.DeleteExtState('ReaNuage_Channel_Settings','FocusRequest',false)
+  if r.ImGui_SetNextWindowFocus then r.ImGui_SetNextWindowFocus(ctx) end
+ end
  local t=r.GetSelectedTrack2(0,0,true);local title='Channel Settings : '..(t and name(t) or 'No channel')..'###NuageChannelSettings'
  r.ImGui_SetNextWindowSize(ctx,WINDOW_W,WINDOW_H,r.ImGui_Cond_Always());r.ImGui_PushStyleColor(ctx,r.ImGui_Col_WindowBg(),C.bg);r.ImGui_PushStyleColor(ctx,r.ImGui_Col_ChildBg(),C.panel);r.ImGui_PushStyleColor(ctx,r.ImGui_Col_Border(),C.border);r.ImGui_PushStyleColor(ctx,r.ImGui_Col_FrameBg(),C.dark);r.ImGui_PushStyleColor(ctx,r.ImGui_Col_Text(),C.text)
  r.ImGui_PushStyleColor(ctx,r.ImGui_Col_Header(),rackBG)

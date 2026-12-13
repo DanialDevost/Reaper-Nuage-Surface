@@ -450,14 +450,30 @@ local function containerStrip(t)
   if not ok then r.MB(msg or 'Strip operation failed.','Nuage Inspector',0) end
  end
 end
+-- The Inspector E button is a channel editor launcher, never an FX editor.
+-- Keep the action ID, not an assumed RS command or a plug-in index.
+local channelSettingsCommand
+local function openChannelSettings()
+ if not channelSettingsCommand then
+  local path=scriptdir..'ReaNuage_Channel_Settings_v0.15.lua'
+  local file=io.open(path,'rb')
+  if not file then r.MB('Channel Settings script not found beside Inspector.','Nuage Inspector',0);return end
+  file:close()
+  local cmd=r.AddRemoveReaScript(true,0,path,true)
+  if not cmd or cmd<=0 then r.MB('Could not register Channel Settings.','Nuage Inspector',0);return end
+  channelSettingsCommand=cmd
+ end
+ -- Session-local focus request; the running editor consumes it on its UI tick.
+ r.SetExtState('ReaNuage_Channel_Settings','FocusRequest','1',false)
+ if r.GetToggleCommandStateEx(0,channelSettingsCommand)~=1 then
+  r.Main_OnCommand(channelSettingsCommand,0)
+ end
+end
 local function inspector(t)
  local w=width();local f=eqfx(t);local p=parameters(t,f);local pf=prefx(t);local pp=parameters(t,pf)
  local tc=r.GetTrackColor(t);local col=C.empty;if tc~=0 then local a,b,c=r.ColorFromNative(tc);col=(a<<24)|(b<<16)|(c<<8)|255 end
- if colorbutton(name(t)..'   e',w,26,col) then
-  -- Register the packaged script once; use its real action command ID.
-  local cmd=r.AddRemoveReaScript(true,0,scriptdir..'ReaNuage_Channel_Settings_v0.15.lua',true)
-  if cmd and cmd>0 then r.Main_OnCommand(cmd,0) else r.MB('Channel Settings script not found beside Inspector.','Nuage Inspector',0) end
- end
+ if colorbutton(name(t)..'   E',w,26,col) then openChannelSettings() end
+ if r.ImGui_IsItemHovered(ctx) then r.ImGui_SetTooltip(ctx,'Open Channel Settings') end
  local bw=math.max(20,(w-12)/4)
  toggle(t,'B_MUTE','M',bw,0xd6b34aff);same();toggle(t,'I_SOLO','S',bw,0xc54d4dff);same()
  local mode=get(t,'I_AUTOMODE');if colorbutton('R',bw,24,mode>0 and 0x4a9658ff or C.empty) then set(t,'I_AUTOMODE',mode>0 and 0 or 1) end;same();if colorbutton('W',bw,24,mode>=2 and 0xb74b4bff or C.empty) then set(t,'I_AUTOMODE',mode>=2 and 1 or 3) end
