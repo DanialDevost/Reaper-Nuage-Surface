@@ -133,11 +133,11 @@ function M.move(t,from,to)
 end
 local function addChild(t,c,pos,name)
   local old=M.children(t,c);if not old then return nil end
+  local before={} for _,f in ipairs(old) do before[guid(t,f)]=true end
   local count=r.TrackFX_GetCount(t)
   local result=r.TrackFX_AddByName(t,name,false,-1000-address(t,c,pos))
   local new=M.children(t,c)
   if result<0 or r.TrackFX_GetCount(t)~=count or not new or #new~=#old+1 then return nil end
-  local before={} for _,f in ipairs(old) do before[guid(t,f)]=true end
   local f=new[pos+1];if not f or before[guid(t,f)] then return nil end
   return f
 end
@@ -198,10 +198,10 @@ function M.setup(t)
   if #items>0 and pre and pre>=items[1].fx then return false,'PRE must precede the strip' end
   return transaction(t,'ReaNuage create channel strip container',function()
     local pos=#items>0 and items[1].fx or (pre and pre+1 or 0)
-    if not pre and #items==0 then
-      local f=r.TrackFX_AddByName(t,'VST3: Channel Pre (Independent Audio Tools)',false,-1000)
-      if f~=0 or not M.isPre(t,f) then return false,'Channel Pre VST3 missing' end
-      pos=1
+    if not pre then
+      local f=r.TrackFX_AddByName(t,'VST3: Channel Pre (Independent Audio Tools)',false,-1000-pos)
+      if f~=pos or not M.isPre(t,f) then return false,'Channel Pre VST3 missing' end
+      pos=pos+1
     end
     local c=r.TrackFX_AddByName(t,'Container',false,-1000-pos)
     if c~=pos or tonumber(config(t,c,'container_count'))~=0 or not r.TrackFX_SetNamedConfigParm(t,c,'renamed_name',M.name) then return false,'Container creation failed' end

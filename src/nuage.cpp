@@ -3396,6 +3396,7 @@ static double meterGR(MediaTrack* tr,int role){
     ++g_meterPerf.grIdleSkips;return b.db;
   }
   b.sampled=now;b.bypass=apiFXGetEnabled&&!apiFXGetEnabled(tr,b.fx);
+  if((b.fx&0x2000000)&&apiFXGetEnabled){const int container=stripResolved(tr).container;if(container>=0&&!apiFXGetEnabled(tr,container))b.bypass=true;}
   if(b.source==GRLegacy&&b.enable>=0&&apiFXNormalized)b.bypass|=apiFXNormalized(tr,b.fx,b.enable)<.5;
   if(b.bypass){b.db=0.;++g_meterPerf.grIdleSkips;return b.db;}
   double db=-1.;++g_meterPerf.grQueries;
@@ -6095,9 +6096,11 @@ static void paintChannelMiniGraphs(HDC dc,MediaTrack* tr,int panel,int x,int y,i
     if(k==2)paintChannelPanView(dc,tr,panel,left+5,gy,cw-10,gh,false,ink);
     else if(k==1)paintNuageEQGraph(dc,tr,eq,left+6,gy,cw-12,gh);
     else{
-      const int cellW=(cw-12)/5;
-      for(int m=0;m<5;++m){
-        const int bx=left+6+m*cellW;const bool on=stripOn(tr,stripModuleFX(tr,m),m);
+      const int cellW=(cw-12)/6;const auto order=stripOrder(tr);
+      for(int j=0;j<6;++j){
+        const int m=order[j],bx=left+6+j*cellW;
+        if(m==5){rect(dc,bx+1,gy,cellW-2,gh,bg);label(dc,"EQ",bx+1,gy,cellW-2,std::max(10,gh/3),font,nuageEQGlobalOn(tr,eq)?rackTint(TintEQ):ink,true,true);continue;}
+        const bool on=stripOn(tr,stripModuleFX(tr,m),m);
         rect(dc,bx+1,gy,cellW-2,gh,bg);
         label(dc,stripSpecs[m].title,bx+1,gy,cellW-2,std::max(10,gh/3),font,on?rackStripColor(m):ink,true,true);
         if(meterGR(tr,m)>=0&&gh>16){
