@@ -1,0 +1,30 @@
+desc:ReaNuage Trim
+// One linked trim across every audio channel presented to this instance.
+slider1:0<-24,24,0.1>Pre Gain (dB)
+
+@init
+gain = target = 10 ^ (slider1 / 20);
+left = 0;
+
+@slider
+target = 10 ^ (slider1 / 20);
+left = max(1, floor(srate * 0.005));
+step = (target - gain) / left;
+
+@sample
+left > 0 ? (
+  gain += step;
+  left -= 1;
+  left == 0 ? gain = target;
+);
+gain != 1 ? (
+  spl0 *= gain;
+  spl1 *= gain;
+  num_ch > 2 ? (
+    ch = 2;
+    loop(num_ch - 2,
+      spl(ch) = spl(ch) * gain;
+      ch += 1;
+    );
+  );
+);
