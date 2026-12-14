@@ -7951,6 +7951,19 @@ static void add(int x,int y,int w,int h,std::string n,std::string v="",int a=0,b
 static void bottom(int i,const std::string& n,const std::string& v,int a=0,bool on=false,COLORREF c=RGB(47,119,191)){add(3+i*99,400,97,77,n,v,a,on,c);}
 static void tab(int i,const char* name){add(9+i*112,47,108,28,name,"",200+i,sub==i);}
 static MediaTrack* selected(){return channelSettingsSelection();}
+static const char* trackModeName(int mode){
+  static const char* names[]={"Trim / Read","Read","Touch","Write","Auto-Latch","Latch Preview"};
+  return mode>=0&&mode<6?names[mode]:"Unknown";
+}
+static void trackModeMenu(){
+  MediaTrack* tr=selected();if(!routeValid(tr)||!apiGetVal||!apiSetAutoMode)return;
+  SelectionIdentity identity;identity.set(tr);
+  HMENU menu=CreatePopupMenu();if(!menu)return;
+  const int mode=(int)apiGetVal(tr,"I_AUTOMODE");
+  for(int i=0;i<6;++i)AppendMenuA(menu,MF_STRING|(mode==i?MF_CHECKED:0),i+1,trackModeName(i));
+  POINT pt{};GetCursorPos(&pt);int choice=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY,pt.x,pt.y,0,window,nullptr);DestroyMenu(menu);
+  if(choice>=1&&choice<=6&&identity.get()==selected())qAuto(tr,choice-1);
+}
 static void card(int i,const std::string& n,const std::string& v,int a=0,bool on=false,COLORREF c=RGB(47,119,191)){
  add(12+(i%4)*195,140+(i/4)*126,190,118,n,v,a,on,c);bottom(i,n,v,a,on,c);
 }
@@ -8283,7 +8296,7 @@ static void model(){
   }else add(12,90,776,300,"ADR","Not yet implemented");
  }else if(page==0){
   const char* tabs[]={"MAIN","EQ","DYN","SENDS","CUES","PAN","INSERT","PRE"};
-  add(5,39,163,32,tr?trackName(tr,0):"No channel","",0,false,tr?channelTextColor(tr):rgb(55,55,55));
+  add(5,39,163,32,tr?trackName(tr,0):"No channel",tr&&apiGetVal?std::to_string((int)apiGetVal(tr,"IP_TRACKNUMBER")):"",0,false,tr?channelTextColor(tr):rgb(55,55,55));
   for(int i=0;i<8;++i)add(171+i*78,39,76,32,tabs[i],"",200+i,sub==i);
   add(5,75,62,32,"REAPER","",tr?43:0,g_channelSettings);
   if(tr&&(sub==1||sub==2||sub==5)){
@@ -8299,7 +8312,8 @@ static void model(){
   if(tr&&sub==0){
    const int fx=channelPreFX(tr);
    add(12,115,330,30,"IN");add(350,115,340,30,"OUT");
-   add(12,149,330,43,"Input Routing",nuageInputRoute(tr),0,false,rackTint(TintInput));
+   add(12,149,330,22,"IN: "+nuageInputRoute(tr),"",0,false,rackTint(TintInput));
+    add(12,173,330,20,std::string("Automation: ")+trackModeName(apiGetVal?(int)apiGetVal(tr,"I_AUTOMODE"):-1)+"    v","",apiSetAutoMode?29302:0);
    const int ids[]={0,1,4,5};
    for(int i=0;i<4;++i){
     int k=ids[i];const auto& spec=preSpecs[k];Param p=preRead(tr,fx,k);
@@ -8611,6 +8625,7 @@ static void invoke(int a){
  if(a==SoftKeys::Settings&&SoftKeys::group()>=0)SoftKeys::open(SoftKeys::group(),SoftKeys::bank(),0);
  else if(SoftKeys::activePage()&&SoftKeys::pad(a)){if(selectionCtrl())SoftKeys::open(SoftKeys::group(),SoftKeys::bank(),a-SoftKeys::Base);else SoftKeys::run(a);}
  else if(crAction(a))crInvoke(a);
+ else if(page==0&&sub==0&&a==29302&&pressedTrack==focusGuid(selected()))trackModeMenu();
  else if(page==2&&a==29300)AutomationPanel::operationsMenu(window);
  else if(page==2&&a==29301)AutomationPanel::show();
  else if(page==2&&a>=AutomationBase&&a<AutomationBase+AutomationPanel::count)AutomationPanel::execute(a-AutomationBase);
@@ -8796,8 +8811,7 @@ static void paint(HDC dc,int w,int h){
  rect(dc,0,0,800,480,rgb(0,0,0));rect(dc,5,36,790,358,rgb(91,91,91));line(dc,5,36,795,36,rgb(149,149,149));rect(dc,3,397,794,83,rgb(46,47,46));line(dc,4,397,796,397,rgb(160,160,160),2);
  paintGraphs(dc);paintMarkerOverview(dc);
  if(page==10&&sub==1){rect(dc,5,77,790,403,rgb(47,49,51));rect(dc,205,79,390,397,rgb(88,90,92));rect(dc,211,83,378,23,rgb(22,24,26));line(dc,218,247,582,247,rgb(27,29,30),2);}
- const auto autoPal=page==2?AutomationPanel::palette():AutomationPanel::AutoPalette{};
- if(page==2){
+  if(page==2){
     rect(dc,5,36,790,442,rgb(91,91,91));rect(dc,5,36,790,25,rgb(5,5,5));
     for(int i=0;i<6;++i){int x=6+i*132;rect(dc,x,97,128,378,rgb(91,91,91));nuageFrame(dc,x,97,128,378,rgb(14,14,14));}
   }else{
@@ -8820,8 +8834,7 @@ static void paint(HDC dc,int w,int h){
     continue;
    }
    if(page==2&&c.y>=37){
-      const auto& p=autoPal;
-      if((c.y==37&&!c.action)||c.y==98){label(dc,c.name,c.x+3,c.y,c.w-6,c.h,13,rgb(228,228,228),c.y==98,true);continue;}
+            if((c.y==37&&!c.action)||c.y==98){label(dc,c.name,c.x+3,c.y,c.w-6,c.h,13,rgb(228,228,228),c.y==98,true);continue;}
       masterKey(dc,c,c.action!=0,false);continue;
     }
    if(page==1&&!overviewTracks&&c.y>=82&&c.y<398&&c.w==96&&c.h==75){
@@ -8845,7 +8858,13 @@ static void paint(HDC dc,int w,int h){
    }
    continue;
   }
-  if(c.y<35){masterKey(dc,c,c.action!=0,true);continue;}
+  if(page==0&&c.x==5&&c.y==39){
+     rect(dc,c.x,c.y,c.w,c.h,rgb(5,5,5));
+     if(!c.value.empty()){rect(dc,c.x,c.y,54,c.h,c.color);label(dc,c.value,c.x+2,c.y,50,c.h,17,contrastInk(c.color),true,true);}
+     label(dc,c.name,c.x+57,c.y,c.w-60,c.h,13,rgb(240,240,240),false,true);continue;
+   }
+   if(page==0&&c.action==29302){rect(dc,c.x,c.y,c.w,c.h,rgb(14,14,14));label(dc,c.name,c.x+5,c.y,c.w-10,c.h,12,rgb(230,230,230),false,true);continue;}
+   if(c.y<35){masterKey(dc,c,c.action!=0,true);continue;}
    if(c.y<110&&c.action&&c.value.empty()){masterKey(dc,c,true,true);continue;}
    if(c.y>=110&&c.y<397&&c.action&&c.value.empty()&&!pickerAction(c.action)){
      const auto it=bindings.find(c.action);
