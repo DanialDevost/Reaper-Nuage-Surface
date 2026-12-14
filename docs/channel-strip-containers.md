@@ -37,3 +37,17 @@ Auto Makeup and Filter Preview switches, including after module replacement.
 
 ## Compact inline Strip rack
 Expanded inline module bodies show only supported live GR and up to the first four ChannelSettings Knob entries in row-major order, arranged in a fixed 2x2 grid. Missing controls remain blank; shorter modules are not padded with invented controls. No anchored switches or extra encoder-mapped controls are drawn. Header bypass/type controls, hardware mapping, Channel Focus and Channel Settings are unchanged. Legacy combined modules retain their first four existing knob bindings.
+
+## Native panner fallback
+When ReaSurroundPan is absent, PAN page 1 uses REAPER's current native
+mode: balance, stereo pan/width, or dual pan left/right. Inline Alt
+selects the second available control; Focus and Master PAN expose the
+same controls independently. Encoder push resets center, width +100%,
+or dual left/right to their default extremes. Other surround-only
+pages remain unavailable. Flip uses the same native binding and mode
+validation; feedback uses GetTrackUIPan. SetTrackUIPan/SetTrackUIWidth
+are loaded dynamically; writes are native UI operations, with ganging
+suppressed and explicit Q-Link for matching native semantic controls.
+No changes to track pan mode or ReaSurroundPan behavior. Dual-pan UI API
+semantics, automation touch/write, and mixed-mode Q-Link need live tests.
+Master surround graph drag remains surround-only; use native PAN cells.

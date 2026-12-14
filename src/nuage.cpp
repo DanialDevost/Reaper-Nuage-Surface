@@ -497,6 +497,9 @@ static GetTrackStateChunk_t apiGetTrackStateChunk{};
 static GetTrackUIPeak_t apiGetTrackUIPeak{};
 static GetMediaTrackInfo_Value_t apiGetVal{};
 static bool (*apiTrackUIVolPan)(MediaTrack*,double*,double*)=nullptr;
+static bool (*apiTrackUIPan)(MediaTrack*,double*,double*,int*)=nullptr;
+static double (*apiSetTrackUIPan)(MediaTrack*,double,bool,bool,int)=nullptr;
+static double (*apiSetTrackUIWidth)(MediaTrack*,double,bool,bool,int)=nullptr;
 static double surfaceVolume(MediaTrack* tr){
  if(!tr)return 1.;
  double vol=1.,pan=0.;
@@ -2607,7 +2610,82 @@ static std::vector<int> panLFEParams(MediaTrack* tr,int fx){
   for(int i=1;i<=n;++i){const std::string name="in "+std::to_string(i)+" LFE";const int v=exactPanParam(tr,fx,name.c_str());if(v>=0)p.push_back(v);}
   return p;
 }
+// The native stereo panner is not an FX and must never be represented by
+// an invented FX index or a surround parameter. Resolve current mode each
+// time so mixed banks and externally changed pan modes work automatically.
+enum NativePanControl {NativeNone=-1,NativeBalance,NativeCenter,NativeWidth,NativeLeft,NativeRight};
+struct NativePanState {int mode=-1;double first=0.,second=1.;};
+static NativePanState nativePanState(MediaTrack* tr){
+  NativePanState s;
+  if(!routeValid(tr)||!apiGetVal)return s;
+  s.mode=(int)apiGetVal(tr,"I_PANMODE");
+  s.first=apiGetVal(tr,s.mode==6?"D_DUALPANL":"D_PAN");
+  s.second=apiGetVal(tr,s.mode==6?"D_DUALPANR":"D_WIDTH");
+  int mode=s.mode;double a=s.first,b=s.second;
+  if(apiTrackUIPan&&apiTrackUIPan(tr,&a,&b,&mode)&&std::isfinite(a)&&std::isfinite(b)){
+    s.mode=mode;s.first=a;s.second=b;
+  }
+  if(s.mode!=0&&s.mode!=3&&s.mode!=5&&s.mode!=6)s.mode=3;
+  s.first=std::clamp(s.first,-1.,1.);s.second=std::clamp(s.second,-1.,1.);
+  return s;
+}
+static NativePanControl nativePanControl(MediaTrack* tr,int page,int layer){
+  if(page!=0||layer<0||layer>1||!routeValid(tr))return NativeNone;
+  const int mode=nativePanState(tr).mode;
+  if(mode==6)return layer?NativeRight:NativeLeft;
+  if(mode==5||mode==0)return layer?NativeWidth:NativeCenter;
+  return !layer&&mode==3?NativeBalance:NativeNone;
+}
+static int nativePanLayer(NativePanControl c){return c==NativeWidth||c==NativeRight?1:0;}
+static const char* nativePanTitle(NativePanControl c){
+  switch(c){case NativeBalance:return "BALANCE";case NativeCenter:return "L-R PAN";case NativeWidth:return "WIDTH";case NativeLeft:return "L PAN";case NativeRight:return "R PAN";default:return "";}
+}
+static double nativePanValue(MediaTrack* tr,NativePanControl c){
+  const auto s=nativePanState(tr);return nativePanLayer(c)?s.second:s.first;
+}
+static double nativePanDefault(NativePanControl c){return c==NativeWidth||c==NativeRight?1.:c==NativeLeft?-1.:0.;}
+static bool nativePanWritable(MediaTrack* tr,NativePanControl c){
+  return c!=NativeNone&&routeValid(tr)&&surroundPanFX(tr)<0&&nativePanControl(tr,0,nativePanLayer(c))==c&&
+    (nativePanLayer(c)?apiSetTrackUIWidth!=nullptr:apiSetTrackUIPan!=nullptr);
+}
+static Param nativePanRead(MediaTrack* tr,NativePanControl c){
+  if(c==NativeNone)return {"","--",0.};
+  const double v=nativePanValue(tr,c);char text[48]{};
+  if(c==NativeWidth)std::snprintf(text,sizeof(text),"%+.0f%%",100*v);
+  else if(std::abs(v)<.005)std::snprintf(text,sizeof(text),"C");
+  else std::snprintf(text,sizeof(text),"%s %.0f",v<0?"L":"R",std::abs(v)*100);
+  return {nativePanTitle(c),text,(v+1.)*.5};
+}
+static void nativePanWrite(MediaTrack* tr,NativePanControl c,double value,bool absolute=false){
+  if(!nativePanWritable(tr,c))return;
+  value=std::clamp(value,-1.,1.);
+  const double before=nativePanValue(tr,c);
+  struct Peer{MediaTrack* track;double before;};std::vector<Peer> peers;
+  if(qLinkActive(tr))for(auto* t:qStructuralTargets(tr)){
+    // Never gang native pan onto an immersive plug-in or a different
+    // semantic control (e.g. stereo width vs right-channel dual pan).
+    if(t!=tr&&nativePanWritable(t,c))peers.push_back({t,nativePanValue(t,c)});
+  }
+  auto write=[c](MediaTrack* t,double v){
+    auto fn=nativePanLayer(c)?apiSetTrackUIWidth:apiSetTrackUIPan;
+    if(fn)fn(t,std::clamp(v,-1.,1.),false,true,3);
+  };
+  write(tr,value);
+  for(const auto& p:peers)write(p.track,g_qAbs||absolute?value:p.before+value-before);
+  redrawNuageRacks();
+}
+static void resetNativePan(MediaTrack* tr,NativePanControl c){
+  if(!nativePanWritable(tr,c))return;
+  if(apiUndoBegin&&apiUndoEnd)apiUndoBegin(nullptr);
+  nativePanWrite(tr,c,nativePanDefault(c),true);
+  if(apiUndoBegin&&apiUndoEnd)apiUndoEnd(nullptr,"ReaNuage native pan reset",-1);
+}
 static void stepPanParameter(MediaTrack* tr,int fx,int page,int layer,int ticks){
+  if(fx<0){
+    const auto c=nativePanControl(tr,page,layer);
+    if(ticks&&nativePanWritable(tr,c))nativePanWrite(tr,c,nativePanValue(tr,c)+ticks*(isShiftHeld()?.002:.02));
+    return;
+  }
   if(!tr||fx<0||!ticks||!apiFXNormalized||!apiFXSetNormalized)return;
   if(page==1&&!layer){stepPanInput(tr,fx,ticks);return;}
   if(page==1&&layer){const int i=panOutputIndex(tr,fx);setPanConfig(tr,fx,true,std::clamp((i<0?0:i)+ticks,0,PanLayoutCount-1));return;}
@@ -2632,7 +2710,8 @@ static Param inlinePanParam(MediaTrack* track,int fx,int param,const char* title
 }
 static Param panRead(MediaTrack* tr,int fx,int page,int layer){
   const char* title=panSpecs[page][layer].title;
-  if(!tr||fx<0)return {title,"--",0};
+  if(!tr)return {title,"--",0};
+  if(fx<0)return nativePanRead(tr,nativePanControl(tr,page,layer));
   if(page==1&&!layer){int n=nuagePanInputCount(tr,fx);return {title,n>0?std::to_string(n):"--",n>0?n/128.:0.};}
   if(page==1&&layer){int i=panOutputIndex(tr,fx);const auto code=panOutputCode(tr,fx);return {title,i>=0?panLayouts[i].label:code.empty()?"--":"Custom "+code,i>=0?i/(double)(PanLayoutCount-1):0.};}
   if(page==3&&layer){const auto params=panLFEParams(tr,fx);if(params.empty())return {title,"--",0.};auto p=inlinePanParam(tr,fx,params.front(),title);if(params.size()>1){double sum=0;for(int k:params)sum+=apiFXNormalized(tr,fx,k);p.norm=sum/params.size();p.title="LFE ALL";}return p;}
@@ -4801,6 +4880,7 @@ static EncoderSwitch encoderSwitch(MediaTrack* tr,int panel,int strip){
   }
   if(g_panMode){
     const int fx=surroundPanFX(tr),p=inlinePanSwitchParam(tr,fx);
+    if(fx<0){const auto c=nativePanControl(tr,g_panPage,isAltHeld()?1:0);return {"RESET",nativePanWritable(tr,c),false};}
     if(g_panPage==1)return {isAltHeld()?"SELECT":"RESET",fx>=0&&apiFXSetConfig,isAltHeld()&&menu};
     if(g_panPage==8&&isAltHeld())return {"SHAPE",panShapeSteps(tr,fx)>1,false};
     return {"DEFEAT",p>=0,p>=0&&apiFXNormalized&&apiFXNormalized(tr,fx,p)>=.5};
@@ -4918,6 +4998,7 @@ static FocusCell focusCell(MediaTrack* tr,int unit,int index){
     const int page=f.page*4+index/2,layer=index%2;
     if(page>=9)return c;
     const auto& p=panSpecs[page][layer];c.kind=FocusPan;c.fx=surroundPanFX(tr);c.title=p.title;c.dir=p.direction;c.slot=page*2+layer;
+    if(c.fx<0){c.title=nativePanTitle(nativePanControl(tr,page,layer));c.dir=1;return c;}
     c.param=panParameter(tr,c.fx,page,layer);
     if(page==8&&layer)c.steps=panShapeSteps(tr,c.fx);
     if(page==0&&layer==0){c.toggle=exactPanParam(tr,c.fx,"pan defeat");c.button="DEFEAT";}
@@ -4963,6 +5044,7 @@ static EncoderSwitch focusSwitch(MediaTrack* tr,const FocusCell& c,int panel,int
     const int active=(int)std::lround(apiFXNormalized(tr,fx,p)*(steps-1));
     return {std::to_string(shape+1),true,shape==active};
   }
+  if(c.kind==FocusPan&&c.fx<0)return {"RESET",nativePanWritable(tr,nativePanControl(tr,c.slot/2,c.slot%2)),false};
   if(c.kind==FocusPan&&c.slot==2)return {"RESET",c.fx>=0&&apiFXSetConfig,false};
   if(c.kind==FocusPan&&c.slot==3)return {"SELECT",c.fx>=0&&apiFXSetConfig,menu};
   if(c.kind==FocusModule)return {c.fx<0||isShiftHeld()?"SELECT":"IN",true,c.fx>=0&&stripOn(tr,c.fx,c.slot)};
@@ -4992,7 +5074,8 @@ struct FlipBinding {
   int fx=-1,param=-1,slot=-1,steps=0,dir=1;
   bool pan=false,hasGuid=false;GUID guid{};
   std::string title;int minChoice=0,responseRole=-1;
-  bool valid()const{return track&&(param>=0||slot>=0);}
+  NativePanControl native=NativeNone;
+  bool valid()const{return track&&(param>=0||slot>=0||native!=NativeNone);}
 };
 static FlipBinding flipBinding(int unit,int strip){
   FlipBinding b;
@@ -5001,7 +5084,8 @@ static FlipBinding flipBinding(int unit,int strip){
   b.track=tr;
   if(unitFocused(unit)){
     const auto c=focusCell(tr,unit,strip);b.title=c.title;
-    if(c.kind==FocusFX||c.kind==FocusPan){b.fx=c.fx;b.param=c.param;b.steps=c.steps;b.dir=c.dir;b.minChoice=c.minChoice;if(c.rack==RackStrip)b.responseRole=c.slot;}
+    if(c.kind==FocusPan&&c.fx<0)b.native=nativePanControl(tr,c.slot/2,c.slot%2);
+    else if(c.kind==FocusFX||c.kind==FocusPan){b.fx=c.fx;b.param=c.param;b.steps=c.steps;b.dir=c.dir;b.minChoice=c.minChoice;if(c.rack==RackStrip)b.responseRole=c.slot;}
     else if(c.kind==FocusSend){b.slot=logicalRouteSlot(c.rack,c.slot);b.pan=c.pan;}
   }else if(g_stripMode){
     const auto& spec=stripSpecs[g_stripPage];const int k=isAltHeld()?1:0;
@@ -5019,7 +5103,9 @@ static FlipBinding flipBinding(int unit,int strip){
   }else if(g_panMode){
     const auto& spec=panSpecs[g_panPage][isAltHeld()?1:0];
     b.fx=surroundPanFX(tr);b.param=nuageInlinePanParam(tr,b.fx);b.dir=spec.direction;b.title=spec.title;
+    if(b.fx<0){b.native=nativePanControl(tr,g_panPage,isAltHeld()?1:0);b.title=nativePanTitle(b.native);b.dir=1;}
   }
+  if(b.native!=NativeNone&&!nativePanWritable(tr,b.native))b.native=NativeNone;
   if(b.slot>=0){
     const int send=nuageRouteSend(tr,b.slot);
     b.dest=nuageSendDest(tr,send);
@@ -5032,20 +5118,23 @@ static FlipBinding flipBinding(int unit,int strip){
   return b;
 }
 static bool sameFlipBinding(const FlipBinding& a,const FlipBinding& b){
-  return a.valid()&&b.valid()&&a.track==b.track&&a.dest==b.dest&&a.fx==b.fx&&a.param==b.param&&a.slot==b.slot&&a.pan==b.pan&&a.steps==b.steps&&a.minChoice==b.minChoice&&a.responseRole==b.responseRole&&a.dir==b.dir&&a.title==b.title&&a.hasGuid==b.hasGuid&&(!a.hasGuid||std::memcmp(&a.guid,&b.guid,sizeof(GUID))==0);
+  return a.valid()&&b.valid()&&a.track==b.track&&a.dest==b.dest&&a.fx==b.fx&&a.param==b.param&&a.slot==b.slot&&a.native==b.native&&a.pan==b.pan&&a.steps==b.steps&&a.minChoice==b.minChoice&&a.responseRole==b.responseRole&&a.dir==b.dir&&a.title==b.title&&a.hasGuid==b.hasGuid&&(!a.hasGuid||std::memcmp(&a.guid,&b.guid,sizeof(GUID))==0);
 }
 static double flipNorm(const FlipBinding& b){
   if(!b.valid())return 0.;
+  if(b.native!=NativeNone)return nativePanRead(b.track,b.native).norm;
   if(b.param>=0){const double n=StripXML::displayPosition(apiFXNormalized(b.track,b.fx,b.param),stripResponse(b.track,b.fx,b.responseRole,b.param));return b.dir<0?1.-n:n;}
   return sendRead(b.track,b.slot,b.pan).norm;
 }
 static std::string flipValue(const FlipBinding& b){
   if(!b.valid())return "--";
+  if(b.native!=NativeNone)return nativePanRead(b.track,b.native).value;
   return b.param>=0?inlinePanParam(b.track,b.fx,b.param,b.title.c_str()).value:sendRead(b.track,b.slot,b.pan).value;
 }
 static void setFlipNorm(const FlipBinding& b,double n){
   if(!b.valid())return;
   n=clamp01(n);
+  if(b.native!=NativeNone){nativePanWrite(b.track,b.native,n*2.-1.);return;}
   if(b.param>=0){
     if(b.dir<0)n=1.-n;
     if(b.steps>1)n=std::clamp((int)std::lround(n*(b.steps-1)),b.minChoice,b.steps-1)/(double)(b.steps-1);
@@ -5056,7 +5145,7 @@ static void setFlipNorm(const FlipBinding& b,double n){
 static void turnFocus(int panel,int strip,int ticks){
   MediaTrack* tr=unitFocusTrack(panel);if(!routeValid(tr))return;
   const auto c=focusCell(tr,panel,strip);
-  if(c.kind==FocusPan){if(c.slot==3){openPanOutputMenu(panel,strip);if(g_routeMenu.open)moveRouteMenu(ticks);}else stepPanParameter(tr,c.fx,c.slot/2,c.slot%2,ticks);}
+  if(c.kind==FocusPan){if(c.fx>=0&&c.slot==3){openPanOutputMenu(panel,strip);if(g_routeMenu.open)moveRouteMenu(ticks);}else stepPanParameter(tr,c.fx,c.slot/2,c.slot%2,ticks);}
   else if(c.kind==FocusModule){openStripMenu(panel,strip,c.slot);if(g_routeMenu.open)moveRouteMenu(ticks);}
   else if(c.kind==FocusFX&&c.param>=0&&apiFXNormalized&&apiFXSetNormalized){
     double v=clamp01(apiFXNormalized(tr,c.fx,c.param));
@@ -5081,7 +5170,8 @@ static void pressFocus(int panel,int strip){
   if(shape>=0){
     const int fx=surroundPanFX(tr),steps=panShapeSteps(tr,fx),p=panParameter(tr,fx,8,1);
     if(p>=0&&steps>1&&apiFXSetNormalized)apiFXSetNormalized(tr,fx,p,shape/(double)(steps-1));
-  }else if(c.kind==FocusPan&&c.slot==2)resetPanInputs(tr,c.fx);
+  }else if(c.kind==FocusPan&&c.fx<0)resetNativePan(tr,nativePanControl(tr,c.slot/2,c.slot%2));
+  else if(c.kind==FocusPan&&c.slot==2)resetPanInputs(tr,c.fx);
   else if(c.kind==FocusPan&&c.slot==3)openPanOutputMenu(panel,strip);
   else if(c.kind==FocusPan&&c.slot==17)stepPanParameter(tr,c.fx,8,1,1);
   else if(c.kind==FocusModule){if(c.fx<0||isShiftHeld())openStripMenu(panel,strip,c.slot);else toggleStrip(tr,c.slot);}
@@ -6143,6 +6233,13 @@ static void paintChannelOverview(HDC dc,MediaTrack* tr,int panel,int x,int y,int
     if(rack==selected)nuageFrame(dc,left+1,y+1,cw-2,h-2,shade(head,38));
   }
 }
+static void paintNativePanDots(HDC dc,MediaTrack* tr,int x,int y,int side,COLORREF ink){
+  const auto state=nativePanState(tr);
+  if(state.mode==6){
+    nuagePanDot(dc,x,y,side,(state.first+1.)*.5,.5,nuageInputColor(1,2));
+    nuagePanDot(dc,x,y,side,(state.second+1.)*.5,.5,nuageInputColor(2,2));
+  }else nuagePanDot(dc,x,y,side,(state.first+1.)*.5,.5,ink);
+}
 static void paintChannelPanView(HDC dc,MediaTrack* tr,int panel,int x,int y,int w,int h,bool elevation,COLORREF ink){
   if(w<12||h<12)return;
   const COLORREF bg=rgb(17,21,24),grid=rgb(43,51,56),cross=rgb(75,88,96);
@@ -6170,7 +6267,7 @@ static void paintChannelPanView(HDC dc,MediaTrack* tr,int panel,int x,int y,int 
       const auto ob=SelectObject(dc,cachedBrush(nuageInputColor(e.first,count))),op=SelectObject(dc,GetStockObject(NULL_PEN));
       Ellipse(dc,px-radius,py-radius,px+radius+1,py+radius+1);SelectObject(dc,op);SelectObject(dc,ob);
     }
-  }else if(tr&&!elevation){const double lr=apiGetVal?clamp01((apiGetVal(tr,"D_PAN")+1.)*.5):.5;nuagePanDot(dc,gx,gy,side,lr,.5,ink);}
+  }else if(tr&&!elevation)paintNativePanDots(dc,tr,gx,gy,side,ink);
 }
 static void paintChannelMiniGraphs(HDC dc,MediaTrack* tr,int panel,int x,int y,int w,int h,COLORREF base,COLORREF ink){
   const int fx=channelStripFX(tr),eq=channelEQFX(tr),hh=std::max(12,h/5),font=std::clamp(hh-3,8,12);
@@ -6454,8 +6551,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
         }
       }else if(panFX<0){
         // Ordinary native stereo pan remains the fallback without ReaSurroundPan.
-        const double lr=apiGetVal?clamp01((apiGetVal(tr,"D_PAN")+1.0)*0.5):0.5;
-        nuagePanDot(dc,gx,gy,graphSide,lr,0.5,meterInk);
+        paintNativePanDots(dc,tr,gx,gy,graphSide,meterInk);
       }
       const int scaleW=std::min(std::max(7,Y(12)),std::max(1,w/5)),faderW=std::min(std::max(7,Y(10)),std::max(1,w/5)); // slim GR and arrow gutters only
       g_liveMeters[panel][i]={tr,x,right,mTop,mBottom,height,scaleW,faderW,meterBg,meterInk,base};
@@ -7068,7 +7164,7 @@ static void card(int i,const std::string& n,const std::string& v,int a=0,bool on
 }
 
 // Independent Master assignments; do not change the QCon knobset or focus owner.
-enum BindKind {BNone,BFX,BSend,BVolume,BPan,BInsert,BCR,BPanInput,BPanLFE,BPanReset,BModule};
+enum BindKind {BNone,BFX,BSend,BVolume,BPan,BInsert,BCR,BPanInput,BPanLFE,BPanReset,BModule,BNativePan};
 struct Binding {
  BindKind kind=BNone; MediaTrack* track=nullptr; std::string trackGuid,destGuid;
  int fx=-1,param=-1,logical=-1,steps=0,dir=1; bool pan=false,sw=false,preSwitch=false,hasFXGuid=false; GUID fxGuid{};int minChoice=0,responseRole=-1;
@@ -7082,6 +7178,10 @@ static std::string pressedGridGUID;
 static constexpr int MarkerBankSize=12;
 static bool gridAction(int a){return a>=300&&a<300+TrackGridSize;}
 static Binding base(MediaTrack* tr,BindKind kind){Binding b;b.kind=kind;b.track=tr;b.trackGuid=focusGuid(tr);return b;}
+static Binding nativePanBind(MediaTrack* tr,NativePanControl c,bool reset=false){
+ if(!nativePanWritable(tr,c))return {};
+ Binding b=base(tr,BNativePan);b.logical=(int)c;b.sw=reset;return b;
+}
 static Binding fxBind(MediaTrack* tr,int fx,int p,int steps=0,int dir=1,bool sw=false){
  Binding b=base(tr,BFX);b.fx=fx;b.param=p;b.steps=steps;b.dir=dir;b.sw=sw;
  if(fx<0||p<0||!apiFXNumParams||p>=apiFXNumParams(tr,fx)||!apiFXGUID||!apiFXSetNormalized||!apiFXNormalized)return {};
@@ -7107,6 +7207,7 @@ static bool valid(const Binding& b){
  }
   if(b.kind==BCR)return CRRemote::ready()&&b.track==CRRemote::cached.track&&b.fx==CRRemote::cached.fx&&b.hasFXGuid&&!std::memcmp(&b.fxGuid,&CRRemote::cached.guid,sizeof(GUID))&&b.param>=0&&b.param<apiFXNumParams(b.track,b.fx);
  if(b.kind==BNone||!routeValid(b.track)||selected()!=b.track||b.trackGuid.empty()||focusGuid(b.track)!=b.trackGuid)return false;
+ if(b.kind==BNativePan)return nativePanWritable(b.track,(NativePanControl)b.logical);
  if(b.kind==BFX||b.kind==BInsert||b.kind==BModule){
   if(!b.hasFXGuid||!apiFXGUID||!apiFXCount||b.fx<0)return false;
   const GUID* g=apiFXGUID(b.track,b.fx);if(!g||std::memcmp(g,&b.fxGuid,sizeof(GUID)))return false;
@@ -7124,6 +7225,7 @@ static double norm(const Binding& b){
   if(b.kind==BFX)return StripXML::displayPosition(apiFXNormalized(b.track,b.fx,b.param),stripResponse(b.track,b.fx,b.responseRole,b.param));
  if(b.kind==BSend)return sendRead(b.track,b.logical,b.pan).norm;
  if(b.kind==BVolume)return clamp01((ampDB(surfaceVolume(b.track))+90.)/102.);
+ if(b.kind==BNativePan)return nativePanRead(b.track,(NativePanControl)b.logical).norm;
  if(b.kind==BPan)return clamp01((apiGetVal(b.track,"D_PAN")+1.)*.5);
  return 0.;
 }
@@ -7143,12 +7245,14 @@ static void write(const Binding& b,double n){
  else if(b.kind==BCR)apiFXSetNormalized(b.track,b.fx,b.param,n);
  else if(b.kind==BSend)sendSetNormalized(b.track,b.logical,b.pan,n);
  else if(b.kind==BVolume&&apiVolumeChange)qVolume(b.track,n<=0?0.:std::pow(10.,(-90.+102.*n)/20.),false);
+ else if(b.kind==BNativePan)nativePanWrite(b.track,(NativePanControl)b.logical,n*2.-1.);
  else if(b.kind==BPan&&apiPanChange)qPan(b.track,n*2.-1.,false);
  redrawNuageRacks();
 }
 static void clickBinding(const Binding& b){
  if(!valid(b))return;
- if(b.kind==BPanReset)resetPanInputs(b.track,b.fx);
+ if(b.kind==BNativePan&&b.sw)resetNativePan(b.track,(NativePanControl)b.logical);
+ else if(b.kind==BPanReset)resetPanInputs(b.track,b.fx);
  else if(b.kind==BModule)toggleStrip(b.track,b.logical);
  else if(b.kind==BFX&&b.sw)write(b,active(b)?0.:1.);
  else if(b.kind==BSend&&b.sw){if(b.preSwitch||isShiftHeld()||(GetKeyState(VK_SHIFT)&0x8000))toggleSendPre(b.track,b.logical);else toggleRouteMute(b.track,b.logical);}
@@ -7428,7 +7532,8 @@ static void model(){
        const int perRow=std::min(8,steps),first=(cur/perRow)*perRow;
        for(int j=0;j<perRow&&first+j<steps;++j)add(17+j*83,365,80,27,panShapeLabel(tr,pf,first+j,steps),"",29010+first+j,cur==first+j,rgb(47,140,62));
        if(steps>8)add(681,365,108,27,"Next shapes","",29002);
-     }else add(17,365,658,27,"Z SHAPE: native control not exposed   /   Panner API diagnostic","",29001);
+     }else if(pf>=0)add(17,365,658,27,"Z SHAPE: native control not exposed   /   Panner API diagnostic","",29001);
+     else add(17,365,658,27,"REAPER NATIVE PAN","",0);
    }
    const int fx=sub==7?channelPreFX(tr):sub==1?channelEQFX(tr):sub==2?stripModuleFX(tr,std::clamp(processingPage,0,4)):channelStripFX(tr);
    for(int i=0;i<8;++i){
@@ -7458,13 +7563,18 @@ static void model(){
      const auto& spec=panSpecs[pg][layer];if(!*spec.title)continue;
      int pf=surroundPanFX(tr),k=panParameter(tr,pf,pg,layer);
      p=panRead(tr,pf,pg,layer);col=rgb(170,55,55);
-     if(pg==1&&layer){bottom(i,p.title,p.value,pf>=0&&apiFXSetConfig?29000:0,false,col);continue;}
+     if(pf<0){
+       const auto nc=nativePanControl(tr,pg,layer);if(nc==NativeNone)continue;
+       b=nativePanBind(tr,nc);sw=nativePanBind(tr,nc,true);switchLabel="RESET";
+     }else{
+     if(pg==1&&layer){bottom(i,p.title,p.value,apiFXSetConfig?29000:0,false,col);continue;}
      if(pg==1&&!layer&&pf>=0&&apiFXGUID&&apiFXSetConfig){
        if(const GUID* g=apiFXGUID(tr,pf)){b=base(tr,BPanInput);b.fx=pf;b.fxGuid=*g;b.hasFXGuid=true;b.steps=65;sw=b;sw.kind=BPanReset;sw.sw=true;switchLabel="RESET";}
      }else if(pg==3&&layer&&pf>=0&&apiFXGUID&&!panLFEParams(tr,pf).empty()){
        if(const GUID* g=apiFXGUID(tr,pf)){b=base(tr,BPanLFE);b.fx=pf;b.fxGuid=*g;b.hasFXGuid=true;}
      }else b=fxBind(tr,pf,k,pg==8&&layer?panShapeSteps(tr,pf):0,spec.direction);
      if(pg==0&&layer==0){sw=fxBind(tr,pf,exactPanParam(tr,pf,"pan defeat"),2,1,true);switchLabel="DEFEAT";}
+     }
     }else if(sub==6){
      int slot=processingPage*8+i,ins=insertFX(tr,slot);p={std::string("INSERT ")+std::to_string(slot+1),insertName(tr,ins),0};
      b=insertBind(tr,slot,false);sw=insertBind(tr,slot,true);switchLabel="IN";
@@ -7643,7 +7753,10 @@ static void graphSignature(std::string& sig){
  if(!routeValid(tr)||!apiFXNormalized)return;
  const int fx=sub==5?surroundPanFX(tr):sub==1?channelEQFX(tr):stripModuleFX(tr,std::clamp(processingPage,0,4));
  sig+=":"+std::to_string(fx);
- if(fx<0)return;
+ if(fx<0){
+   if(sub==5){const auto p=nativePanState(tr);sig+=":"+std::to_string(p.mode)+":"+std::to_string(p.first)+":"+std::to_string(p.second);}
+   return;
+ }
  if(apiFXGUID){if(const GUID* id=apiFXGUID(tr,fx))sig.append(reinterpret_cast<const char*>(id),sizeof(GUID));}
  sig+=apiFXGetEnabled&&!apiFXGetEnabled(tr,fx)?"off":"on";
  auto append=[&](int p){if(p>=0){sig+=":"+std::to_string(apiFXNormalized(tr,fx,p));}};
@@ -8648,7 +8761,7 @@ class ILP2Surface final:public IReaperControlSurface{
       changeInlineEQ(track,ticks);
     }else if(g_panMode){
       const int fx=surroundPanFX(track);
-      if(g_panPage==1&&isAltHeld()){openPanOutputMenu(unit,strip);if(g_routeMenu.open)moveRouteMenu(ticks);}
+      if(fx>=0&&g_panPage==1&&isAltHeld()){openPanOutputMenu(unit,strip);if(g_routeMenu.open)moveRouteMenu(ticks);}
       else stepPanParameter(track,fx,g_panPage,isAltHeld()?1:0,ticks);
     }
     for(HWND w:g_windows)if(w)InvalidateRect(w,nullptr,FALSE);
@@ -9065,7 +9178,8 @@ class ILP2Surface final:public IReaperControlSurface{
         MediaTrack* track=trackAt(g_bank+unit*8+(m[1]-0x20));
         const int fx=surroundPanFX(track);
         const int param=inlinePanSwitchParam(track,fx);
-        if(g_panPage==1){if(isAltHeld())openPanOutputMenu(unit,strip);else resetPanInputs(track,fx);}
+        if(fx<0)resetNativePan(track,nativePanControl(track,g_panPage,isAltHeld()?1:0));
+        else if(g_panPage==1){if(isAltHeld())openPanOutputMenu(unit,strip);else resetPanInputs(track,fx);}
         else if(g_panPage==8&&isAltHeld())stepPanParameter(track,fx,8,1,1);
         else if(track&&fx>=0&&param>=0&&apiFXNormalized&&apiFXSetNormalized){
           const double now=apiFXNormalized(track,fx,param);
@@ -9502,6 +9616,9 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
 
   apiGetVal=(GetMediaTrackInfo_Value_t)load("GetMediaTrackInfo_Value");
   apiTrackUIVolPan=(decltype(apiTrackUIVolPan))load("GetTrackUIVolPan");
+  apiTrackUIPan=(decltype(apiTrackUIPan))load("GetTrackUIPan");
+  apiSetTrackUIPan=(decltype(apiSetTrackUIPan))load("SetTrackUIPan");
+  apiSetTrackUIWidth=(decltype(apiSetTrackUIWidth))load("SetTrackUIWidth");
   apiGetSelectedTrack=(GetSelectedTrack_t)load("GetSelectedTrack");
   apiFXCount=(TrackFX_GetCount_t)load("TrackFX_GetCount");
   apiFXNumParams=(TrackFX_GetNumParams_t)load("TrackFX_GetNumParams");
