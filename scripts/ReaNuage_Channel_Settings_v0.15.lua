@@ -223,8 +223,13 @@ end
 local skew=math.log(.5)/math.log((632.4555-20)/19980)
 local function hzval(v) return 20+19980*v^(1/skew) end
 local function hznorm(h) return clamp((h-20)/19980,0,1)^skew end
-local function coeff(h,g,q,typ,sr)
+local function coeff(h,g,q,typ,sr,nativeBW)
  local w=2*math.pi*clamp(h,10,sr*.49)/sr;local c,s=math.cos(w),math.sin(w);local A=10^(g/40);local a=s/(2*clamp(q,.0001,100000));local b0,b1,b2,a0,a1,a2
+ if nativeBW~=nil then
+  local bw=math.max(.01,nativeBW)
+  if typ==1 or typ==2 then local slope=clamp(1/(bw*bw),.01,1.2);a=.5*s*math.sqrt(math.max(0,(A+1/A)*(1/slope-1)+2))
+  else local z=.34657359027997265*bw*(w>=math.pi/2 and math.pi/2 or w/s);a=s*(math.exp(z)-math.exp(-z))/2 end
+ end
  if typ==0 then b0,b1,b2,a0,a1,a2=1+a*A,-2*c,1-a*A,1+a/A,-2*c,1-a/A
  elseif typ==3 then b0,b1,b2,a0,a1,a2=(1+c)/2,-(1+c),(1+c)/2,1+a,-2*c,1-a
  elseif typ==4 then b0,b1,b2,a0,a1,a2=(1-c)/2,1-c,(1-c)/2,1+a,-2*c,1-a
@@ -260,7 +265,7 @@ local function eqgraph(t,f,p,gw,gh)
    local on=r.TrackFX_GetEQBandEnabled(t,f,ty,ord)
    if typ then
     if i<4 then nodes[i+1]={X(hz),Y(typ>=3 and 0 or g),on,typ,ty,ord} end
-    if eq and on then cs[#cs+1]=coeff(hz,g,q,typ,sr) end
+    if eq and on then cs[#cs+1]=coeff(hz,g,q,typ,sr,oct) end
    end
   end
  end

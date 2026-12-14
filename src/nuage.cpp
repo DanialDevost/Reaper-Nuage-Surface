@@ -4549,9 +4549,14 @@ constexpr double pi=3.14159265358979323846;
 enum class Type { Bell, LowShelf, HighShelf, HighPass, LowPass };
 struct Band {bool enabled=false; double hz=1000, db=0, q=.707; Type type=Type::Bell;};
 struct Coeff {double b0=1,b1=0,b2=0,a1=0,a2=0;};
-inline Coeff design(Band p,double sr) {
+inline Coeff design(Band p,double sr,double nativeBW=-1.) {
  if(!p.enabled) return {};
- sr=std::max(sr,1000.0); const double f=std::clamp(p.hz,10.0,sr*.49), q=std::clamp(p.q,.0001,100000.0), A=std::pow(10.,std::clamp(p.db,-24.,24.)/40.), w=2*pi*f/sr,c=std::cos(w),s=std::sin(w),alpha=s/(2*q);
+ sr=std::max(sr,1000.0); const double f=std::clamp(p.hz,10.0,sr*.49), q=std::clamp(p.q,.0001,100000.0), A=std::pow(10.,std::clamp(p.db,-24.,24.)/40.), w=2*pi*f/sr,c=std::cos(w),s=std::sin(w); double alpha=s/(2*q);
+ if(nativeBW>=0.){
+   const double bw=std::max(.01,nativeBW);
+   if(p.type==Type::LowShelf||p.type==Type::HighShelf){const double slope=std::clamp(1./(bw*bw),.01,1.2);alpha=.5*s*std::sqrt(std::max(0.,(A+1./A)*(1./slope-1.)+2.));}
+   else alpha=s*std::sinh(.34657359027997265*bw*(w>=pi/2?pi/2:w/s));
+ }
  double b0,b1,b2,a0,a1,a2;
  switch(p.type){
  case Type::Bell: b0=1+alpha*A;b1=-2*c;b2=1-alpha*A;a0=1+alpha/A;a1=-2*c;a2=1-alpha/A;break;
@@ -4677,7 +4682,23 @@ static void paintNuageEQGraph(HDC dc,MediaTrack* tr,int fx,int x,int y,int w,int
   std::array<nuageCurve::Coeff,12> c{};
   const bool fxOn=fx>=0&&(!apiFXGetEnabled||apiFXGetEnabled(tr,fx));
   const bool preOn=pf>=0&&(!apiFXGetEnabled||apiFXGetEnabled(tr,pf));
-  if(preOn&&(surfaceReaEQ(tr,pf)||on("Pre Enabled"))){
+  // Native ReaEQ has six bands, including its own cut resonance.
+  // Read the bandwidth in octaves, not the old plug-in Q parameter.
+  const int nativeFX=surfaceReaEQ(tr,fx)?fx:surfaceReaEQ(tr,pf)?pf:-1;
+  if(nativeFX>=0){
+    if(!apiFXGetEnabled||apiFXGetEnabled(tr,nativeFX))for(int b=preOnly?4:0;b<6;++b){
+      if(reaConfig(tr,nativeFX,"BANDENABLED",b)<=0)continue;
+      const int ty=reaActualType(tr,nativeFX,b);
+      using T=nuageCurve::Type;T shape=T::Bell;
+      switch(ty){case 0:shape=T::HighPass;break;case 1:shape=T::LowShelf;break;case 2:shape=T::Bell;break;case 4:shape=T::HighShelf;break;case 5:shape=T::LowPass;break;default:continue;}
+      const double hz=nuageGraphValue(tr,nativeFX,b*3,1000,20,24000);
+      const double gain=b<4?reaNormToDB(nativeFXNormalized(tr,nativeFX,b*3+1)):0.;
+      char buf[64]{};double bw=1.;
+      if(apiFXFormatted&&apiFXFormatted(tr,nativeFX,b*3+2,buf,sizeof(buf))){char* end=nullptr;double v=std::strtod(buf,&end);if(end!=buf&&std::isfinite(v)&&v>=0.)bw=v;}
+      c[b]=nuageCurve::design({true,hz,gain,.707,shape},sr,bw);
+    }
+  }else{
+  if(preOn&&on("Pre Enabled")){
     const int lp=preParam(tr,pf,"Pre Low Cut Slope"),hp=preParam(tr,pf,"Pre High Cut Slope");
     const int ls=lp>=0&&apiFXNormalized?(int)std::lround(apiFXNormalized(tr,pf,lp)*4):1;
     const int hs=hp>=0&&apiFXNormalized?(int)std::lround(apiFXNormalized(tr,pf,hp)*4):1;
@@ -4693,6 +4714,7 @@ static void paintNuageEQGraph(HDC dc,MediaTrack* tr,int fx,int x,int y,int w,int
       nuageGraphValue(tr,fx,nuageEQParam(tr,fx,band,"Frequency"),1000,20,20000,freqSkew),
       nuageGraphValue(tr,fx,nuageEQParam(tr,fx,band,"Gain"),0,-24,24),
       nuageGraphValue(tr,fx,nuageEQParam(tr,fx,band,"Q"),.707,.1,10,.45),shape},sr);
+  }
   }
   // Recompute only when the actual coefficients, sample rate or graph
   // resolution change. Limit sampling to 512 points even on wide displays.
