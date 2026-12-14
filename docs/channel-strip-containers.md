@@ -51,3 +51,6 @@ suppressed and explicit Q-Link for matching native semantic controls.
 No changes to track pan mode or ReaSurroundPan behavior. Dual-pan UI API
 semantics, automation touch/write, and mixed-mode Q-Link need live tests.
 Master surround graph drag remains surround-only; use native PAN cells.
+
+## Master track: meter only
+The project Master is not a surface strip and never occupies a fader, even when visible or positioned first/last in REAPER's mixer. Channel View agents and feedback operate on regular tracks only and leave native Master visibility untouched. Channel Focus/Inspector/Channel Settings/strip setup use regular-track selections only. MFD Main meter reads the real Master output independent of selection and is labeled MASTER LEVEL; other graph pages retain selected-channel meters. The monitoring-FX Control Room connection remains intact. Explicit envelope-category controls exclude Master; native project-global automation override and host actions retain REAPER semantics. Test zero-track projects, bank boundaries, hidden/visible master, selection-follow, meter refresh, and Control Room separately.

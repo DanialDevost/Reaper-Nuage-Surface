@@ -355,8 +355,8 @@ r.atexit(finishMapped)
 local function targets(t,f,model,p,id)
  local a={{t=t,guid=r.TrackFX_GetFXGUID(t,f),p=p,start=r.TrackFX_GetParamNormalized(t,f,id)}}
  if qstate('TOGGLE') and not qstate('SUS') and r.IsTrackSelected(t) then
-  for j=0,r.CountSelectedTracks2(0,true)-1 do
-   local peer=r.GetSelectedTrack2(0,j,true)
+  for j=0,r.CountSelectedTracks2(0,false)-1 do
+   local peer=r.GetSelectedTrack2(0,j,false)
    if peer~=t then local item=Strip.resolve(peer).slots[model.role]
     if item and item.model and item.model.id==model.id then
      local pi=Strip.mappedParam(peer,item.fx,p);if pi~=nil then a[#a+1]={t=peer,guid=item.guid,p=p,start=r.TrackFX_GetParamNormalized(peer,item.fx,pi)} end
@@ -605,7 +605,7 @@ local function loop()
   r.DeleteExtState('ReaNuage_Channel_Settings','FocusRequest',false)
   if r.ImGui_SetNextWindowFocus then r.ImGui_SetNextWindowFocus(ctx) end
  end
- local t=r.GetSelectedTrack2(0,0,true);local title='Channel Settings : '..(t and name(t) or 'No channel')..'###NuageChannelSettings'
+ local t=r.GetSelectedTrack2(0,0,false);local title='Channel Settings : '..(t and name(t) or 'No channel')..'###NuageChannelSettings'
  r.ImGui_SetNextWindowSize(ctx,WINDOW_W,WINDOW_H,r.ImGui_Cond_Always());r.ImGui_PushStyleColor(ctx,r.ImGui_Col_WindowBg(),C.bg);r.ImGui_PushStyleColor(ctx,r.ImGui_Col_ChildBg(),C.panel);r.ImGui_PushStyleColor(ctx,r.ImGui_Col_Border(),C.border);r.ImGui_PushStyleColor(ctx,r.ImGui_Col_FrameBg(),C.dark);r.ImGui_PushStyleColor(ctx,r.ImGui_Col_Text(),C.text)
  r.ImGui_PushStyleColor(ctx,r.ImGui_Col_Header(),rackBG)
  r.ImGui_PushStyleColor(ctx,r.ImGui_Col_Button(),slotBG)
@@ -616,7 +616,7 @@ local function loop()
  local visible,open=r.ImGui_Begin(ctx,title,true,r.ImGui_WindowFlags_NoResize() | r.ImGui_WindowFlags_NoCollapse() | r.ImGui_WindowFlags_NoDocking());if visible then
  if mappedDrag and (not r.ImGui_IsMouseDown(ctx,0) or mappedDrag.t~=t or not strip) then finishMapped() end
  if t then
- local idx=get(t,'IP_TRACKNUMBER');if r.ImGui_Button(ctx,'<') then local p=idx>1 and r.GetTrack(0,idx-2) or r.GetMasterTrack(0);r.SetOnlyTrackSelected(p) end;same();if r.ImGui_Button(ctx,'>') then local p=r.GetTrack(0,math.max(0,idx));if p then r.SetOnlyTrackSelected(p) end end;same();r.ImGui_Text(ctx,name(t));same();if t~=r.GetMasterTrack(0) then toggle(t,'B_MAINSEND','Parent / Master',125,C.direct) end
+ local idx=get(t,'IP_TRACKNUMBER');if r.ImGui_Button(ctx,'<') then local p=idx>1 and r.GetTrack(0,idx-2) or nil;if p then r.SetOnlyTrackSelected(p) end end;same();if r.ImGui_Button(ctx,'>') then local p=r.GetTrack(0,math.max(0,idx));if p then r.SetOnlyTrackSelected(p) end end;same();r.ImGui_Text(ctx,name(t));same();if t~=r.GetMasterTrack(0) then toggle(t,'B_MAINSEND','Parent / Master',125,C.direct) end
  r.ImGui_Dummy(ctx,0,10);local _,h=r.ImGui_GetContentRegionAvail(ctx);local widths={195,592,195,195,120};local funcs={insertpanel,center,function(a,b,c)sendpanel(a,b,c,false)end,function(a,b,c)sendpanel(a,b,c,true)end,channel};for j,fn in ipairs(funcs) do if j>1 then r.ImGui_SameLine(ctx,0,5) end;local isRack=j==1 or j==3 or j==4;if isRack then r.ImGui_PushStyleColor(ctx,r.ImGui_Col_ChildBg(),rackBG) end;local childVisible=r.ImGui_BeginChild(ctx,'panel'..j,widths[j],h,(r.ImGui_ChildFlags_Borders and r.ImGui_ChildFlags_Borders() or (r.ImGui_ChildFlags_Border and r.ImGui_ChildFlags_Border() or true)));if childVisible then fn(t,widths[j],h);r.ImGui_Dummy(ctx,0,0) end;r.ImGui_EndChild(ctx);if isRack then r.ImGui_PopStyleColor(ctx) end end
  else r.ImGui_Text(ctx,'Select a track to edit its channel settings.') end;r.ImGui_Dummy(ctx,0,0);r.ImGui_End(ctx) end;r.ImGui_PopStyleVar(ctx,2);r.ImGui_PopStyleColor(ctx,9);if open then r.defer(loop) end
 end

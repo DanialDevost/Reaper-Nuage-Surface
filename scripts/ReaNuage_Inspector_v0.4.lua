@@ -523,7 +523,7 @@ local function loop()
  if r.ImGui_Selectable(ctx,'Floating') then dockRequest=0 end
  for i=0,15 do if r.ImGui_Selectable(ctx,'REAPER Docker '..(i+1)) then dockRequest=~i end end
  r.ImGui_EndPopup(ctx) end
- local t=r.GetSelectedTrack2(0,0,true);if t then inspector(t) else r.ImGui_TextWrapped(ctx,'Select a track.') end
+ local t=r.GetSelectedTrack2(0,0,false);if t then inspector(t) else r.ImGui_TextWrapped(ctx,'Select a track.') end
  r.ImGui_End(ctx) end;r.ImGui_PopStyleVar(ctx,2);r.ImGui_PopStyleColor(ctx,9);if open then r.defer(loop) end
 end
 loop()

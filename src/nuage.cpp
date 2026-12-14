@@ -229,7 +229,6 @@ static bool g_channelAllVisible=false;
 static int g_channelAgent=0;
 static ReaProject* g_channelViewProject=nullptr;
 static std::vector<std::pair<std::string,bool>> g_agentVisibility;
-static int (*channelViewSetMaster)(int)=nullptr;
 static void (*channelViewAdjustWindows)(bool)=nullptr;
 static double (*channelViewPlayPos)(ReaProject*)=nullptr;
 static int (*channelViewInstrument)(MediaTrack*)=nullptr;
@@ -441,7 +440,6 @@ using GetTrack_t = MediaTrack* (*)(ReaProject*, int);
 using GetTrackName_t = bool (*)(MediaTrack*, char*, int);
 using GetTrackColor_t = int (*)(MediaTrack*);
 using GetMasterTrack_t = MediaTrack* (*)(ReaProject*);
-using GetMasterTrackVisibility_t = int (*)();
 using GetTrackNumSends_t = int (*)(MediaTrack*,int);
 using GetTrackSendInfo_Value_t = double (*)(MediaTrack*,int,int,const char*);
 using SetTrackSendInfo_Value_t = bool (*)(MediaTrack*,int,int,const char*,double);
@@ -479,7 +477,6 @@ static GUID* (*apiFXGUID)(MediaTrack*,int)=nullptr;
 using GetThemeColor_t=int (*)(const char*,int);
 static GetThemeColor_t apiThemeColor{};
 static GetMasterTrack_t apiGetMasterTrack{};
-static GetMasterTrackVisibility_t apiMasterVisibility{};
 static GetTrackNumSends_t apiSendCount{};
 static GetTrackSendInfo_Value_t apiSendValue{};
 static SetTrackSendInfo_Value_t apiSetSendValue{};
@@ -1343,8 +1340,8 @@ static const char* envelopeFields[]={"ARM","ACTIVE","VISIBLE"};
 static std::vector<std::pair<TrackEnvelope*,int>> collect(){
  std::vector<std::pair<TrackEnvelope*,int>> result;
  if(!envCount||!envAt||!envString||!builtinEnv||!envInfo||!fxEnv)return result;
- for(int t=-1;t<apiCountTracks(nullptr);++t){
-  MediaTrack* tr=t<0?(apiGetMasterTrack?apiGetMasterTrack(nullptr):nullptr):apiGetTrack(nullptr,t);if(!tr)continue;
+ for(int t=0;t<apiCountTracks(nullptr);++t){
+  MediaTrack* tr=apiGetTrack(nullptr,t);if(!tr)continue;
   std::map<TrackEnvelope*,int> categories;
   const char* keys[]={"<VOLENV","<VOLENV2","<VOLENV3","<MASTERVOLENV","<PANENV","<PANENV2","<WIDTHENV","<WIDTHENV2","<MUTEENV"};
   const int cats[]={0,0,0,0,1,1,1,1,2};
@@ -1970,7 +1967,8 @@ static double meterDepth(double db){
   return 1.0-clamp01((db+60.0)/60.0);
 }
 // Rebuild the controller's visible-strip list from REAPER's MCP options.
-// This includes per-track mixer visibility, folder/receive grouping, and master.
+// This includes regular-track mixer visibility and folder/receive grouping.
+// The REAPER master is never a surface strip, irrespective of MCP visibility.
 static std::vector<MediaTrack*> g_mixerTracks;
 static int readMixerInt(const char* key,int fallback=0){
   int size=0;
@@ -1980,22 +1978,6 @@ static int readMixerInt(const char* key,int fallback=0){
     }
   }
   return fallback;
-}
-static bool masterShownInMixer(){
-  return apiGetMasterTrack&&apiMasterVisibility&&(apiMasterVisibility()&2)==0;
-}
-static bool masterOnRight(){
-  // mixrowflags is also exposed as a project configuration variable.
-  int size=0;
-  if(apiProjectConfigOffset&&apiProjectConfigAddress){
-    const int offset=apiProjectConfigOffset("mixrowflags",&size);
-    if(offset>=0&&size==(int)sizeof(int)){
-      if(const void* ptr=apiProjectConfigAddress(nullptr,offset)){
-        int flags=0;std::memcpy(&flags,ptr,4);return (flags&4)!=0;
-      }
-    }
-  }
-  return (readMixerInt("mixrowflags")&4)!=0;
 }
 struct FolderCollapseCache {DWORD checked=0;bool collapsed=false;std::string guid;};
 static std::map<MediaTrack*,FolderCollapseCache> g_folderCollapse;
@@ -2059,13 +2041,12 @@ static bool channelEvent(MediaTrack* t,int mode,double l,double r){
   if(mode==3&&p<=l&&e>l&&wheelItemValue(item,"B_MUTE")<.5)return true;
  }return false;
 }
-static bool channelNativeVisible(MediaTrack* tr,bool master){
- return master?masterShownInMixer():apiGetVal&&apiGetVal(tr,"B_SHOWINMIXER")>.5;
+static bool channelNativeVisible(MediaTrack* tr){
+ return tr&&apiGetVal&&apiGetVal(tr,"B_SHOWINMIXER")>.5;
 }
 static std::vector<std::pair<std::string,bool>> channelVisibilitySnapshot(){
  std::vector<std::pair<std::string,bool>> out;
- if(apiGetMasterTrack)if(auto* t=apiGetMasterTrack(nullptr))out.emplace_back(channelViewGUID(t),masterShownInMixer());
- for(int i=0,n=apiCountTracks?apiCountTracks(nullptr):0;i<n;++i)if(auto* t=apiGetTrack(nullptr,i))out.emplace_back(channelViewGUID(t),channelNativeVisible(t,false));
+ for(int i=0,n=apiCountTracks?apiCountTracks(nullptr):0;i<n;++i)if(auto* t=apiGetTrack(nullptr,i))out.emplace_back(channelViewGUID(t),channelNativeVisible(t));
  return out;
 }
 static void channelViewFeedback(){
@@ -2073,9 +2054,8 @@ static void channelViewFeedback(){
  if(project!=g_channelViewProject){g_channelViewProject=project;g_channelAgent=0;g_agentVisibility.clear();}
  if(g_channelAgent&&channelVisibilitySnapshot()!=g_agentVisibility){g_channelAgent=0;g_agentVisibility.clear();}
  unsigned any=0;bool all=true;
- if(apiGetMasterTrack&&apiMasterVisibility&&!masterShownInMixer())all=false;
  for(int i=0,n=apiCountTracks?apiCountTracks(nullptr):0;i<n;++i)if(auto* t=apiGetTrack(nullptr,i)){
-  if(channelNativeVisible(t,false))any|=channelType(t);else all=false;
+  if(channelNativeVisible(t))any|=channelType(t);else all=false;
  }
  g_channelTypes=any;g_channelAllVisible=all;
 }
@@ -2111,20 +2091,18 @@ static void channelViewApply(int op){
  if(apiUndoBegin&&apiUndoEnd)apiUndoBegin(nullptr);
  {
   JogRefreshScope guard;
-  auto apply=[&](MediaTrack* t,bool master){
-   if(!t)return;bool old=channelNativeVisible(t,master),show=old;
-   unsigned type=master?0:channelType(t);bool selected=apiGetVal(t,"I_SELECTED")>.5;
+  auto apply=[&](MediaTrack* t){
+   if(!t)return;bool old=channelNativeVisible(t),show=old;
+   unsigned type=channelType(t);bool selected=apiGetVal(t,"I_SELECTED")>.5;
    if(category){if(isolate)show=(type&bit)!=0;else if(type&bit)show=showCategory;}
    else if(op==46)show=true;
    else if(op==79){if(selected)show=false;}
    else if(agent==4)show=selected;
-   else if(agent>=1&&agent<=3)show=!master&&channelEvent(t,agent,l,r);
+   else if(agent>=1&&agent<=3)show=channelEvent(t,agent,l,r);
    if(old==show)return;
-   if(master){if(channelViewSetMaster&&apiMasterVisibility){int f=apiMasterVisibility();channelViewSetMaster(show?(f&~2):(f|2));}}
-   else apiSetVal(t,"B_SHOWINMIXER",show?1.:0.);
+   apiSetVal(t,"B_SHOWINMIXER",show?1.:0.);
   };
-  if(apiGetMasterTrack)apply(apiGetMasterTrack(nullptr),true);
-  for(int i=0,n=apiCountTracks(nullptr);i<n;++i)apply(apiGetTrack(nullptr,i),false);
+  for(int i=0,n=apiCountTracks(nullptr);i<n;++i)apply(apiGetTrack(nullptr,i));
  }
  if(channelViewAdjustWindows)channelViewAdjustWindows(false);
  if(apiJogUpdateArrange)apiJogUpdateArrange();
@@ -2175,12 +2153,8 @@ static bool refreshMixerTracks(bool force=false){
   std::stable_sort(candidates.begin(),candidates.end(),
     [](const Candidate& a,const Candidate& b){return a.category<b.category;});
   std::vector<MediaTrack*> ordered;
-  ordered.reserve(candidates.size()+1);
-  const bool master=masterShownInMixer();
-  const bool right=master&&masterOnRight();
-  if(master&&!right)ordered.push_back(apiGetMasterTrack(nullptr));
+  ordered.reserve(candidates.size());
   for(const auto& item:candidates)ordered.push_back(item.track);
-  if(master&&right)ordered.push_back(apiGetMasterTrack(nullptr));
   const bool changed=g_mixerTracks!=ordered;
   g_mixerTracks.swap(ordered);
   return changed;
@@ -2209,12 +2183,12 @@ static bool routeValid(MediaTrack* tr);
 // indices: banking, visibility and reordering must not change their identity.
 struct SelectionIdentity {
   MediaTrack* track=nullptr;std::string guid;
-  void set(MediaTrack* t){track=routeValid(t)?t:nullptr;guid=track?focusGuid(track):std::string{};}
-  MediaTrack* get()const{return routeValid(track)&&(guid.empty()||focusGuid(track)==guid)?track:nullptr;}
+  void set(MediaTrack* t){track=routeValid(t)&&!isSurfaceMaster(t)?t:nullptr;guid=track?focusGuid(track):std::string{};}
+  MediaTrack* get()const{return routeValid(track)&&!isSurfaceMaster(track)&&(guid.empty()||focusGuid(track)==guid)?track:nullptr;}
 };
 static SelectionIdentity g_selectionAnchor,g_primarySelection,g_pendingSelectionBank;
 static void requestSelectionBank(MediaTrack* tr){if(g_bankFollowsSelection)g_pendingSelectionBank.set(tr);}
-static bool trackIsSelected(MediaTrack* t){return routeValid(t)&&apiGetVal&&apiGetVal(t,"I_SELECTED")>.5;}
+static bool trackIsSelected(MediaTrack* t){return routeValid(t)&&!isSurfaceMaster(t)&&apiGetVal&&apiGetVal(t,"I_SELECTED")>.5;}
 static int mixerSelectionIndex(MediaTrack* t){
   if(!routeValid(t))return -1;
   const auto it=std::find(g_mixerTracks.begin(),g_mixerTracks.end(),t);
@@ -2223,11 +2197,11 @@ static int mixerSelectionIndex(MediaTrack* t){
 static MediaTrack* unitFocusTrack(int unit){
   if(!unitFocused(unit))return nullptr;
   auto& f=g_unitFocus[unit];
-  if(!routeValid(f.track)||(!f.guid.empty()&&focusGuid(f.track)!=f.guid))return nullptr;
+  if(!routeValid(f.track)||isSurfaceMaster(f.track)||(!f.guid.empty()&&focusGuid(f.track)!=f.guid))return nullptr;
   return f.track;
 }
 static void setUnitFocusTrack(int unit,MediaTrack* tr){
-  if(unit<0||unit>1||!routeValid(tr))return;
+  if(unit<0||unit>1||!routeValid(tr)||isSurfaceMaster(tr))return;
   auto& f=g_unitFocus[unit];f.track=tr;f.guid=focusGuid(tr);
 }
 // One shared Channel Settings session follows the selected track's actual
@@ -2242,7 +2216,7 @@ static MediaTrack* channelSettingsSelection(){
   // Prefer the most recently explicitly selected channel, while selected.
   if(MediaTrack* primary=g_primarySelection.get())if(trackIsSelected(primary))return primary;
   MediaTrack* tr=focusedTrack();
-  if(routeValid(tr)&&apiGetVal&&apiGetVal(tr,"I_SELECTED")>.5)return tr;
+  if(trackIsSelected(tr))return tr;
   // GetSelectedTrack omits the master; consider any selected banked track
   // only when the host did not supply a regular selected track.
   for(int i=0;i<16;++i){
@@ -7746,7 +7720,7 @@ static void model(){
 // parameter bank. A change on a QCon or plug-in GUI must refresh the MFD
 // even when its corresponding parameter is not in the bottom eight cells.
 static void graphSignature(std::string& sig){
- if(page==0&&(graphPage()||sub==0)){MediaTrack* t=selected();if(routeValid(t))sig+="|meter:"+focusGuid(t)+":"+std::to_string(channelCount(t));}
+ if(page==0&&(graphPage()||sub==0)){MediaTrack* t=sub==0&&apiGetMasterTrack?apiGetMasterTrack(nullptr):selected();if(routeValid(t))sig+="|meter:"+focusGuid(t)+":"+std::to_string(channelCount(t));}
  if(!graphPage())return;
  RenderCacheScope cache;
  MediaTrack* tr=selected();sig+="|graph:"+std::to_string(sub)+":"+std::to_string(processingPage)+":"+focusGuid(tr);
@@ -7884,7 +7858,7 @@ static void masterMeter(HDC dc,MediaTrack* tr,int x,int y,int w,int h){
     paintMeterBars(dc,nullptr,tr,r.left,r.top,r.right-r.left,r.bottom-r.top,bg,masterMeterPixels,true,true,masterMeterInk,std::max(6,MulDiv(9,bh,480)));
     RestoreDC(dc,saved);
   }
-  label(dc,"LEVEL",x,y+h-21,w,20,11,rgb(189,194,198),true,true);
+  label(dc,isSurfaceMaster(tr)?"MASTER LEVEL":"LEVEL",x,y+h-21,w,20,11,rgb(189,194,198),true,true);
 }
 // Master meter-only drawing uses device pixels for peak bars and the
 // existing logical coordinates for its GR graph. Never repaint the UI
@@ -7898,7 +7872,8 @@ static void masterFastMeters(){
   if(!buffer||(!g_gpuActive[2]&&(!bitmap||!oldBitmap))||!IsWindowVisible(window)||IsIconic(window)||pickerOpen()||
     GetUpdateRect(window,nullptr,FALSE)||page!=meterPage||sub!=meterSub||processingPage!=meterModule||
     (!g_routeNotice.empty()&&(LONG)(g_routeNoticeUntil-GetTickCount())>0))return;
-  auto* tr=selected();if(!routeValid(tr)||tr!=masterMeterTrack)return;
+  auto* tr=page==0&&sub==0&&apiGetMasterTrack?apiGetMasterTrack(nullptr):selected();
+  if(!routeValid(tr)||tr!=masterMeterTrack)return;
   GPUPaintScope scope(2);PerfScope perf(PerfLive);++g_meterPerf.meterTicks[2];bool dirty=false;
   const auto& r=masterMeterRect;
   dirty|=paintMeterBars(buffer,window,tr,r.left,r.top,r.right-r.left,r.bottom-r.top,rgb(12,16,19),masterMeterPixels,false,true,masterMeterInk,std::max(6,MulDiv(9,bh,480)));
@@ -7919,7 +7894,7 @@ static void masterFastMeters(){
   meterOnlyPaint=dirty;
 }
 static void paintGraphs(HDC dc){
- if(page==0&&sub==0){masterMeter(dc,selected(),699,149,95,212);return;}
+ if(page==0&&sub==0){masterMeter(dc,apiGetMasterTrack?apiGetMasterTrack(nullptr):nullptr,699,149,95,212);return;}
  if(!graphPage())return;
  RenderCacheScope cache;
  MediaTrack* tr=selected();
@@ -9530,7 +9505,6 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
   apiProjectChangeCount=(int(*)(ReaProject*))load("GetProjectStateChangeCount");
   apiThemeColor=(GetThemeColor_t)load("GetThemeColor");
   apiGetMasterTrack=(GetMasterTrack_t)load("GetMasterTrack");
-  apiMasterVisibility=(GetMasterTrackVisibility_t)load("GetMasterTrackVisibility");
   apiSendCount=(GetTrackNumSends_t)load("GetTrackNumSends");
   apiSendValue=(GetTrackSendInfo_Value_t)load("GetTrackSendInfo_Value");
   apiSetSendValue=(SetTrackSendInfo_Value_t)load("SetTrackSendInfo_Value");
@@ -9585,7 +9559,6 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
   channelViewTakeSource=(decltype(channelViewTakeSource))load("GetMediaItemTake_Source");
   channelViewSourceChannels=(decltype(channelViewSourceChannels))load("GetMediaSourceNumChannels");
   channelViewLoop=(decltype(channelViewLoop))load("GetSet_LoopTimeRange2");
-  channelViewSetMaster=(decltype(channelViewSetMaster))load("SetMasterTrackVisibility");
   channelViewAdjustWindows=(decltype(channelViewAdjustWindows))load("TrackList_AdjustWindows");
   apiJogLocate=(decltype(apiJogLocate))load("SetEditCurPos2");
   apiJogArrange=(decltype(apiJogArrange))load("GetSet_ArrangeView2");

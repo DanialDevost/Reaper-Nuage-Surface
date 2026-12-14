@@ -3,7 +3,7 @@
 local r=reaper
 local dir=({r.get_action_context()})[2]:match('^(.*[\\/])')
 local M=dofile(dir..'ReaNuage_Strip_Container.lua')
-local tracks={} for i=0,r.CountSelectedTracks2(0,true)-1 do tracks[#tracks+1]=r.GetSelectedTrack2(0,i,true) end
+local tracks={} for i=0,r.CountSelectedTracks2(0,false)-1 do tracks[#tracks+1]=r.GetSelectedTrack2(0,i,false) end
 if #tracks==0 then r.MB('Select tracks first.','ReaNuage',0);return end
 if r.GetPlayState()~=0 then r.MB('Stop playback before creating containers.','ReaNuage',0);return end
 local done,errors=0,{}
