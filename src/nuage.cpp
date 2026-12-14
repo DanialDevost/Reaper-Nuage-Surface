@@ -1734,6 +1734,30 @@ static void flatButton(HDC dc,RECT r,const char* text,bool active,bool enabled,c
 static void sectionHeader(HDC dc,RECT r,const char* text,const AutoPalette& p){fill(dc,r,p.header);centered(dc,r,text,p.ink);}
 static bool controlEnabled(int i);
 static bool controlOn(int i);
+// Shared desktop/MFD Operations menu. Unsupported actions remain disabled.
+static void operationsMenu(HWND owner){
+  const char* names[]={"Delete All Automation in Project","Delete Automation of Selected Tracks","Delete Automation in Range","Fill Gaps on Selected Tracks","Fill Gaps with Current Value (Selected Tracks)","Create Initial Parameter Events","Freeze All Trim Automation in Project","Freeze Trim Automation of Selected Tracks","Global Snapshot: Save","Global Snapshot: Apply","Global Snapshot: Remove","Reduce Automation Events","Reduce Automation Events of Selected Tracks","Delete Automation Spikes","Delete Automation Spikes of Selected Tracks"};
+  int cmd=0;bool selected=false;
+  if(apiGetVal&&apiCountTracks&&apiGetTrack)for(int i=0;i<apiCountTracks(nullptr);++i){
+    auto* t=apiGetTrack(nullptr,i);if(t&&apiGetVal(t,"I_SELECTED")>.5){selected=true;break;}
+  }
+  if(selected&&apiTransportSection&&apiTransportEnumAction&&apiJogCommand&&(!apiPlayState||apiPlayState()==0)){
+    if(auto* sec=apiTransportSection(0))for(int i=0;i<100000;++i){
+      const char* name=nullptr;int id=apiTransportEnumAction(sec,i,&name);if(id<=0)break;
+      if(name&&!strcmp(name,"SWS/S&M: Remove all envelopes for selected tracks")){cmd=id;break;}
+    }
+  }
+  HMENU menu=CreatePopupMenu();if(!menu)return;
+  for(int i=0;i<15;++i){
+    if(i==6||i==8||i==11)AppendMenuA(menu,MF_SEPARATOR,0,nullptr);
+    AppendMenuA(menu,MF_STRING|((i==1&&cmd)?0:MF_GRAYED),i+1,names[i]);
+  }
+  POINT pt{};GetCursorPos(&pt);int choice=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY,pt.x,pt.y,0,owner,nullptr);DestroyMenu(menu);
+  if(choice!=2||!cmd||!apiJogCommand)return;
+  if(MessageBoxA(owner,"Remove all track envelopes and their automation from selected tracks?","ReaNuage Automation",MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)!=IDYES)return;
+  if(apiPlayState&&apiPlayState()!=0)return;
+  apiJogCommand(cmd,0);refreshVisibility();refreshAutoActions();
+}
 static LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM w,LPARAM l){
  switch(msg){
  case WM_ERASEBKGND:return 1;
@@ -1743,7 +1767,9 @@ static LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM w,LPARAM l){
  case WM_GETMINMAXINFO:{auto* m=(MINMAXINFO*)l;m->ptMinTrackSize.x=820;m->ptMinTrackSize.y=380;return 0;}
  case WM_MOUSEWHEEL:{presetScroll=std::clamp(presetScroll-(GET_WHEEL_DELTA_WPARAM(w)>0?1:-1),0,std::max(0,(int)occupiedPresets.size()-8));InvalidateRect(h,nullptr,FALSE);return 0;}
  case WM_LBUTTONUP:{RECT r;GetClientRect(h,&r);POINT pt{(short)LOWORD(l),(short)HIWORD(l)};
- for(int i=1;i<count;++i){RECT b=buttonRect(i,r.right);if(PtInRect(&b,pt)){if(controlEnabled(i))execute(i);return 0;}}
+ RECT operations=logicalRect(5,2,122,20,r.right);
+  if(PtInRect(&operations,pt)){operationsMenu(h);InvalidateRect(h,nullptr,FALSE);return 0;}
+  for(int i=1;i<count;++i){RECT b=buttonRect(i,r.right);if(PtInRect(&b,pt)){if(controlEnabled(i))execute(i);return 0;}}
  for(int j=0;j<8&&j+presetScroll<(int)occupiedPresets.size();++j){RECT b=logicalRect(304,91+j*23,192,21,r.right);if(PtInRect(&b,pt)){selectedPreset=occupiedPresets[j+presetScroll];InvalidateRect(h,nullptr,FALSE);return 0;}}
  RECT load=logicalRect(304,275,95,21,r.right),del=logicalRect(401,275,95,21,r.right);
  if(selectedPreset>=0&&apiJogCommand){
@@ -1761,7 +1787,7 @@ static LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM w,LPARAM l){
  HFONT panelSmallFont=CreateFontA(-12,0,0,0,FW_SEMIBOLD,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,"Segoe UI");
  auto oldFont=SelectObject(dc,panelSmallFont);
  sectionHeader(dc,logicalRect(0,0,934,22,width),"",p);
- flatButton(dc,logicalRect(5,2,122,20,width),"Operations",true,true,p);
+ flatButton(dc,logicalRect(5,2,122,20,width),"Operations v",true,true,p);
  centered(dc,logicalRect(132,2,64,20,width),"Passes",p.muted);
  centered(dc,logicalRect(199,2,80,20,width),"Settings",p.muted);
  fill(dc,logicalRect(16,64,902,1,width),p.edge);
@@ -8426,8 +8452,8 @@ static void model(){
   auto button=[&](int x,int y,int w,int h,const char* name,int id){
    add(x,y,w,h,name,"",AutomationPanel::controlEnabled(id)?AutomationBase+id:0,AutomationPanel::controlOn(id));
   };
-  add(6,37,788,23,"Automation");
-  button(8,62,57,33,"Auto",7);
+  add(6,37,600,23,"Automation");add(660,37,132,23,"Operations v","",29300);
+  add(8,62,57,33,"PANEL","",29301,AutomationPanel::window!=nullptr);button(68,62,106,33,"Global",7);
   button(178,62,55,33,"R",1);button(235,62,55,33,"Bypass",6);
   button(292,62,55,33,"W",2);add(349,62,55,33,"W Off");
   button(416,62,57,33,"Touch",3);button(475,62,60,33,"Auto Latch",4);
@@ -8585,6 +8611,8 @@ static void invoke(int a){
  if(a==SoftKeys::Settings&&SoftKeys::group()>=0)SoftKeys::open(SoftKeys::group(),SoftKeys::bank(),0);
  else if(SoftKeys::activePage()&&SoftKeys::pad(a)){if(selectionCtrl())SoftKeys::open(SoftKeys::group(),SoftKeys::bank(),a-SoftKeys::Base);else SoftKeys::run(a);}
  else if(crAction(a))crInvoke(a);
+ else if(page==2&&a==29300)AutomationPanel::operationsMenu(window);
+ else if(page==2&&a==29301)AutomationPanel::show();
  else if(page==2&&a>=AutomationBase&&a<AutomationBase+AutomationPanel::count)AutomationPanel::execute(a-AutomationBase);
  else if(page==4&&a>=2100&&a<2100+ExtraCount)toggleExtraTransport(a-2100);
  else if(page==10&&faderAction(a)){
@@ -8770,8 +8798,8 @@ static void paint(HDC dc,int w,int h){
    }
    if(page==2&&c.y>=37){
       const auto& p=autoPal;
-      if(c.y==37||c.y==98){label(dc,c.name,c.x,c.y,c.w,c.h,13,p.ink,c.y==98,true);continue;}
-      const bool enabled=c.action>=AutomationBase&&c.action<AutomationBase+AutomationPanel::count;
+      if((c.y==37&&!c.action)||c.y==98){label(dc,c.name,c.x,c.y,c.w,c.h,13,p.ink,c.y==98,true);continue;}
+      const bool enabled=c.action!=0;
       const COLORREF bg=!enabled?p.disabled:c.on?p.active:p.face;
       rect(dc,c.x,c.y,c.w,c.h,p.edge);rect(dc,c.x+1,c.y+1,c.w-2,c.h-2,bg);
       label(dc,c.name,c.x+2,c.y,c.w-4,c.h,12,!enabled?p.muted:c.on?contrastInk(bg):p.ink,true,true);continue;
