@@ -2763,6 +2763,30 @@ static NativePanState nativePanState(MediaTrack* tr){
   s.first=std::clamp(s.first,-1.,1.);s.second=std::clamp(s.second,-1.,1.);
   return s;
 }
+// Mode selection is structural, not an automatable pan coordinate.
+static bool nativePanModeAvailable(MediaTrack* tr){
+  return routeValid(tr)&&!isSurfaceMaster(tr)&&apiGetVal&&apiSetVal&&surroundPanFX(tr)<0;
+}
+static Param nativePanModeRead(MediaTrack* tr){
+  if(!nativePanModeAvailable(tr))return {"PAN MODE","--",0.};
+  const int mode=nativePanState(tr).mode;
+  return {"PAN MODE",mode==6?"DUAL PAN":mode==5?"STEREO PAN":mode==0?"CLASSIC":"BALANCE",mode==6?1.:0.};
+}
+static void toggleNativePanMode(MediaTrack* tr){
+  if(!nativePanModeAvailable(tr))return;
+  const int target=nativePanState(tr).mode==6?3:6;
+  const auto peers=qStructuralTargets(tr);
+  const bool undo=apiUndoBegin&&apiUndoEnd;
+  if(undo)apiUndoBegin(nullptr);
+  // Let REAPER own its stored pan positions and mode transitions.
+  if(apiSetVal(tr,"I_PANMODE",target)){
+    for(auto* t:peers)if(nativePanModeAvailable(t))apiSetVal(t,"I_PANMODE",target);
+  }
+  if(undo)apiUndoEnd(nullptr,"ReaNuage stereo pan mode",-1);
+  redrawNuageRacks();
+}
+static bool inlineNativePanModeSlot(){return g_panPage==2&&!isAltHeld();}
+static bool focusNativePanModeSlot(int slot){return slot==2;}
 static NativePanControl nativePanControl(MediaTrack* tr,int page,int layer){
   if(page!=0||layer<0||layer>1||!routeValid(tr))return NativeNone;
   const int mode=nativePanState(tr).mode;
@@ -2853,7 +2877,11 @@ static Param panRead(MediaTrack* tr,int fx,int page,int layer){
   if(page==3&&layer){const auto params=panLFEParams(tr,fx);if(params.empty())return {title,"--",0.};auto p=inlinePanParam(tr,fx,params.front(),title);if(params.size()>1){double sum=0;for(int k:params)sum+=apiFXNormalized(tr,fx,k);p.norm=sum/params.size();p.title="LFE ALL";}return p;}
   return inlinePanParam(tr,fx,panParameter(tr,fx,page,layer),title);
 }
-static Param getInlinePan(MediaTrack* track){return panRead(track,surroundPanFX(track),g_panPage,isAltHeld()?1:0);}
+static Param getInlinePan(MediaTrack* track){
+  const int fx=surroundPanFX(track);
+  if(fx<0&&inlineNativePanModeSlot())return nativePanModeRead(track);
+  return panRead(track,fx,g_panPage,isAltHeld()?1:0);
+}
 // Dream II AIR EQ VST3, based on the supplied exact 33-parameter order.
 // Each original Fairlight Dual Controller EQ page becomes two inline pages:
 // A: band gain / Q, press band-in / shape (plugin bands 2..5)
@@ -5365,7 +5393,10 @@ static EncoderSwitch encoderSwitch(MediaTrack* tr,int panel,int strip){
   }
   if(g_panMode){
     const int fx=surroundPanFX(tr),p=inlinePanSwitchParam(tr,fx);
-    if(fx<0){const auto c=nativePanControl(tr,g_panPage,isAltHeld()?1:0);return {"RESET",nativePanWritable(tr,c),false};}
+    if(fx<0){
+      if(inlineNativePanModeSlot())return {"MODE",nativePanModeAvailable(tr),nativePanState(tr).mode==6};
+      const auto c=nativePanControl(tr,g_panPage,isAltHeld()?1:0);return {"RESET",nativePanWritable(tr,c),false};
+    }
     if(g_panPage==1)return {isAltHeld()?"SELECT":"RESET",fx>=0&&apiFXSetConfig,isAltHeld()&&menu};
     if(g_panPage==8&&isAltHeld())return {"SHAPE",panShapeSteps(tr,fx)>1,false};
     return {"DEFEAT",p>=0,p>=0&&apiFXNormalized&&apiFXNormalized(tr,fx,p)>=.5};
@@ -5486,7 +5517,7 @@ static FocusCell focusCell(MediaTrack* tr,int unit,int index){
     const int page=f.page*4+index/2,layer=index%2;
     if(page>=9)return c;
     const auto& p=panSpecs[page][layer];c.kind=FocusPan;c.fx=surroundPanFX(tr);c.title=p.title;c.dir=p.direction;c.slot=page*2+layer;
-    if(c.fx<0){c.title=nativePanTitle(nativePanControl(tr,page,layer));c.dir=1;return c;}
+    if(c.fx<0){c.title=focusNativePanModeSlot(c.slot)?"PAN MODE":nativePanTitle(nativePanControl(tr,page,layer));c.dir=1;return c;}
     c.param=panParameter(tr,c.fx,page,layer);
     if(page==8&&layer)c.steps=panShapeSteps(tr,c.fx);
     if(page==0&&layer==0){c.toggle=exactPanParam(tr,c.fx,"pan defeat");c.button="DEFEAT";}
@@ -5495,7 +5526,10 @@ static FocusCell focusCell(MediaTrack* tr,int unit,int index){
   return c;
 }
 static Param focusRead(MediaTrack* tr,const FocusCell& c){
-  if(c.kind==FocusPan)return panRead(tr,c.fx,c.slot/2,c.slot%2);
+  if(c.kind==FocusPan){
+    if(c.fx<0&&focusNativePanModeSlot(c.slot))return nativePanModeRead(tr);
+    return panRead(tr,c.fx,c.slot/2,c.slot%2);
+  }
   if(c.kind==FocusModule)return {c.title,c.fixedValue,0.};
   if(c.kind==FocusFX){
     if(!c.fixedValue.empty())return {c.title,c.toggle>=0?c.fixedValue:"--",0.};
@@ -5532,7 +5566,10 @@ static EncoderSwitch focusSwitch(MediaTrack* tr,const FocusCell& c,int panel,int
     const int active=(int)std::lround(apiFXNormalized(tr,fx,p)*(steps-1));
     return {std::to_string(shape+1),true,shape==active};
   }
-  if(c.kind==FocusPan&&c.fx<0)return {"RESET",nativePanWritable(tr,nativePanControl(tr,c.slot/2,c.slot%2)),false};
+  if(c.kind==FocusPan&&c.fx<0){
+    if(focusNativePanModeSlot(c.slot))return {"MODE",nativePanModeAvailable(tr),nativePanState(tr).mode==6};
+    return {"RESET",nativePanWritable(tr,nativePanControl(tr,c.slot/2,c.slot%2)),false};
+  }
   if(c.kind==FocusPan&&c.slot==2)return {"RESET",c.fx>=0&&apiFXSetConfig,false};
   if(c.kind==FocusPan&&c.slot==3)return {"SELECT",c.fx>=0&&apiFXSetConfig,menu};
   if(c.kind==FocusFX&&c.rack==RackEQ){
@@ -5795,7 +5832,10 @@ static void pressFocus(int panel,int strip){
   if(shape>=0){
     const int fx=surroundPanFX(tr),steps=panShapeSteps(tr,fx),p=panParameter(tr,fx,8,1);
     if(p>=0&&steps>1&&apiFXSetNormalized)apiFXSetNormalized(tr,fx,p,shape/(double)(steps-1));
-  }else if(c.kind==FocusPan&&c.fx<0)resetNativePan(tr,nativePanControl(tr,c.slot/2,c.slot%2));
+  }else if(c.kind==FocusPan&&c.fx<0){
+    if(focusNativePanModeSlot(c.slot))toggleNativePanMode(tr);
+    else resetNativePan(tr,nativePanControl(tr,c.slot/2,c.slot%2));
+  }
   else if(c.kind==FocusPan&&c.slot==2)resetPanInputs(tr,c.fx);
   else if(c.kind==FocusPan&&c.slot==3)openPanOutputMenu(panel,strip);
   else if(c.kind==FocusPan&&c.slot==17)stepPanParameter(tr,c.fx,8,1,1);
@@ -7797,7 +7837,7 @@ static void card(int i,const std::string& n,const std::string& v,int a=0,bool on
 }
 
 // Independent Master assignments; do not change the QCon knobset or focus owner.
-enum BindKind {BNone,BFX,BSend,BVolume,BPan,BInsert,BCR,BPanInput,BPanLFE,BPanReset,BModule,BNativePan};
+enum BindKind {BNone,BFX,BSend,BVolume,BPan,BInsert,BCR,BPanInput,BPanLFE,BPanReset,BModule,BNativePan,BNativePanMode};
 struct Binding {
  BindKind kind=BNone; MediaTrack* track=nullptr; std::string trackGuid,destGuid;
  int fx=-1,param=-1,logical=-1,steps=0,dir=1; bool pan=false,sw=false,preSwitch=false,hasFXGuid=false; GUID fxGuid{};int minChoice=0,responseRole=-1;
@@ -7840,6 +7880,7 @@ static bool valid(const Binding& b){
  }
   if(b.kind==BCR)return CRRemote::ready()&&b.track==CRRemote::cached.track&&b.fx==CRRemote::cached.fx&&b.hasFXGuid&&!std::memcmp(&b.fxGuid,&CRRemote::cached.guid,sizeof(GUID))&&b.param>=0&&b.param<apiFXNumParams(b.track,b.fx);
  if(b.kind==BNone||!routeValid(b.track)||selected()!=b.track||b.trackGuid.empty()||focusGuid(b.track)!=b.trackGuid)return false;
+ if(b.kind==BNativePanMode)return nativePanModeAvailable(b.track);
  if(b.kind==BNativePan)return nativePanWritable(b.track,(NativePanControl)b.logical);
  if(b.kind==BFX||b.kind==BInsert||b.kind==BModule){
   if(!b.hasFXGuid||!apiFXGUID||!apiFXCount||b.fx<0)return false;
@@ -7863,6 +7904,7 @@ static double norm(const Binding& b){
  return 0.;
 }
 static bool active(const Binding& b){
+ if(b.kind==BNativePanMode)return nativePanModeAvailable(b.track)&&nativePanState(b.track).mode==6;
  if(b.kind==BFX)return norm(b)>=.5;
  if(b.kind==BSend)return b.preSwitch?auxValue(b.track,nuageRouteSend(b.track,b.logical),"I_SENDMODE",0)!=0:auxValue(b.track,nuageRouteSend(b.track,b.logical),"B_MUTE",1)<.5;
  if(b.kind==BModule)return stripOn(b.track,b.fx,b.logical);
@@ -7884,7 +7926,8 @@ static void write(const Binding& b,double n){
 }
 static void clickBinding(const Binding& b){
  if(!valid(b))return;
- if(b.kind==BNativePan&&b.sw)resetNativePan(b.track,(NativePanControl)b.logical);
+ if(b.kind==BNativePanMode)toggleNativePanMode(b.track);
+ else if(b.kind==BNativePan&&b.sw)resetNativePan(b.track,(NativePanControl)b.logical);
  else if(b.kind==BPanReset)resetPanInputs(b.track,b.fx);
  else if(b.kind==BModule)toggleStrip(b.track,b.logical);
  else if(b.kind==BFX&&b.sw&&b.param==reaGlobal&&surfaceReaEQ(b.track,b.fx))RackBypass::toggle(b.track,RackEQ);
@@ -8199,8 +8242,12 @@ static void model(){
      int pf=surroundPanFX(tr),k=panParameter(tr,pf,pg,layer);
      p=panRead(tr,pf,pg,layer);col=rgb(170,55,55);
      if(pf<0){
-       const auto nc=nativePanControl(tr,pg,layer);if(nc==NativeNone)continue;
-       b=nativePanBind(tr,nc);sw=nativePanBind(tr,nc,true);switchLabel="RESET";
+       if(focusNativePanModeSlot(pg*2+layer)){
+         p=nativePanModeRead(tr);if(nativePanModeAvailable(tr)){sw=base(tr,BNativePanMode);sw.sw=true;}switchLabel="MODE";
+       }else{
+         const auto nc=nativePanControl(tr,pg,layer);if(nc==NativeNone)continue;
+         b=nativePanBind(tr,nc);sw=nativePanBind(tr,nc,true);switchLabel="RESET";
+       }
      }else{
      if(pg==1&&layer){bottom(i,p.title,p.value,apiFXSetConfig?29000:0,false,col);continue;}
      if(pg==1&&!layer&&pf>=0&&apiFXGUID&&apiFXSetConfig){
@@ -9821,7 +9868,10 @@ class ILP2Surface final:public IReaperControlSurface{
         MediaTrack* track=trackAt(g_bank+unit*8+(m[1]-0x20));
         const int fx=surroundPanFX(track);
         const int param=inlinePanSwitchParam(track,fx);
-        if(fx<0)resetNativePan(track,nativePanControl(track,g_panPage,isAltHeld()?1:0));
+        if(fx<0){
+          if(inlineNativePanModeSlot())toggleNativePanMode(track);
+          else resetNativePan(track,nativePanControl(track,g_panPage,isAltHeld()?1:0));
+        }
         else if(g_panPage==1){if(isAltHeld())openPanOutputMenu(unit,strip);else resetPanInputs(track,fx);}
         else if(g_panPage==8&&isAltHeld())stepPanParameter(track,fx,8,1,1);
         else if(track&&fx>=0&&param>=0&&apiFXNormalized&&apiFXSetNormalized){
