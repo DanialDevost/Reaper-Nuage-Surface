@@ -569,7 +569,9 @@ static bool (*reaGetEQParam)(MediaTrack*,int,int,int*,int*,int*,double*)=nullptr
 static int reaActualType(MediaTrack* tr,int fx,int band){
  int type=-1,ordinal=-1,param=-1;double val=0.;
  if(reaGetEQParam&&reaGetEQParam(tr,fx,band*3,&type,&ordinal,&param,&val))return type;
- return reaConfig(tr,fx,"BANDTYPE",band);
+ switch(reaConfig(tr,fx,"BANDTYPE",band)){
+ case 0:return 1;case 8:return 2;case 1:return 4;case 4:return 0;case 3:return 5;default:return -1;
+ }
 }
 static constexpr int reaEnableBase=100000,reaTypeBase=100010,reaPhase=100020,reaGlobal=100021,reaTrim=100022;
 static double reaGainToNorm(double db){double a=std::pow(10.,db/20.);return a<=1?a/2:(a+2)/6;}
@@ -3141,19 +3143,11 @@ static bool reaSurfaceWrite(MediaTrack* tr,int fx,int p,double v){
  if(p>=reaEnableBase&&p<reaEnableBase+6)return apiFXSetConfig(tr,fx,("BANDENABLED"+std::to_string(p-reaEnableBase)).c_str(),v>=.5?"1":"0");
  if(p==reaTypeBase||p==reaTypeBase+3){
   const int b=p-reaTypeBase,k=std::clamp((int)std::lround(v*2),0,2);
-  const int target=k==0?2:k==1?(b==0?1:4):(b==0?0:5);
-  // The default six-band layout supplies all five required filter types.
-  // Translate from the API's type to the plug-in's own configuration enum.
-  int candidate=-1;
-  for(int j=0;j<6;++j){
-   if(reaActualType(tr,fx,j)==target){candidate=reaConfig(tr,fx,"BANDTYPE",j);if(candidate>=0)break;}
-  }
-  // Preserve the mapping even after the only shelf has been changed.
-  static std::map<int,int> typeCodes;
-  for(int j=0;j<6;++j){const int actual=reaActualType(tr,fx,j),code=reaConfig(tr,fx,"BANDTYPE",j);if(actual>=0&&code>=0)typeCodes[actual]=code;}
-  if(candidate<0){auto it=typeCodes.find(target);if(it!=typeCodes.end())candidate=it->second;}
-  if(candidate<0)return false;
-  return apiFXSetConfig(tr,fx,("BANDTYPE"+std::to_string(b)).c_str(),std::to_string(candidate).c_str());
+  // Verified against REAPER 7.86 six-band ReaEQ probe.
+  // Named config IDs differ from TrackFX_GetEQParam type IDs.
+  // Surface order remains Bell, Shelf, Pass.
+  const int codes[2][3]={{8,0,4},{8,1,3}};
+  return apiFXSetConfig(tr,fx,("BANDTYPE"+std::to_string(b)).c_str(),std::to_string(codes[b==3?1:0][k]).c_str());
  }
 
  return false;
