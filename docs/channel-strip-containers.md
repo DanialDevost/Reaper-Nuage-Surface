@@ -34,3 +34,6 @@ normal/alt mappings and Inline assignments are unchanged. Legacy combined
 strip fallback uses the original normal-layer layout. Verify ReaComp's
 empty third-row left cell, Makeup on the right, and anchored Auto Release,
 Auto Makeup and Filter Preview switches, including after module replacement.
+
+## Compact inline Strip rack
+Expanded inline module bodies show only supported live GR and up to the first four ChannelSettings Knob entries in row-major order, arranged in a fixed 2x2 grid. Missing controls remain blank; shorter modules are not padded with invented controls. No anchored switches or extra encoder-mapped controls are drawn. Header bypass/type controls, hardware mapping, Channel Focus and Channel Settings are unchanged. Legacy combined modules retain their first four existing knob bindings.

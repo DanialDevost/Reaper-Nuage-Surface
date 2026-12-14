@@ -5412,6 +5412,17 @@ static std::vector<StripVisualControl> stripVisualControls(MediaTrack* tr,int m,
   std::vector<StripVisualControl> controls;
   const int fx=stripModuleFX(tr,m);const auto* model=stripModel(tr,m);
   if(!stripAvailable(tr,fx,m))return controls;
+  if(!focus&&model){
+    // Inline preview comes from the visual map, never the encoder pages.
+    // Keep exactly the first four declared knobs, even when a binding
+    // is unavailable (leave its cell blank rather than pulling in another).
+    for(const auto& id:model->settings.inlineKnobs()){
+      const auto* p=model->param(id);
+      const int index=stripParam(tr,fx,p);
+      controls.push_back({stripMappedRead(tr,fx,p),index,id,p&&p->kind=="toggle"});
+    }
+    return controls;
+  }
   if(!focus)for(int k=0;k<2;++k){
     auto* p=stripInlineProfile(tr,m,k!=0);
     auto v=stripRead(tr,fx,m,k!=0);if(!model)v.title=stripSpecs[m].labels[k];
@@ -5421,9 +5432,10 @@ static std::vector<StripVisualControl> stripVisualControls(MediaTrack* tr,int m,
     const auto d=mappedDynSpec(tr,m,j,alt);if(!d.label||!d.param)continue;
     const auto* p=dynProfile(tr,m,d.param);
     auto v=model?mappedDynRead(tr,fx,m,d):dynRead(tr,fx,d);
-    if(focus||std::count_if(controls.begin(),controls.end(),[](const StripVisualControl& c){return !c.toggle;})<6)
+    if(focus||controls.size()<4)
       addStripVisual(controls,v,dynParam(tr,fx,m,d.param),d.param,p&&p->kind=="toggle");
   }
+  if(!focus)return controls; // legacy preview also has no extra switches
   // Keep parameter-specific push switches independent of their knob.
   for(int j=1;j<8;++j){
     const auto d=mappedDynSpec(tr,m,j,alt);if(!d.toggle)continue;
@@ -5431,11 +5443,6 @@ static std::vector<StripVisualControl> stripVisualControls(MediaTrack* tr,int m,
     const int i=dynParam(tr,fx,m,d.toggle);
     if(i<0||!apiFXNormalized)continue;
     addStripVisual(controls,{d.button?d.button:"ON",apiFXNormalized(tr,fx,i)>=.5?"ON":"OFF",apiFXNormalized(tr,fx,i)},i,p?p->id.c_str():d.toggle,true);
-  }
-  if(!focus)for(int k=0;k<2;++k){
-    const auto* p=stripInlineSwitch(tr,m,k!=0);
-    const int i=p?stripParam(tr,fx,p):m==1&&!model?compAutoParam(tr,fx,k!=0):-1;
-    if(i>=0&&apiFXNormalized)addStripVisual(controls,{p?p->label:(k?"AM":"AR"),"ON",apiFXNormalized(tr,fx,i)},i,p?p->id.c_str():nullptr,true);
   }
   return controls;
 }
@@ -5545,19 +5552,27 @@ static void paintStripBody(HDC dc,MediaTrack* tr,int panel,int strip,int m,int x
   // its stable original layout instead of rearranging it when Alt is held.
   const auto controls=stripVisualControls(tr,m,focus,focus?false:alt);
   std::vector<StripVisualControl> knobs,switches;
-  for(const auto& c:controls)(c.toggle?switches:knobs).push_back(c);
+  for(const auto& c:controls){
+    // A toggle explicitly declared as a Knob remains a knob-shaped
+    // preview cell, with toggle hit behavior. No separate switch rows.
+    if(!focus){if(knobs.size()<4)knobs.push_back(c);}
+    else (c.toggle?switches:knobs).push_back(c);
+  }
   const int fs=std::clamp(h/17,8,11),swH=std::max(11,fs+3);
   const int swCols=std::max(1,std::min(4,w/38));
   const int swRows=((int)switches.size()+swCols-1)/swCols;
   const int bottom=y+h-2,swTop=bottom-swRows*swH;
-  const int rows=((int)knobs.size()+1)/2;
+  // Same two-row geometry for every inline processor, even if it has
+  // only two or three controls. Focus retains its full layout.
+  const int rows=focus?((int)knobs.size()+1)/2:2;
   const int rowH=rows?std::max(1,(swTop-top)/rows):0;
   auto hit=[&](const StripVisualControl& c,int bx,int by,int bw,int bh){
-    if(bw>0&&bh>0)g_stripHits[panel].push_back({{bx,by,bx+bw,by+bh},tr,fx,m,strip,c.param,c.id,c.toggle,focus});
+    if(c.param>=0&&c.read.value!="--"&&bw>0&&bh>0)g_stripHits[panel].push_back({{bx,by,bx+bw,by+bh},tr,fx,m,strip,c.param,c.id,c.toggle,focus});
   };
   for(int i=0;i<(int)knobs.size();++i){
     const auto& c=knobs[i];const int bx=x+(i%2)*w/2,by=top+(i/2)*rowH,bw=w/2;
     if(rowH<12)break;
+    if(c.param<0||c.read.value=="--")continue;
     const int textH=std::max(6,std::min(fs+1,rowH/3)),radius=std::max(0,std::min({focus?18:13,bw/2-3,(rowH-2*textH-2)/2}));
     const int cy=by+radius+1;
     if(radius>=3)paintStripKnob(dc,bx+bw/2,cy,radius,c.read.norm,base,fg);

@@ -161,6 +161,13 @@ struct SettingsLayout {
   std::map<std::pair<int,int>,std::string> knobs;
   std::multimap<std::string,std::string> switches; // anchor parameter -> switch parameter
   int rows=0;
+  // Compact rack preview: first four declared knob cells in row-major
+  // order. Anchored switches are not additional preview controls.
+  std::vector<std::string> inlineKnobs()const{
+    std::vector<std::string> ids;
+    for(const auto& cell:knobs){if(ids.size()==4)break;ids.push_back(cell.second);}
+    return ids;
+  }
 };
 struct Model {
   std::string id,name,original,identity,meter,meterKey,meterIdent,meterName;

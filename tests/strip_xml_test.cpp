@@ -30,6 +30,14 @@ int main(int argc,char** argv){
     check(gate->settings.rows==6&&gate->settings.knobs.size()==11);
     check(comp->settings.rows==6&&comp->settings.knobs.size()==11);
     check(comp->settings.knobs.count({3,1})==0);
+    check(comp->settings.inlineKnobs()==std::vector<std::string>({"0:_Threshold","1:_Ratio","2:_Attack","3:_Release"}));
+    check(gate->settings.inlineKnobs()==std::vector<std::string>({"0:_Threshold","2:_Release","1:_Attack","9:_Dry"}));
+    check(limit->settings.inlineKnobs()==std::vector<std::string>({"0:_Threshold","2:_Release","1:_Ceiling"}));
+    for(const auto& m:models){
+      const auto preview=m.settings.inlineKnobs();
+      check(preview.size()==std::min(size_t(4),m.settings.knobs.size()));
+      size_t i=0;for(const auto& cell:m.settings.knobs){if(i==preview.size())break;check(preview[i++]==cell.second);}
+    }
     check(comp->settings.knobs.at({3,2})=="11:_Wet");
     check(comp->settings.knobs.at({4,2})=="13:_RMS_size");
     check(comp->settings.knobs.at({6,1})=="10:_Dry");
