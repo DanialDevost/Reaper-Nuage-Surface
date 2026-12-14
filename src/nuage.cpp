@@ -4310,6 +4310,213 @@ static void qFXEnable(MediaTrack* tr,int fx,bool enabled){
   apiFXSetEnabled(tr,fx,enabled);
   for(const auto& x:peers)if(!apiFXGetEnabled||apiFXGetEnabled(x.first,x.second)!=enabled)apiFXSetEnabled(x.first,x.second,enabled);
 }
+// Collective bypass. The track owns the recall list so undo, project changes
+// and saving a bypassed session do not depend on the lifetime of a surface.
+namespace RackBypass {
+static bool (*sendString)(MediaTrack*,int,int,const char*,char*,bool)=nullptr;
+static void (*newGuid)(GUID*)=nullptr;
+static constexpr int MasterAction=29200;
+static constexpr int channelRacks[]={-1,RackEQ,RackStrip,RackSends,RackCues,-1,RackInserts,RackPre};
+static const char* key(int rack){
+ switch(rack){
+  case RackPre:return "P_EXT:ReaNuage_Bypass_Pre";
+  case RackEQ:return "P_EXT:ReaNuage_Bypass_EQ";
+  case RackStrip:return "P_EXT:ReaNuage_Bypass_Dyn";
+  case RackInserts:return "P_EXT:ReaNuage_Bypass_Inserts";
+  case RackSends:return "P_EXT:ReaNuage_Bypass_Sends";
+  case RackCues:return "P_EXT:ReaNuage_Bypass_Cues";
+  default:return nullptr;
+ }
+}
+static constexpr size_t capacity=16384;
+static std::string read(MediaTrack* t,int rack){
+ if(!t||!apiTrackString||!key(rack))return {};
+ char buf[capacity];buf[0]=0;
+ if(!apiTrackString(t,key(rack),buf,false))return {};
+ buf[capacity-1]=0;return buf;
+}
+static bool active(MediaTrack* t,int rack){return read(t,rack).rfind("v1|",0)==0;}
+static bool save(MediaTrack* t,int rack,std::string data){
+ if(data.size()>=capacity-1||!apiTrackString)return false;
+ apiTrackString(t,key(rack),data.data(),true);
+ return read(t,rack)==data;
+}
+// A route replaced in-place, even with the same destination, must never
+// inherit an unmute. Tag only active sends at the moment we bypass them.
+static std::string sendId(MediaTrack* t,int send,bool create){
+ if(!sendString)return {};
+ constexpr auto name="P_EXT:ReaNuage_BypassRoute";
+ char buf[128]{};
+ if(create){
+  if(!newGuid)return {};
+  GUID g{};newGuid(&g);const auto* bytes=reinterpret_cast<const unsigned char*>(&g);
+  for(int i=0;i<16;++i)std::snprintf(buf+2*i,3,"%02x",unsigned(bytes[i]));
+  if(!sendString(t,0,send,name,buf,true))return {};
+  buf[0]=0;
+ }
+ if(!sendString(t,0,send,name,buf,false)||std::strlen(buf)!=32)return {};
+ return buf;
+}
+enum Kind {Effect,Parameter,Band,Polarity,Send};
+struct Member {Kind kind;int index,param;std::string id;};
+static bool on(MediaTrack* t,const Member& m){
+ switch(m.kind){
+  case Effect:return apiFXGetEnabled(t,m.index);
+  case Parameter:return nativeFXNormalized(t,m.index,m.param)>=.5;
+  case Band:return reaConfig(t,m.index,"BANDENABLED",m.param)>0;
+  case Polarity:return apiGetVal(t,"B_PHASE")>.5;
+  case Send:return auxValue(t,m.index,"B_MUTE",1.)<.5;
+ }
+ return false;
+}
+static bool set(MediaTrack* t,const Member& m,bool enable){
+ if(on(t,m)==enable)return true;
+ switch(m.kind){
+  case Effect:apiFXSetEnabled(t,m.index,enable);break;
+  case Parameter:
+   if(!apiFXSetNormalized(t,m.index,m.param,enable?1.:0.))return false;
+   if(PluginEdit::endEdit)PluginEdit::endEdit(t,m.index,m.param);
+   break;
+  case Band:if(!reaSurfaceWrite(t,m.index,reaEnableBase+m.param,enable?1.:0.))return false;break;
+  case Polarity:if(!apiSetVal(t,"B_PHASE",enable?1.:0.))return false;break;
+  case Send:apiToggleSendUIMute(t,sendUIIndex(t,m.index));break;
+ }
+ return on(t,m)==enable;
+}
+// Resolve current members by identity, never by a previously cached FX index.
+// Only the enable switches changed by this command belong in its recall list.
+static std::vector<Member> collect(MediaTrack* t,int rack,bool restore,int& failed){
+ std::vector<Member> out;
+ auto fxMember=[&](Kind kind,int fx,int p=-1){
+  if(fx<0)return;
+  if(kind==Effect&&(!apiFXGetEnabled||!apiFXSetEnabled))return;
+  if(kind==Parameter&&(p<0||!nativeFXNormalized||!apiFXSetNormalized))return;
+  if(kind==Band&&(!apiFXSetConfig||reaConfig(t,fx,"BANDENABLED",p)<0))return;
+  if(kind==Polarity&&(!apiGetVal||!apiSetVal))return;
+  auto id=stripGuid(t,fx);if(id.empty())return;
+  id+="."+std::to_string(int(kind))+"."+std::to_string(p);
+  Member m{kind,fx,p,id};
+  if(restore||on(t,m))out.push_back(m);
+ };
+ if(rack==RackInserts&&apiFXCount){
+  const auto strip=stripResolved(t);
+  const int eq=channelEQFX(t),pre=channelPreFX(t),pan=surroundPanFX(t);
+  for(int fx=0,n=apiFXCount(t);fx<n;++fx){
+   if(fx==strip.container||fx==strip.legacy||fx==eq||fx==pre||fx==pan||
+      std::find(strip.fx.begin(),strip.fx.end(),fx)!=strip.fx.end())continue;
+   if(lowerParam(insertIdentity(t,fx)).find("reasurroundpan")!=std::string::npos||
+      lowerParam(insertName(t,fx)).find("reasurroundpan")!=std::string::npos)continue;
+   fxMember(Effect,fx);
+  }
+ }else if(rack==RackStrip){
+  // The managed container can also contain the EQ. Leave its parent enabled.
+  const auto strip=stripResolved(t);
+  for(int role=0;role<5;++role){
+   if(strip.fx[role]>=0)fxMember(Effect,strip.fx[role]);
+   else if(strip.legacy>=0)fxMember(Parameter,strip.legacy,preParam(t,strip.legacy,stripSpecs[role].enabled));
+  }
+ }else if(rack==RackEQ||rack==RackPre){
+  const bool eq=rack==RackEQ;const int fx=eq?channelEQFX(t):channelPreFX(t);
+  if(fx>=0&&surfaceReaEQ(t,fx)){
+   for(int i=eq?0:4;i<(eq?4:6);++i)fxMember(Band,fx,i);
+   if(!eq)fxMember(Polarity,fx);
+  }else if(fx>=0)fxMember(Parameter,fx,preParam(t,fx,eq?"EQ Enabled":"Pre Enabled"));
+ }else if((rack==RackSends||rack==RackCues)&&apiToggleSendUIMute){
+  const int first=rack==RackCues?16:0,last=rack==RackCues?20:8;
+  for(auto [slot,send]:nuageSendSlots(t)){
+   if(slot<first||slot>=last||!auxSendValid(t,send))continue;
+   auto* dest=nuageSendDest(t,send);if(!routeValid(dest))continue;
+   const auto guid=focusGuid(dest);if(guid.empty())continue;
+   Member m{Send,send,slot,{}};
+   if(!restore&&!on(t,m))continue;
+   const auto id=sendId(t,send,!restore);if(id.empty()){if(!restore)++failed;continue;}
+   m.id=id+"."+guid;out.push_back(m);
+  }
+ }
+ return out;
+}
+static void toggle(MediaTrack* track,int rack){
+ if(!key(rack)||!routeValid(track)||isSurfaceMaster(track)||!apiTrackString)return;
+ if((rack==RackSends||rack==RackCues)&&(!sendString||!newGuid||!apiToggleSendUIMute)){
+  routeNotice("Rack bypass: send support unavailable");return;
+ }
+ auto tracks=qStructuralTargets(track);tracks.insert(tracks.begin(),track);
+ // A mixed Q-Link selection recalls outstanding snapshots first. Never
+ // invert another channel's existing bypass or copy the leader's settings.
+ bool restore=false;
+ for(auto* t:tracks)if(active(t,rack)){restore=true;break;}
+ const bool undo=apiUndoBegin&&apiUndoEnd;
+ if(undo)apiUndoBegin(nullptr);
+ int done=0,failed=0,missing=0;
+ {
+  JogRefreshScope guard;
+  for(auto* t:tracks){
+   if(!routeValid(t)||isSurfaceMaster(t))continue;
+   const auto old=read(t,rack);
+   if(restore&&old.empty())continue;
+   if(!old.empty()&&old.rfind("v1|",0)!=0){++failed;continue;}
+   auto members=collect(t,rack,restore,failed);
+   if(!restore){
+    if(members.empty())continue;
+    std::string data="v1|";
+    for(const auto& m:members)data+=m.id+"|";
+    if(!save(t,rack,data)){++failed;continue;}
+   }
+   std::string pending="v1|";int matched=0;
+   for(const auto& m:members){
+    if(restore&&old.find("|"+m.id+"|")==std::string::npos)continue;
+    ++matched;
+    const bool ok=set(t,m,restore);
+    if(ok)++done;else ++failed;
+    if(ok!=restore)pending+=m.id+"|";
+   }
+   if(restore){
+    missing+=std::max(0,int(std::count(old.begin(),old.end(),'|'))-1-matched);
+   }
+   // Keep only changes we made, or the subset that still needs restoring.
+   if(pending=="v1|")pending.clear();
+   if((restore||pending!=read(t,rack))&&!save(t,rack,pending))++failed;
+  }
+ }
+ if(undo)apiUndoEnd(nullptr,restore?"ReaNuage: Restore rack":"ReaNuage: Bypass rack",-1);
+ if(failed)routeNotice("Rack bypass: some changes failed. Check the rack or undo.");
+ else if(missing)routeNotice("Rack restored. Removed or replaced items skipped.");
+ else if(!done&&!restore)routeNotice("No active rack items to bypass");
+ redrawNuageRacks();
+}
+static bool shortcut(int rack){
+ if(!isShiftHeld()||!key(rack))return false;
+ MediaTrack* t=channelSettingsSelection();
+ if(!routeValid(t))routeNotice("Select a channel for rack bypass");
+ else toggle(t,rack);
+ return true;
+}
+struct Hit {RECT box;MediaTrack* track;int strip,rack;};
+static std::vector<Hit> hits[2];
+static void button(HDC dc,int x,int y,int w,int h,bool lit,const char* name){
+ rect(dc,x,y,w,h,lit?rgb(255,205,49):rgb(41,43,45));
+ label(dc,name,x,y,w,h,std::clamp(h-3,8,12),lit?rgb(26,22,8):rgb(216,219,222),true,true);
+}
+static int header(HDC dc,int panel,MediaTrack* t,int rack,int strip,int x,int y,int w,int h,const char* caption=nullptr){
+ if(!t||!key(rack)||w<52||h<9)return 0;
+ const int bw=caption?w-6:w<108?16:std::clamp(w/4,26,38),bx=x+w-bw-3;
+ button(dc,bx,y+1,bw,h-2,active(t,rack),caption?caption:bw<20?"B":"BYP");
+ hits[panel].push_back({{bx,y+1,bx+bw,y+h-1},t,strip,rack});
+ return bw+4;
+}
+static bool click(int panel,int x,int y){
+ if(panel<0||panel>=2||PluginEdit::active(panel))return false;
+ for(const auto& hit:hits[panel]){
+  if(!PtInRect(&hit.box,POINT{x,y}))continue;
+  if(unitFocused(panel)!=(hit.strip<0))return true;
+  auto* t=hit.strip<0?unitFocusTrack(panel):trackAt(g_bank+panel*8+hit.strip);
+  if(t==hit.track&&routeValid(t))toggle(t,hit.rack);
+  return true;
+ }
+ return false;
+}
+} // namespace RackBypass
+
 static void qStructuralNotice(const char* operation,int done,int skipped){
   if(!skipped)return;
   const auto message=std::string("Q-Link ")+operation+": "+std::to_string(done)+" applied, "+std::to_string(skipped)+" skipped";
@@ -4995,6 +5202,7 @@ static void finishStripOrderDrag(HWND hwnd,int x,int y,bool cancel){
   if(drag.role==5){
     const int fx=channelEQFX(tr);if(fx<0)return;
     if(drag.menu&&apiFXShow)apiFXShow(tr,fx,3);
+    else if(surfaceReaEQ(tr,fx)||RackBypass::active(tr,RackEQ))RackBypass::toggle(tr,RackEQ);
     else{const int p=preParam(tr,fx,"EQ Enabled");if(p>=0&&apiFXNormalized){if(apiUndoBegin&&apiUndoEnd)apiUndoBegin(nullptr);qFXWrite(tr,fx,p,apiFXNormalized(tr,fx,p)<.5?1.:0.,true);if(apiUndoBegin&&apiUndoEnd)apiUndoEnd(nullptr,"ReaNuage EQ enable",-1);}}
   }else{
     const int role=drag.role,fx=stripModuleFX(tr,role);
@@ -6448,7 +6656,8 @@ static void paintChannelOverview(HDC dc,MediaTrack* tr,int panel,int x,int y,int
     const int rack=columns[col],left=x+col*w/6,right=x+(col+1)*w/6,cw=right-left;
     if(cw<10)continue;
     consoleRackHeader(dc,left+1,y+1,cw-2,hh,head,rack==selected);
-    label(dc,names[col],left+2,y+1,cw-4,hh,font,contrastInk(head),true,true);
+    const int byp=RackBypass::header(dc,panel,tr,rack,-1,left+1,y+1,cw-2,hh);
+    label(dc,names[col],left+2,y+1,cw-4-byp,hh,font,contrastInk(head),true,true);
     
     for(int row=0;row<9;++row){
       const int sy=y+hh+3+row*pitch,sh=std::max(1,pitch-2);
@@ -6557,7 +6766,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
   std::array<MeterPixels,8> previousPixels{};
   for(int i=0;i<8;++i){previousTracks[i]=g_liveMeters[panel][i].tr;previousPixels[i]=g_liveMeters[panel][i].pixels;}
   g_gpu[panel].clearCurves();g_gpu[panel].setSceneScale(1.f,1.f);
-  g_liveGR[panel].clear();g_stripHits[panel].clear();g_stripOrderHits[panel].clear();g_focusMeter[panel]=FocusMeter{};for(auto& m:g_liveMeters[panel])m=LiveMeterLayout{};
+  g_liveGR[panel].clear();g_stripHits[panel].clear();g_stripOrderHits[panel].clear();RackBypass::hits[panel].clear();g_focusMeter[panel]=FocusMeter{};for(auto& m:g_liveMeters[panel])m=LiveMeterLayout{};
   RECT bounds{};GetClientRect(hwnd,&bounds);
   const int width=std::max(1,(int)bounds.right),height=std::max(1,(int)bounds.bottom);
   auto Y=[height](int y){return (int)std::lround(y*height/768.0);};
@@ -6607,7 +6816,8 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
       else{auto ob=SelectObject(dc,cachedBrush(lampColor));auto op=SelectObject(dc,GetStockObject(NULL_PEN));
         Ellipse(dc,x+7,ly,x+7+lamp,ly+lamp);SelectObject(dc,op);SelectObject(dc,ob);}
       std::string rn=g_rackNames[r];for(char& c:rn)if(c>='a'&&c<='z')c-=32;
-      label(dc,rn,x+7+lamp+5,top,w-7-lamp-9,hh,font(10),hi,false,true);
+      const int byp=RackBypass::header(dc,panel,tr,r,i,x,top,w,hh);
+      label(dc,rn,x+7+lamp+5,top,w-7-lamp-9-byp,hh,std::min(font(10),std::max(8,(w-lamp-16-byp)/5)),hi,false,true);
       if(!expanded)continue;
       const int start=designTop+20+(r==RackEQ?NuageEQGraphH:0);
       rect(dc,x,Y(designTop+20),w,Y(designTop+20+rackContentHeight(r))-Y(designTop+20),shade(base,i%2?-19:-12));
@@ -6879,7 +7089,10 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
     const int panelTop=Y(52),panelBottom=encoder-Y(35);
     rect(dc,contentX-3,panelTop-3,contentW+6,panelBottom-panelTop+6,recess);
     consoleBevel(dc,contentX-3,panelTop-3,contentW+6,panelBottom-panelTop+6,base);
-    label(dc,std::string("Channel: ")+(focus?trackName(focus,0):"No channel selected"),contentX,Y(12),contentW,Y(34),font(22),contrastInk(shade(base,-38)),true,true);
+    const int reserve=std::clamp(contentW/6,75,102);
+    label(dc,std::string("Channel: ")+(focus?trackName(focus,0):"No channel selected"),contentX+reserve,Y(12),std::max(1,contentW-reserve*2),Y(34),font(22),contrastInk(shade(base,-38)),true,true);
+    RackBypass::header(dc,panel,focus,RackEQ,-1,contentX,Y(15),reserve,Y(26),"EQ BYP");
+    RackBypass::header(dc,panel,focus,RackStrip,-1,contentRight-reserve,Y(15),reserve,Y(26),"DYN BYP");
     paintChannelOverview(dc,focus,panel,contentX,panelTop,contentW,Y(218),base,ink);
     const int focusEQFX=channelEQFX(focus);
     const bool nativeEQFocus=(rack==RackEQ||rack==RackPre)&&surfaceReaEQ(focus,focusEQFX);
@@ -7185,6 +7398,7 @@ static LRESULT CALLBACK winProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
       const int px=(short)LOWORD(lp),py=(short)HIWORD(lp);
       if(PluginEdit::active(panel)&&py>=(int)std::lround(755*b.bottom/768.0)){PluginEdit::editor(panel);return 0;}
       if(routeMenuClick(panel,px,py,(int)b.right,(int)b.bottom))return 0;
+      if(RackBypass::click(panel,px,py))return 0;
       if(startStripOrderDrag(hwnd,panel,px,py))return 0;
       if(unitFocused(panel)){if(!PluginEdit::active(panel))beginStripBody(hwnd,panel,px,py,true);return 0;}
       if(panel>=0&&panel<2&&b.right>0&&px>=0&&px<b.right){
@@ -7750,15 +7964,20 @@ static void model(){
   add(5,39,163,32,tr?trackName(tr,0):"No channel","",0,false,tr?channelTextColor(tr):rgb(55,55,55));
   for(int i=0;i<8;++i)add(171+i*78,39,76,32,tabs[i],"",200+i,sub==i);
   add(5,75,62,32,"REAPER","",tr?43:0,g_channelSettings);
-  if(tr&&(sub==1||sub==2||sub==5)){
-   int fx=sub==5?surroundPanFX(tr):sub==1?channelEQFX(tr):stripModuleFX(tr,std::clamp(processingPage,0,4));
-   int param=sub==1?preParam(tr,fx,"EQ Enabled"):sub==2?preParam(tr,fx,stripSpecs[std::clamp(processingPage,0,4)].enabled):exactPanParam(tr,fx,"pan defeat");
-   Binding b=sub==2&&stripModel(tr,processingPage)?moduleBind(tr,processingPage):fxBind(tr,fx,param,2,1,true);
-   if(b.kind!=BNone){bindings[690]=b;add(684,75,56,32,"BYP","",690,sub==5?active(b):!active(b));}
-   if(sub==2)add(743,75,52,32,"TYPE","",29100);else add(743,75,52,32,"Preset");
+  if(tr&&sub>=0&&sub<8){
+   const int rack=RackBypass::channelRacks[sub];
+   if(RackBypass::key(rack))add(666,75,74,32,"BYP ALL","",RackBypass::MasterAction+rack,RackBypass::active(tr,rack));
+   if(sub==2||sub==5){
+    const int role=std::clamp(processingPage,0,4),fx=sub==5?surroundPanFX(tr):stripModuleFX(tr,role);
+    const int param=sub==5?exactPanParam(tr,fx,"pan defeat"):preParam(tr,fx,stripSpecs[role].enabled);
+    Binding b=sub==2&&stripModel(tr,role)?moduleBind(tr,role):fxBind(tr,fx,param,2,1,true);
+    if(b.kind!=BNone){bindings[690]=b;add(sub==2?606:684,75,56,32,sub==2?"MOD IN":"BYP","",690,active(b));}
+   }
+   if(sub==2)add(743,75,52,32,"TYPE","",29100);
+   if(sub==1||sub==5)add(743,75,52,32,"Preset");
   }
   if(sub==1){add(74,75,140,32,"GAIN / FREQ","",240,processingPage==0);add(217,75,140,32,"TYPE / Q","",241,processingPage==1);}
-  if(sub==2){for(int i=0;i<5;++i)add(74+i*114,75,111,32,stripSpecs[i].title,"",240+i,processingPage==i);add(644,75,38,32,"ALT","",245,dynAlt||isAltHeld());}
+  if(sub==2){for(int i=0;i<5;++i)add(74+i*98,75,95,32,stripSpecs[i].title,"",240+i,processingPage==i);add(565,75,38,32,"ALT","",245,dynAlt||isAltHeld());}
   if(sub==3||sub==5||sub==6){int count=sub==5?3:2;for(int i=0;i<count;++i)add(74+i*153,75,149,32,sub==3?(i==0?"LEVEL":"PAN"):sub==6?(i==0?"INSERT 1-8":"INSERT 9-16"):"Page "+std::to_string(i+1),"",240+i,processingPage==i);}
   if(tr&&sub==0){
    const int fx=channelPreFX(tr);
@@ -8052,6 +8271,11 @@ static void refresh(bool force=false){
  if(force||sig!=fingerprint){fingerprint=std::move(sig);meterOnlyPaint=false;InvalidateRect(window,nullptr,FALSE);}
 }
 static void invoke(int a){
+ if(page==0&&a>=RackBypass::MasterAction&&a<RackBypass::MasterAction+RackCount){
+  auto* t=selected();
+  if(t&&pressedTrack==focusGuid(t))RackBypass::toggle(t,a-RackBypass::MasterAction);
+  refresh(true);return;
+ }
  if(a==29100&&page==0&&sub==2){MediaTrack* tr=selected();if(!routeValid(tr)||channelStripFX(tr)>=0)return;int role=std::clamp(processingPage,0,4);SelectionIdentity sel;sel.set(tr);const int state=apiProjectChangeCount?apiProjectChangeCount(nullptr):-1;HMENU menu=CreatePopupMenu();if(!menu)return;std::vector<std::string> ids{""};AppendMenuA(menu,MF_STRING,1,"No Module");auto cur=stripModel(tr,role);for(auto& m:g_stripModels)if(m.role==role){ids.push_back(m.id);AppendMenuA(menu,MF_STRING|(cur==&m?MF_CHECKED:0),(UINT_PTR)ids.size(),m.name.c_str());}POINT pt{};GetCursorPos(&pt);int pick=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY,pt.x,pt.y,0,window,nullptr);DestroyMenu(menu);if(pick>0&&pick<=(int)ids.size()&&sel.get()==selected()&&(!apiProjectChangeCount||state==apiProjectChangeCount(nullptr)))selectStrip(tr,role,ids[pick-1]);refresh(true);return;}
  if(page==0&&sub==5&&a>=29000&&a<29042){
   MediaTrack* tr=selected();const int fx=surroundPanFX(tr);
@@ -8281,6 +8505,9 @@ static void paint(HDC dc,int w,int h){
     if(c.on){line(dc,c.x+1,c.y+c.h-2,c.x+c.w-1,c.y+c.h-2,accent,2);}
    }
    continue;
+  }
+  if(page==0&&c.action>=RackBypass::MasterAction&&c.action<RackBypass::MasterAction+RackCount){
+   RackBypass::button(dc,c.x,c.y,c.w,c.h,c.on,"BYP ALL");continue;
   }
   COLORREF bg=c.on?c.color:rgb(17,17,17);if(c.y<110&&c.action)bg=c.on?rgb(176,182,183):rgb(68,70,71);if(c.y>=400&&!c.action&&c.value.empty())bg=rgb(55,57,55);rect(dc,c.x,c.y,c.w,c.h,bg);if(c.y<110&&c.action){for(int k=0;k<c.h;++k){int level=(c.on?190:91)-k*(c.on?40:42)/std::max(1,c.h);line(dc,c.x+1,c.y+k,c.x+c.w-2,c.y+k,rgb(level,level,level));}}
   line(dc,c.x,c.y,c.x+c.w,c.y,c.on?rgb(180,180,180):rgb(100,100,100));line(dc,c.x,c.y,c.x,c.y+c.h,rgb(80,80,80));
@@ -9102,7 +9329,7 @@ class ILP2Surface final:public IReaperControlSurface{
       if(down){
         const bool alt=isAltMomentary();
         const int rack=note==0x28?(alt?RackPre:RackRouting):note==0x29?(alt?RackCues:RackSends):note==0x2A?-1:note==0x2B?(alt?RackStrip:RackInserts):note==0x2C?(alt?RackPre:RackEQ):(alt?RackVCA:RackStrip);
-        assignSurfaceRack(rack,note,source);
+        if(!RackBypass::shortcut(rack))assignSurfaceRack(rack,note,source);
       }
     }else if(note==0x30||note==0x31){
       if(down){const int delta=note==0x30?-1:1;if(!stepKnobsetPage(delta,source)&&!g_rackPreviewMode)bankBy(delta);}
@@ -9288,7 +9515,7 @@ class ILP2Surface final:public IReaperControlSurface{
     else if(op>=21&&op<=29){
       const int racks[]={RackVCA,RackPre,RackRouting,-1,RackSends,RackCues,RackInserts,RackStrip,RackEQ};
       const int notes[]={0x2D,0x28,0x28,0x2A,0x29,0x29,0x2B,0x2D,0x2C};
-      assignSurfaceRack(racks[op-21],notes[op-21]);
+      if(!RackBypass::shortcut(racks[op-21]))assignSurfaceRack(racks[op-21],notes[op-21]);
     }else if(op==31){const int editor=PluginEdit::target(-1);if(editor>=0){if(isShiftHeld())PluginEdit::editor(editor);else PluginEdit::close(editor,true);}else{resetSelectDoublePress();toggleChannelFocus();}}
     else if(op==84||op==85)PluginEdit::choose(op-84);
     else if(op==32){
@@ -9889,6 +10116,8 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
   apiGroupHigh=(decltype(apiGroupHigh))load("GetSetTrackGroupMembershipHigh");
   apiProjectString=(decltype(apiProjectString))load("GetSetProjectInfo_String");
   apiTrackString=(decltype(apiTrackString))load("GetSetMediaTrackInfo_String");
+  RackBypass::sendString=(decltype(RackBypass::sendString))load("GetSetTrackSendInfo_String");
+  RackBypass::newGuid=(decltype(RackBypass::newGuid))load("genGuid");
   apiFXGetEnabled=(decltype(apiFXGetEnabled))load("TrackFX_GetEnabled");
   apiFXSetEnabled=(decltype(apiFXSetEnabled))load("TrackFX_SetEnabled");
   apiFXGetOpen=(decltype(apiFXGetOpen))load("TrackFX_GetOpen");
