@@ -563,11 +563,29 @@ static bool fxAutomationValue(MediaTrack* tr,int fx,int param,double& value){
  if(!std::isfinite(raw)||!std::isfinite(lo)||!std::isfinite(hi)||hi<=lo)return false;
  value=std::clamp((raw-lo)/(hi-lo),0.,1.);return true;
 }
+static bool surfaceReaEQ(MediaTrack* tr,int fx);
+static int reaConfig(MediaTrack* tr,int fx,const char* key,int band);
+static constexpr int reaEnableBase=100000,reaTypeBase=100010,reaPhase=100020,reaGlobal=100021,reaTrim=100022;
+static double reaGainToNorm(double db){double a=std::pow(10.,db/20.);return a<=1?a/2:(a+2)/6;}
+static double reaNormToDB(double n){return 20*std::log10(std::max(1e-12,n<=.5?n*2:n*6-2));}
+static bool reaGainParam(int p){return p>=0&&p<12&&p%3==1;}
+static bool reaVirtual(int p){return p>=reaEnableBase&&p<=reaTrim;}
+static double reaVirtualRead(MediaTrack* tr,int fx,int p);
+static bool reaSurfaceWrite(MediaTrack* tr,int fx,int p,double v);
 static double effectiveFXNormalized(MediaTrack* tr,int fx,int p){
+ if(surfaceReaEQ(tr,fx)){
+  if(reaVirtual(p))return reaVirtualRead(tr,fx,p);
+  if(reaGainParam(p))return std::clamp((reaNormToDB(nativeFXNormalized(tr,fx,p))+24.)/48.,0.,1.);
+ }
  double v=0.;if(fxAutomationValue(tr,fx,p,v))return v;
  return nativeFXNormalized?nativeFXNormalized(tr,fx,p):0.;
 }
 static bool effectiveFXFormatted(MediaTrack* tr,int fx,int p,char* buf,int size){
+ if(surfaceReaEQ(tr,fx)){
+  if(reaGainParam(p)){std::snprintf(buf,size,"%+.1f dB",reaNormToDB(nativeFXNormalized(tr,fx,p)));return true;}
+  if(p>=reaTypeBase&&p<reaTypeBase+4){const char* names[]={"Bell","Shelf","Pass"};std::snprintf(buf,size,"%s",names[std::clamp((int)std::lround(reaVirtualRead(tr,fx,p)*2),0,2)]);return true;}
+  if(reaVirtual(p)){std::snprintf(buf,size,"%s",reaVirtualRead(tr,fx,p)>.5?"ON":"OFF");return true;}
+ }
  double v=0.;if(fxFormatNormalized&&fxAutomationValue(tr,fx,p,v)&&fxFormatNormalized(tr,fx,p,v,buf,size))return true;
  return nativeFXFormatted&&nativeFXFormatted(tr,fx,p,buf,size);
 }
@@ -2676,6 +2694,7 @@ static int inlinePanSwitchParam(MediaTrack* t,int fx){
   return g_panPage==0&&!isAltHeld()?exactPanParam(t,fx,"pan defeat"):-1;
 }
 static Param inlinePanParam(MediaTrack* track,int fx,int param,const char* title){
+  if(surfaceReaEQ(track,fx)&&(reaVirtual(param)||reaGainParam(param))){char b[80]{};if(apiFXFormatted)apiFXFormatted(track,fx,param,b,sizeof(b));return {title,b,clamp01(apiFXNormalized(track,fx,param))};}
   if(fx<0||param<0||!apiFXNumParams||!apiFXNormalized||
      param>=apiFXNumParams(track,fx))return {title,"--",0.5};
   char value[256]{};
@@ -3094,8 +3113,32 @@ static std::vector<int> stripAllFX(MediaTrack* tr){
 static int stripChildAddress(MediaTrack* tr,int container,int ordinal){
   return 0x2000000+(ordinal+1)*(apiFXCount(tr)+1)+container+1;
 }
+static int reaConfig(MediaTrack* tr,int fx,const char* key,int band){return stripConfigInt(tr,fx,std::string(key)+std::to_string(band));}
+static bool surfaceReaEQ(MediaTrack* tr,int fx){
+ if(!tr||fx<0||!apiFXNamedConfig)return false;
+ char name[256]{};if(!apiFXNamedConfig(tr,fx,"renamed_name",name,sizeof(name))||std::strcmp(name,"ReaNuage EQ"))return false;
+ if(!apiFXNamedConfig(tr,fx,"original_name",name,sizeof(name)))return false;
+ std::string low=lowerParam(name);return low.find("reaeq")!=std::string::npos&&reaConfig(tr,fx,"BANDTYPE",5)>=0;
+}
+static double reaVirtualRead(MediaTrack* tr,int fx,int p){
+ if(p>=reaEnableBase&&p<reaEnableBase+6)return reaConfig(tr,fx,"BANDENABLED",p-reaEnableBase)>0?1.:0.;
+ if(p>=reaTypeBase&&p<reaTypeBase+4){int t=reaConfig(tr,fx,"BANDTYPE",p-reaTypeBase);return t==2?0.:t==1||t==4?.5:1.;}
+ if(p==reaPhase)return apiGetVal?apiGetVal(tr,"B_PHASE"):0.;
+ if(p==reaGlobal){for(int i=0;i<4;++i)if(reaConfig(tr,fx,"BANDENABLED",i)>0)return 1.;}
+ return 0.;
+}
+static bool reaSurfaceWrite(MediaTrack* tr,int fx,int p,double v){
+ if(!surfaceReaEQ(tr,fx))return false;
+ if(reaGainParam(p))return apiFXSetNormalized&&apiFXSetNormalized(tr,fx,p,reaGainToNorm(std::round((v*48.-24.)*2.)/2.));
+ if(p==reaPhase)return apiSetVal&&apiSetVal(tr,"B_PHASE",v>=.5?1.:0.);
+ if(!apiFXSetConfig)return false;
+ if(p>=reaEnableBase&&p<reaEnableBase+6)return apiFXSetConfig(tr,fx,("BANDENABLED"+std::to_string(p-reaEnableBase)).c_str(),v>=.5?"1":"0");
+ if(p==reaTypeBase||p==reaTypeBase+3){int b=p-reaTypeBase;int k=std::clamp((int)std::lround(v*2),0,2);int t=k==0?2:k==1?(b==0?1:4):(b==0?0:5);return apiFXSetConfig(tr,fx,("BANDTYPE"+std::to_string(b)).c_str(),std::to_string(t).c_str());}
+ return false;
+}
 static int scanStandaloneChannelEQ(MediaTrack* tr){
   if(!tr||!apiFXCount)return -1;
+  for(int fx:stripAllFX(tr))if(surfaceReaEQ(tr,fx))return fx;
   int combined=-1;
   for(int fx:stripChildren(tr,stripContainer(tr)))if(channelEQCandidate(tr,fx)&&channelEQSignature(tr,fx)&&!channelPreSignature(tr,fx))return fx;
   for(int fx=0,n=apiFXCount(tr);fx<n;++fx)if(channelEQCandidate(tr,fx)&&channelEQSignature(tr,fx)){
@@ -3121,6 +3164,7 @@ static int channelEQFX(MediaTrack* tr){
   return g_renderEQFX.emplace(tr,scanChannelEQFX(tr)).first->second;
 }
 static int scanChannelPreFX(MediaTrack* tr){
+  const int eq=scanStandaloneChannelEQ(tr);if(surfaceReaEQ(tr,eq))return eq;
   const int pre=scanStandaloneChannelPre(tr);
   if(pre>=0)return pre;
   if(tr&&apiFXCount)for(int fx=0,n=apiFXCount(tr);fx<n;++fx)
@@ -3133,6 +3177,17 @@ static int channelPreFX(MediaTrack* tr){
   return g_renderPreFX.emplace(tr,scanChannelPreFX(tr)).first->second;
 }
 static int preParam(MediaTrack* tr,int fx,const char* name){
+  if(name&&surfaceReaEQ(tr,fx)){
+   if(!std::strcmp(name,"Pre Low Cut"))return 12;
+   if(!std::strcmp(name,"Pre High Cut"))return 15;
+   if(!std::strcmp(name,"Pre Low Cut Enabled"))return reaEnableBase+4;
+   if(!std::strcmp(name,"Pre High Cut Enabled"))return reaEnableBase+5;
+   if(!std::strcmp(name,"Pre Polarity Invert"))return reaPhase;
+   if(!std::strcmp(name,"EQ Enabled"))return reaGlobal;
+   const char* bands[]={"Low","Low Mid","High Mid","High"};
+   for(int b=0;b<4;++b){std::string prefix=std::string(bands[b])+" ";if(std::string(name).rfind(prefix,0)!=0)continue;std::string k=std::string(name).substr(prefix.size());if(k=="Frequency")return b*3;if(k=="Gain")return b*3+1;if(k=="Q")return b*3+2;if(k=="Enabled")return reaEnableBase+b;if(k=="Type"&&(b==0||b==3))return reaTypeBase+b;}
+   return -1;
+  }
   return name?renderParam(tr,fx,name,false):-1;
 }
 // Multi-channel EQ: one page per band, with no Q/type or global bypass
@@ -3151,6 +3206,7 @@ static Param nuageEQRead(MediaTrack* tr,int fx,int band,bool freq){
   const int p=nuageEQParam(tr,fx,band,freq?"Frequency":"Gain");
   if(p<0||!apiFXNormalized)return {title,"--",0.0};
   const double v=clamp01(apiFXNormalized(tr,fx,p));
+  if(surfaceReaEQ(tr,fx)&&!freq){if(reaConfig(tr,fx,"BANDTYPE",band)==0||reaConfig(tr,fx,"BANDTYPE",band)==5)return {title,"--",.5};char b[80]{};apiFXFormatted(tr,fx,p,b,sizeof(b));return {title,b,v};}
   char value[80]{};
   if(apiFXParam){
     double lo=0,hi=0;const double raw=apiFXParam(tr,fx,p,&lo,&hi);
@@ -3178,6 +3234,7 @@ static void changeInlineEQ(MediaTrack* tr,int ticks){
   const int fx=channelEQFX(tr);const bool freq=isAltHeld();
   const int p=nuageEQParam(tr,fx,g_eqPage,freq?"Frequency":"Gain");
   if(p<0||!apiFXNormalized||!apiFXSetNormalized)return;
+  if(!freq&&surfaceReaEQ(tr,fx)&&(reaConfig(tr,fx,"BANDTYPE",g_eqPage)==0||reaConfig(tr,fx,"BANDTYPE",g_eqPage)==5))return;
   const double v=clamp01(apiFXNormalized(tr,fx,p));
   qFXWrite(tr,fx,p,clamp01(v+ticks*(freq?.005:0.5/48.0)));
 }
@@ -3189,7 +3246,7 @@ static void pressInlineEQ(MediaTrack* tr){
 static Param preRead(MediaTrack* tr,int fx,int index){
   const auto& spec=preSpecs[index];
   const int p=preParam(tr,fx,spec.name);
-  if(p<0&&fx>=0&&(index==2||index==3)&&preParam(tr,fx,"Pre Enabled")>=0)return {spec.title,"12 dB/Oct",0.};
+  if(p<0&&fx>=0&&(index==2||index==3)&&(surfaceReaEQ(tr,fx)||preParam(tr,fx,"Pre Enabled")>=0))return {spec.title,"12 dB/Oct",0.};
   if(p<0||!apiFXNormalized)return {spec.title,"--",0.0};
   const double v=clamp01(apiFXNormalized(tr,fx,p));
   if(index==5)return {spec.title,v>=0.5?"180 deg":"0 deg",v};
@@ -4095,6 +4152,12 @@ static void qFXGestureService(bool all=false){
 static bool qFXWrite(MediaTrack* tr,int fx,int p,double value,bool absolute,const StripXML::Parameter* response,int ticks,bool fine){
   if(!routeValid(tr)||fx<0||p<0||!apiFXSetNormalized||!apiFXNormalized)return false;
   value=clamp01(value);
+  if(surfaceReaEQ(tr,fx)&&(reaGainParam(p)||reaVirtual(p))){
+    const double before=apiFXNormalized(tr,fx,p);
+    if(!reaSurfaceWrite(tr,fx,p,value))return false;
+    if(qLinkActive(tr))for(auto* t:qStructuralTargets(tr)){int peer=channelEQFX(t);if(!surfaceReaEQ(t,peer))continue;double next=absolute||g_qAbs||reaVirtual(p)?value:clamp01(apiFXNormalized(t,peer,p)+value-before);if(reaSurfaceWrite(t,peer,p,next)&&!reaVirtual(p))qFXGestureTouch(t,peer,p);}
+    return true;
+  }
   if(!qLinkActive(tr)||qExcludedFX(tr,fx))return apiFXSetNormalized(tr,fx,p,value);
   const auto identity=insertIdentity(tr,fx);
   const auto param=PluginEdit::describe(tr,fx,p);
@@ -4502,6 +4565,8 @@ static std::array<nuageCurve::Coeff,4> cutStages(bool on,bool highPass,double hz
 
 static double nuageGraphValue(MediaTrack* tr,int fx,int param,double fallback,double lo,double hi,double skew=1.0){
   if(param<0||!apiFXNormalized)return fallback;
+  if(surfaceReaEQ(tr,fx)&&reaGainParam(param))return reaNormToDB(nativeFXNormalized(tr,fx,param));
+  if(surfaceReaEQ(tr,fx)&&param<18&&param%3==2){char b[64]{};if(apiFXFormatted&&apiFXFormatted(tr,fx,param,b,sizeof(b))){double oct=std::strtod(b,nullptr);if(oct>0){double a=std::pow(2.,oct*.5);return a/(a*a-1.);}}return fallback;}
   if(apiFXParam){
     double mn=0,mx=0;const double raw=apiFXParam(tr,fx,param,&mn,&mx);
     if((mn<-.0001||mx>1.0001)&&std::isfinite(raw))return raw;
@@ -4545,7 +4610,7 @@ static void paintNuageEQGraph(HDC dc,MediaTrack* tr,int fx,int x,int y,int w,int
   std::array<nuageCurve::Coeff,12> c{};
   const bool fxOn=fx>=0&&(!apiFXGetEnabled||apiFXGetEnabled(tr,fx));
   const bool preOn=pf>=0&&(!apiFXGetEnabled||apiFXGetEnabled(tr,pf));
-  if(preOn&&on("Pre Enabled")){
+  if(preOn&&(surfaceReaEQ(tr,pf)||on("Pre Enabled"))){
     const int lp=preParam(tr,pf,"Pre Low Cut Slope"),hp=preParam(tr,pf,"Pre High Cut Slope");
     const int ls=lp>=0&&apiFXNormalized?(int)std::lround(apiFXNormalized(tr,pf,lp)*4):1;
     const int hs=hp>=0&&apiFXNormalized?(int)std::lround(apiFXNormalized(tr,pf,hp)*4):1;
@@ -5086,7 +5151,7 @@ static FlipBinding flipBinding(int unit,int strip){
     if(!auxSendValid(tr,send)||!b.dest||!apiSetSendValue)b.slot=-1;
   }
   if(b.param>=0){
-    if(b.fx<0||!apiFXNumParams||b.param>=apiFXNumParams(tr,b.fx)||!apiFXNormalized||!apiFXSetNormalized)b.param=-1;
+    if(b.fx<0||!apiFXNumParams||(b.param>=apiFXNumParams(tr,b.fx)&&!(surfaceReaEQ(tr,b.fx)&&reaVirtual(b.param)))||!apiFXNormalized||!apiFXSetNormalized)b.param=-1;
     else if(apiFXGUID){if(const GUID* g=apiFXGUID(tr,b.fx)){b.guid=*g;b.hasGuid=true;}}
   }
   return b;
@@ -5127,7 +5192,7 @@ static void turnFocus(int panel,int strip,int ticks){
     if(c.rack==RackStrip)response=stripResponse(tr,c.fx,c.slot,c.param);
     if(StripXML::curved(response))v=StripXML::encoderStep(v,ticks*c.dir,isShiftHeld(),response);
     else if(c.steps>1)v=std::clamp((int)std::lround(v*(c.steps-1))+ticks*c.dir,c.minChoice,c.steps-1)/(double)(c.steps-1);
-    else v=clamp01(v+ticks*c.dir*(isShiftHeld()?.001:.005));
+    else v=clamp01(v+ticks*c.dir*(surfaceReaEQ(tr,c.fx)&&reaGainParam(c.param)?0.5/48.:(isShiftHeld()?.001:.005)));
     qFXWrite(tr,c.fx,c.param,v,false,response,ticks*c.dir,isShiftHeld());
   }else if(c.kind==FocusSend){
     const int logical=logicalRouteSlot(c.rack,c.slot);
@@ -7158,7 +7223,7 @@ static Binding nativePanBind(MediaTrack* tr,NativePanControl c,bool reset=false)
 }
 static Binding fxBind(MediaTrack* tr,int fx,int p,int steps=0,int dir=1,bool sw=false){
  Binding b=base(tr,BFX);b.fx=fx;b.param=p;b.steps=steps;b.dir=dir;b.sw=sw;
- if(fx<0||p<0||!apiFXNumParams||p>=apiFXNumParams(tr,fx)||!apiFXGUID||!apiFXSetNormalized||!apiFXNormalized)return {};
+ if(fx<0||p<0||!apiFXNumParams||(p>=apiFXNumParams(tr,fx)&&!(surfaceReaEQ(tr,fx)&&reaVirtual(p)))||!apiFXGUID||!apiFXSetNormalized||!apiFXNormalized)return {};
  if(const GUID* g=apiFXGUID(tr,fx)){b.fxGuid=*g;b.hasFXGuid=true;}else return {};
  return b;
 }
@@ -7185,7 +7250,7 @@ static bool valid(const Binding& b){
  if(b.kind==BFX||b.kind==BInsert||b.kind==BModule){
   if(!b.hasFXGuid||!apiFXGUID||!apiFXCount||b.fx<0)return false;
   const GUID* g=apiFXGUID(b.track,b.fx);if(!g||std::memcmp(g,&b.fxGuid,sizeof(GUID)))return false;
-  if(b.kind==BFX&&(!apiFXNumParams||b.param<0||b.param>=apiFXNumParams(b.track,b.fx)))return false;
+  if(b.kind==BFX&&(!apiFXNumParams||b.param<0||(b.param>=apiFXNumParams(b.track,b.fx)&&!(surfaceReaEQ(b.track,b.fx)&&reaVirtual(b.param)))))return false;
   if(b.kind==BInsert&&insertFX(b.track,b.logical)!=b.fx)return false;
    if(b.kind==BModule&&stripModuleFX(b.track,b.logical)!=b.fx)return false;
  }
