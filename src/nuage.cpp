@@ -1267,6 +1267,7 @@ static int stripContainer(MediaTrack* tr);
 static std::vector<int> stripChildren(MediaTrack* tr,int container);
 static std::vector<int> stripAllFX(MediaTrack* tr);
 static int channelPreFX(MediaTrack* tr);
+static int trimFX(MediaTrack* tr);
 static int stripModuleFX(MediaTrack*,int);
 static int stripModuleRole(MediaTrack*,int);
 static void reloadStripMaps(bool);
@@ -1385,10 +1386,10 @@ static std::vector<std::pair<TrackEnvelope*,int>> collect(){
   const char* keys[]={"<VOLENV","<VOLENV2","<VOLENV3","<MASTERVOLENV","<PANENV","<PANENV2","<WIDTHENV","<WIDTHENV2","<MUTEENV"};
   const int cats[]={0,0,0,0,1,1,1,1,2};
   for(int k=0;k<9;++k)if(auto* e=builtinEnv(tr,keys[k]))categories[e]=cats[k];
-  int strip=channelStripFX(tr),eq=channelEQFX(tr),pre=channelPreFX(tr),pan=surroundPanFX(tr);
+  int strip=channelStripFX(tr),eq=channelEQFX(tr),pre=channelPreFX(tr),pan=surroundPanFX(tr),trim=trimFX(tr);
   if(apiFXCount&&apiFXNumParams&&apiFXName)for(int fx:stripAllFX(tr))for(int p=0;p<apiFXNumParams(tr,fx);++p){
    auto* e=fxEnv(tr,fx,p,false);if(!e)continue;
-   int c=6;if(fx==pan)c=1;else if(fx==strip||fx==eq||fx==pre){char name[256]{};apiFXName(tr,fx,p,name,sizeof(name));std::string n=name;
+   int c=6;if(fx==pan)c=1;else if(fx==strip||fx==eq||fx==pre||fx==trim){char name[256]{};apiFXName(tr,fx,p,name,sizeof(name));std::string n=name;
     c=(n.rfind("Low ",0)==0||n.rfind("Low Mid ",0)==0||n.rfind("High Mid ",0)==0||n.rfind("High ",0)==0||n.rfind("EQ ",0)==0)?3:4;}
    if(c==6&&stripModuleRole(tr,fx)>=0)c=4;
    categories[e]=c;
@@ -2400,7 +2401,7 @@ struct RenderParamMap {
   std::map<std::string,int> exact,lower;
 };
 static std::map<std::pair<MediaTrack*,int>,RenderParamMap> g_renderParams;
-static std::map<MediaTrack*,int> g_renderStripFX,g_renderEQFX,g_renderPreFX,g_renderPanFX;
+static std::map<MediaTrack*,int> g_renderStripFX,g_renderEQFX,g_renderPreFX,g_renderPanFX,g_renderTrimFX;
 static std::map<MediaTrack*,std::map<int,int>> g_renderSendSlots;
 static std::string lowerParam(std::string s){for(char& c:s)c=(char)std::tolower((unsigned char)c);return s;}
 static int renderParam(MediaTrack* tr,int fx,const char* name,bool insensitive){
@@ -2436,10 +2437,49 @@ struct RenderCacheScope {
   RenderCacheScope(){
     ++g_renderGeneration;g_renderingPanel=true;
     if(g_renderParams.size()>128)g_renderParams.clear();
-    g_renderStripFX.clear();g_renderEQFX.clear();g_renderPreFX.clear();g_renderPanFX.clear();g_renderSendSlots.clear();
+    g_renderStripFX.clear();g_renderEQFX.clear();g_renderPreFX.clear();g_renderPanFX.clear();g_renderTrimFX.clear();g_renderSendSlots.clear();
   }
   ~RenderCacheScope(){g_renderingPanel=false;}
 };
+// PRE gain belongs to the first matching top-level JSFX in signal order.
+// The user owns placement. Never scan inside a container or edit the chain.
+static bool isNuageTrim(MediaTrack* t,int fx){
+ if(!t||fx<0||!apiFXNamedConfig||!apiFXName||!apiFXNumParams)return false;
+ char text[1024]{};
+ bool match=false;
+ if(apiFXNamedConfig(t,fx,"fx_ident",text,sizeof(text))){
+  auto name=lowerParam(text);
+  const auto pos=name.find_last_of("/\\:");
+  if(pos!=std::string::npos)name.erase(0,pos+1);
+  match=name=="reanuage_trim.jsfx"||name=="reanuage_trim";
+ }
+ if(!match&&apiFXNamedConfig(t,fx,"original_name",text,sizeof(text))){
+  match=!std::strcmp(text,"JS: ReaNuage Trim")||!std::strcmp(text,"ReaNuage Trim");
+ }
+ if(!match||apiFXNumParams(t,fx)<1||!apiFXName(t,fx,0,text,sizeof(text)))return false;
+ return !std::strcmp(text,"Pre Gain (dB)")||!std::strcmp(text,"Pre Gain");
+}
+static int trimFX(MediaTrack* t){
+ if(!t||!apiFXCount)return -1;
+ if(g_renderingPanel){
+  auto it=g_renderTrimFX.find(t);if(it!=g_renderTrimFX.end())return it->second;
+ }
+ int found=-1;
+ for(int fx=0,n=apiFXCount(t);fx<n;++fx)if(isNuageTrim(t,fx)){found=fx;break;}
+ if(g_renderingPanel)g_renderTrimFX[t]=found;
+ return found;
+}
+static int preControlFX(MediaTrack* t,int pre,int index){
+ if(index==4){const int trim=trimFX(t);if(trim>=0)return trim;}
+ return pre;
+}
+static Param trimRead(MediaTrack* t,int fx,const char* title){
+ const double n=clamp01(apiFXNormalized(t,fx,0));
+ char value[40]{};
+ std::snprintf(value,sizeof(value),"%+.1f dB",std::round((n*48.-24.)*10.)/10.);
+ return {title,value,n};
+}
+
 static int scanSurroundPanFX(MediaTrack* tr){
   if(!tr||!apiFXCount||!apiFXGetName)return -1;
   const int count=apiFXCount(tr);
@@ -2796,6 +2836,7 @@ static int inlinePanSwitchParam(MediaTrack* t,int fx){
   return g_panPage==0&&!isAltHeld()?exactPanParam(t,fx,"pan defeat"):-1;
 }
 static Param inlinePanParam(MediaTrack* track,int fx,int param,const char* title){
+  if(param==0&&fx>=0&&apiFXNormalized&&isNuageTrim(track,fx))return trimRead(track,fx,title);
   if(surfaceReaEQ(track,fx)&&(reaVirtual(param)||reaGainParam(param))){char b[80]{};if(apiFXFormatted)apiFXFormatted(track,fx,param,b,sizeof(b));return {title,b,clamp01(apiFXNormalized(track,fx,param))};}
   if(fx<0||param<0||!apiFXNumParams||!apiFXNormalized||
      param>=apiFXNumParams(track,fx))return {title,"--",0.5};
@@ -3287,6 +3328,7 @@ static int channelPreFX(MediaTrack* tr){
   return g_renderPreFX.emplace(tr,scanChannelPreFX(tr)).first->second;
 }
 static int preParam(MediaTrack* tr,int fx,const char* name){
+  if(name&&!std::strcmp(name,"Pre Gain")&&isNuageTrim(tr,fx))return 0;
   if(name&&surfaceReaEQ(tr,fx)){
    if(!std::strcmp(name,"Pre Low Cut"))return 12;
    if(!std::strcmp(name,"Pre High Cut"))return 15;
@@ -3362,6 +3404,9 @@ static void pressInlineEQ(MediaTrack* tr,int unit,int strip){
   qFXWrite(tr,fx,p,nuageEQBandOn(tr,fx,band)?0.:1.,true);
 }
 static Param preRead(MediaTrack* tr,int fx,int index){
+  if(index==4&&apiFXNormalized){
+    const int trim=trimFX(tr);if(trim>=0)return trimRead(tr,trim,"GAIN");
+  }
   const auto& spec=preSpecs[index];
   const int p=preParam(tr,fx,spec.name);
   if(p<0&&fx>=0&&(index==2||index==3)&&(surfaceReaEQ(tr,fx)||preParam(tr,fx,"Pre Enabled")>=0))return {spec.title,"12 dB/Oct",0.};
@@ -3385,6 +3430,10 @@ static Param preRead(MediaTrack* tr,int fx,int index){
   return {spec.title,text[0]?text:"--",v};
 }
 static bool preActive(MediaTrack* tr,int fx,int index){
+  if(index==4){
+    const int trim=trimFX(tr);if(trim>=0)return !apiFXGetEnabled||apiFXGetEnabled(tr,trim);
+    if(preParam(tr,fx,"Pre Gain")<0)return false;
+  }
   if(fx<0||!apiFXNormalized)return false;
   const int global=preParam(tr,fx,"Pre Enabled");
   if(global>=0&&apiFXNormalized(tr,fx,global)<.5)return false;
@@ -3393,17 +3442,17 @@ static bool preActive(MediaTrack* tr,int fx,int index){
 }
 static Param getInlineFilter(MediaTrack* tr){return preRead(tr,channelPreFX(tr),preIndex());}
 static void changeInlinePre(MediaTrack* tr,int ticks){
-  const int fx=channelPreFX(tr),index=preIndex(),p=preParam(tr,fx,preSpecs[index].name);
+  const int index=preIndex(),fx=preControlFX(tr,channelPreFX(tr),index),p=preParam(tr,fx,preSpecs[index].name);
   if(p<0||index==5||!apiFXNormalized||!apiFXSetNormalized)return;
   const double v=clamp01(apiFXNormalized(tr,fx,p));
   if(index==2||index==3){
     const int next=std::clamp((int)std::lround(v*4)+ticks,0,4);
     qFXWrite(tr,fx,p,next/4.0);
-  }else if(index==4)qFXWrite(tr,fx,p,clamp01(v+ticks*(0.5/48.0)));
+  }else if(index==4)qFXWrite(tr,fx,p,clamp01(v+ticks*(isShiftHeld()?.1:.5)/48.));
   else qFXWrite(tr,fx,p,clamp01(v+ticks*.005));
 }
 static void pressInlineFilter(MediaTrack* tr){
-  const int fx=channelPreFX(tr),index=preIndex();
+  const int index=preIndex(),fx=preControlFX(tr,channelPreFX(tr),index);
   if(fx<0||!apiFXNormalized||!apiFXSetNormalized)return;
   if(index==4){const int p=preParam(tr,fx,"Pre Gain");if(p>=0)qFXWrite(tr,fx,p,.5,true);return;}
   const int p=preParam(tr,fx,preSpecs[index].press);
@@ -4222,6 +4271,7 @@ static bool qExcludedFX(MediaTrack* tr,int fx){
          lowerParam(insertName(tr,fx)).find("reasurroundpan")!=std::string::npos;
 }
 static int qMatchingFX(MediaTrack* source,int fx,MediaTrack* target,const std::string& identity){
+  if(routeValid(target)&&fx>=0&&isNuageTrim(source,fx)&&fx==trimFX(source))return trimFX(target);
   if(identity.empty()||!routeValid(target))return -1;
   const int role=stripModuleRole(source,fx);
   const int peer=role>=0?stripModuleFX(target,role):fx==channelStripFX(source)?channelStripFX(target):fx==channelPreFX(source)&&fx!=channelEQFX(source)?channelPreFX(target):fx==channelEQFX(source)?channelEQFX(target):insertFX(target,insertSlot(source,fx));
@@ -4270,6 +4320,19 @@ static void qFXGestureService(bool all=false){
 static bool qFXWrite(MediaTrack* tr,int fx,int p,double value,bool absolute,const StripXML::Parameter* response,int ticks,bool fine){
   if(!routeValid(tr)||fx<0||p<0||!apiFXSetNormalized||!apiFXNormalized)return false;
   value=clamp01(value);
+  if(p==0&&isNuageTrim(tr,fx)&&fx==trimFX(tr)){
+    const double next=std::round(value*480.)/480.,delta=next-apiFXNormalized(tr,fx,0);
+    const auto peers=qStructuralTargets(tr);
+    if(!apiFXSetNormalized(tr,fx,0,next))return false;
+    if(!absolute)qFXGestureTouch(tr,fx,0);
+    for(auto* t:peers){
+      if(!routeValid(t))continue;
+      const int other=trimFX(t);if(other<0)continue;
+      const double n=absolute||g_qAbs?next:clamp01(apiFXNormalized(t,other,0)+delta);
+      if(apiFXSetNormalized(t,other,0,n))qFXGestureTouch(t,other,0);
+    }
+    return true;
+  }
   if(surfaceReaEQ(tr,fx)&&(reaGainParam(p)||reaVirtual(p))){
     const double before=apiFXNormalized(tr,fx,p);
     if(!reaSurfaceWrite(tr,fx,p,value))return false;
@@ -4398,9 +4461,9 @@ static std::vector<Member> collect(MediaTrack* t,int rack,bool restore,int& fail
  };
  if(rack==RackInserts&&apiFXCount){
   const auto strip=stripResolved(t);
-  const int eq=channelEQFX(t),pre=channelPreFX(t),pan=surroundPanFX(t);
+  const int eq=channelEQFX(t),pre=channelPreFX(t),pan=surroundPanFX(t),trim=trimFX(t);
   for(int fx=0,n=apiFXCount(t);fx<n;++fx){
-   if(fx==strip.container||fx==strip.legacy||fx==eq||fx==pre||fx==pan||
+   if(fx==strip.container||fx==strip.legacy||fx==eq||fx==pre||fx==pan||fx==trim||
       std::find(strip.fx.begin(),strip.fx.end(),fx)!=strip.fx.end())continue;
    if(lowerParam(insertIdentity(t,fx)).find("reasurroundpan")!=std::string::npos||
       lowerParam(insertName(t,fx)).find("reasurroundpan")!=std::string::npos)continue;
@@ -4415,6 +4478,7 @@ static std::vector<Member> collect(MediaTrack* t,int rack,bool restore,int& fail
   }
  }else if(rack==RackEQ||rack==RackPre){
   const bool eq=rack==RackEQ;const int fx=eq?channelEQFX(t):channelPreFX(t);
+  if(!eq)fxMember(Effect,trimFX(t));
   if(fx>=0&&surfaceReaEQ(t,fx)){
    for(int i=eq?0:4;i<(eq?4:6);++i)fxMember(Band,fx,i);
    if(!eq)fxMember(Polarity,fx);
@@ -5094,6 +5158,7 @@ static bool eqDragValid(){
   if(g_eqDrag.focusStrip)return unitFocused(g_eqDrag.panel)&&g_unitFocus[g_eqDrag.panel].rack==RackStrip&&unitFocusTrack(g_eqDrag.panel)==g_eqDrag.track&&stripModuleFX(g_eqDrag.track,g_eqDrag.band)==g_eqDrag.fx;
   if(g_openRack!=g_eqDrag.rack||trackAt(g_bank+g_eqDrag.panel*8+g_eqDrag.strip)!=g_eqDrag.track)return false;
   if(g_eqDrag.rack==RackEQ)return channelEQFX(g_eqDrag.track)==g_eqDrag.fx;
+  if(g_eqDrag.rack==RackPre)return trimFX(g_eqDrag.track)==g_eqDrag.fx&&!g_eqDrag.profileId.empty()&&stripGuid(g_eqDrag.track,g_eqDrag.fx)==g_eqDrag.profileId;
   if(g_eqDrag.rack==RackStrip)return stripModuleFX(g_eqDrag.track,g_eqDrag.band)==g_eqDrag.fx;
   const int send=nuageRouteSend(g_eqDrag.track,logicalRouteSlot(g_eqDrag.rack,g_eqDrag.band));
   return g_eqDrag.dest&&nuageSendDest(g_eqDrag.track,send)==g_eqDrag.dest;
@@ -5128,7 +5193,7 @@ static bool beginEQSlider(HWND hwnd,int panel,int px,int py,int width,int height
 static void updateEQDrag(int px){
   if(!eqDragValid()){finishEQDrag();return;}
   const bool sendMode=g_eqDrag.rack==RackSends||g_eqDrag.rack==RackCues;
-  const int p=sendMode?-1:g_eqDrag.rack==RackStrip?g_eqDrag.stripParam:nuageEQParam(g_eqDrag.track,g_eqDrag.fx,g_eqDrag.band,g_eqDrag.q?"Q":g_eqDrag.freq?"Frequency":"Gain");
+  const int p=sendMode?-1:g_eqDrag.rack==RackPre?0:g_eqDrag.rack==RackStrip?g_eqDrag.stripParam:nuageEQParam(g_eqDrag.track,g_eqDrag.fx,g_eqDrag.band,g_eqDrag.q?"Q":g_eqDrag.freq?"Frequency":"Gain");
   if(!sendMode&&p<0){finishEQDrag();return;}
   if(px==g_eqDrag.x&&!g_eqDrag.undo)return;
   if(!g_eqDrag.undo&&apiUndoBegin&&apiUndoEnd){apiUndoBegin(nullptr);g_eqDrag.undo=true;}
@@ -5189,7 +5254,7 @@ static void finishStripOrderDrag(HWND hwnd,int x,int y,bool cancel){
 }
 static bool beginExtraRack(HWND hwnd,int panel,int px,int py,int width,int height){
   const int rack=g_openRack;
-  if((rack!=RackStrip&&rack!=RackSends&&rack!=RackCues&&rack!=RackVCA&&rack!=RackInserts)||panel<0||panel>1||width<=0||height<=0||px<0||px>=width)return false;
+  if((rack!=RackPre&&rack!=RackStrip&&rack!=RackSends&&rack!=RackCues&&rack!=RackVCA&&rack!=RackInserts)||panel<0||panel>1||width<=0||height<=0||px<0||px>=width)return false;
   auto Y=[height](int v){return (int)std::lround(v*height/768.0);};
   const int top=rackHeaderTop(rack)+20;
   int strip=0;while(strip<7&&px>=(strip+1)*width/8)++strip;
@@ -5201,6 +5266,12 @@ static bool beginExtraRack(HWND hwnd,int panel,int px,int py,int width,int heigh
   }
   if(slot<0)return false;
   const int x=strip*width/8,w=(strip+1)*width/8-x;
+  if(rack==RackPre){
+    if(slot!=4||px<x+4||px>=x+w-4)return false;
+    const int fx=trimFX(tr);if(fx<0||!apiFXNormalized)return false;
+    finishEQDrag();g_eqDrag={hwnd,tr,panel,strip,fx,slot,px,false,false,apiFXNormalized(tr,fx,0),rack};
+    g_eqDrag.profileId=stripGuid(tr,fx);SetCapture(hwnd);return true;
+  }
   if(rack==RackVCA){
     if(slot==0)openVCAMenu(panel,strip);else toggleVCA(tr,slot-1);
     return true;
@@ -5278,7 +5349,7 @@ static EncoderSwitch encoderSwitch(MediaTrack* tr,int panel,int strip){
     return {"ON",valid,valid&&auxValue(tr,send,"B_MUTE",0)<.5};
   }
   if(g_filterMode){
-    const int fx=channelPreFX(tr),i=preIndex();
+    const int i=preIndex(),fx=preControlFX(tr,channelPreFX(tr),i);
     if(i==4){
       const int p=preParam(tr,fx,"Pre Gain");
       return {"RESET",p>=0,false};
@@ -5356,7 +5427,7 @@ static Param dynRead(MediaTrack* tr,int fx,const DynCellSpec& d){
 static FocusCell focusCell(MediaTrack* tr,int unit,int index){
   FocusCell c;if(!tr||!unitFocused(unit)||index<0||index>=8)return c;
   const auto& f=g_unitFocus[unit];const int rack=f.rack;
-  const int fx=rack==RackPre?channelPreFX(tr):rack==RackEQ?channelEQFX(tr):channelStripFX(tr);
+  const int fx=rack==RackPre?preControlFX(tr,channelPreFX(tr),index):rack==RackEQ?channelEQFX(tr):channelStripFX(tr);
   auto fxCell=[&](const char* title,const char* name,const char* toggle,int steps=0){
     FocusCell v;v.kind=FocusFX;v.fx=fx;v.title=title;v.param=preParam(tr,fx,name);
     v.toggle=preParam(tr,fx,toggle);v.steps=steps;v.button=v.toggle>=0?"IN":"";return v;
@@ -5365,6 +5436,7 @@ static FocusCell focusCell(MediaTrack* tr,int unit,int index){
     if(index<6){
       const auto& p=preSpecs[index];c=fxCell(p.title,p.name,p.press,index==2||index==3?5:index==5?2:0);
       if(index==5)c.button="PHASE";
+      if(index==4){c.rack=RackPre;c.slot=4;c.button="RESET";}
       return c;
     }
     if(index==6)return fxCell("PRE IN","Pre Enabled","Pre Enabled",2);
@@ -5469,6 +5541,7 @@ static EncoderSwitch focusSwitch(MediaTrack* tr,const FocusCell& c,int panel,int
     if(isAltHeld())return {g_unitFocus[panel].eqType[band]?"GAIN":"TYPE",nuageEQParam(tr,c.fx,band,"Type")>=0,g_unitFocus[panel].eqType[band]};
     return {"IN",c.toggle>=0,nuageEQBandOn(tr,c.fx,band)};
   }
+  if(c.kind==FocusFX&&c.rack==RackPre&&c.slot==4)return {"RESET",c.param>=0,false};
   if(c.kind==FocusModule)return {c.fx<0||isShiftHeld()?"SELECT":"IN",true,c.fx>=0&&stripOn(tr,c.fx,c.slot)};
   if(c.kind==FocusFX||c.kind==FocusPan)return {c.button,c.toggle>=0,c.toggle>=0&&apiFXNormalized&&apiFXNormalized(tr,c.fx,c.toggle)>=.5};
   if(c.kind==FocusSend){
@@ -5517,7 +5590,7 @@ static FlipBinding flipBinding(int unit,int strip){
   }else if(g_auxMode){
     b.slot=auxSendIndex();b.pan=isAltHeld();b.title=std::string(g_cueMode?"CUE ":"SEND ")+std::to_string(g_auxPage+1)+(b.pan?" PAN":" LVL");
   }else if(g_filterMode){
-    const int i=preIndex();b.fx=channelPreFX(tr);b.param=preParam(tr,b.fx,preSpecs[i].name);b.title=preSpecs[i].title;
+    const int i=preIndex();b.fx=preControlFX(tr,channelPreFX(tr),i);b.param=preParam(tr,b.fx,preSpecs[i].name);b.title=preSpecs[i].title;
     b.steps=i==2||i==3?5:i==5?2:0;
   }else if(g_eqMode){
     const int band=inlineEQBand(),field=inlineEQField(unit,strip);
@@ -5605,6 +5678,7 @@ static bool eqFallback(MediaTrack* t,int fx,int p,double& out){
 }
 static bool fxDefault(MediaTrack* t,int fx,int p,double& out){
  if(fx<0||p<0||!apiFXNumParams)return false;
+ if(p==0&&isNuageTrim(t,fx)){out=.5;return true;}
  const bool eq=surfaceReaEQ(t,fx);
  if(eq){
   if(reaGainParam(p)){out=.5;return true;} // 0 dB in surface space
@@ -5687,7 +5761,8 @@ static void turnFocus(int panel,int strip,int ticks){
     double v=clamp01(apiFXNormalized(tr,c.fx,c.param));
     const StripXML::Parameter* response=nullptr;
     if(c.rack==RackStrip)response=stripResponse(tr,c.fx,c.slot,c.param);
-    if(StripXML::curved(response))v=StripXML::encoderStep(v,ticks*c.dir,isShiftHeld(),response);
+    if(c.rack==RackPre&&c.slot==4)v=clamp01(v+ticks*(isShiftHeld()?.1:.5)/48.);
+    else if(StripXML::curved(response))v=StripXML::encoderStep(v,ticks*c.dir,isShiftHeld(),response);
     else if(c.steps>1)v=std::clamp((int)std::lround(v*(c.steps-1))+ticks*c.dir,c.minChoice,c.steps-1)/(double)(c.steps-1);
     else v=clamp01(v+ticks*c.dir*(c.rack==RackEQ&&strip%2==0&&!g_unitFocus[panel].eqType[strip/2]?0.5/48.:(isShiftHeld()?.001:.005)));
     qFXWrite(tr,c.fx,c.param,v,false,response,ticks*c.dir,isShiftHeld());
@@ -5702,6 +5777,10 @@ static void turnFocus(int panel,int strip,int ticks){
 static void pressFocus(int panel,int strip){
   MediaTrack* tr=unitFocusTrack(panel);if(!routeValid(tr))return;
   const auto c=focusCell(tr,panel,strip);
+  if(c.kind==FocusFX&&c.rack==RackPre&&c.slot==4){
+    if(c.param>=0)qFXWrite(tr,c.fx,c.param,.5,true);
+    redrawNuageRacks();return;
+  }
   if(c.kind==FocusFX&&c.rack==RackEQ){
     auto& f=g_unitFocus[panel];const int band=strip/2;
     if(strip%2){
@@ -8062,7 +8141,8 @@ static void model(){
    const int ids[]={0,1,4,5};
    for(int i=0;i<4;++i){
     int k=ids[i];const auto& spec=preSpecs[k];Param p=preRead(tr,fx,k);
-    Binding b=fxBind(tr,fx,preParam(tr,fx,spec.name),k==5?2:0,1,k==5);
+    const int owner=preControlFX(tr,fx,k);
+    Binding b=fxBind(tr,owner,preParam(tr,owner,spec.name),k==5?2:0,1,k==5);
     if(b.kind!=BNone)bindings[600+i]=b;
     add(12,197+i*44,330,40,p.title,p.value,b.kind!=BNone?600+i:0,false,rackPreColor(k));
     if(k!=5&&spec.press){Binding sw=fxBind(tr,fx,preParam(tr,fx,spec.press),2,1,true);if(sw.kind!=BNone){bindings[620+i]=sw;add(3+i*99,449,97,28,"IN","",620+i,active(sw),nuageEQColor());}}
@@ -8134,9 +8214,9 @@ static void model(){
      int slot=processingPage*8+i,ins=insertFX(tr,slot);p={std::string("INSERT ")+std::to_string(slot+1),insertName(tr,ins),0};
      b=insertBind(tr,slot,false);sw=insertBind(tr,slot,true);switchLabel="IN";
     }else if(sub==7){
-     if(i<6){const auto& spec=preSpecs[i];int k=preParam(tr,fx,spec.name);p=preRead(tr,fx,i);
+     if(i<6){const auto& spec=preSpecs[i];const int owner=preControlFX(tr,fx,i);int k=preParam(tr,owner,spec.name);p=preRead(tr,fx,i);
       if(i==5){sw=fxBind(tr,fx,k,2,1,true);switchLabel="PHASE";}
-      else{b=fxBind(tr,fx,k,(i==2||i==3)?5:0);if(spec.press)sw=fxBind(tr,fx,preParam(tr,fx,spec.press),2,1,true);}
+      else{b=fxBind(tr,owner,k,(i==2||i==3)?5:0);if(spec.press)sw=fxBind(tr,fx,preParam(tr,fx,spec.press),2,1,true);}
      }else if(i==6){sw=fxBind(tr,fx,preParam(tr,fx,"Pre Enabled"),2,1,true);p={"PRE IN",sw.kind!=BNone?(active(sw)?"ON":"OFF"):"--",0};}
      else continue;col=rgb(47,119,191);
     }
