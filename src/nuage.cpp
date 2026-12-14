@@ -4617,6 +4617,12 @@ static void closeFocusEQ(int u){
  }}
  a=FocusEQWindow{};
 }
+// Shared native EQ Focus geometry, in 768-high design coordinates.
+static RECT focusEQBounds(int width,int height){
+ auto Y=[height](int n){return (int)std::lround(n*height/768.);};
+ int cw=std::min(width*3/4,Y(840)),cx=(width-cw)/2;
+ return RECT{cx,Y(275),cx+cw,Y(655)};
+}
 static void serviceFocusEQ(){
  if(!PluginEdit::floating||!apiFXShow||!apiFXGUID)return;
  for(int u=0;u<2;++u){
@@ -4632,10 +4638,9 @@ static void serviceFocusEQ(){
   if(a.hwnd!=w){a.hwnd=w;a.requested={};a.opened=GetTickCount();if(!a.owned)GetWindowRect(w,&a.original);}
   if(GetTickCount()-a.opened<150)continue;
   RECT rc{};GetClientRect(g_windows[u],&rc);int width=rc.right,height=rc.bottom;
-  auto Y=[height](int n){return (int)std::lround(n*height/768.);};
-  int cw=std::min(width*3/4,Y(840)),cx=(width-cw)/2,body=Y(362)+Y(23),bottom=Y(690)-Y(35);
-  POINT pt{cx+Y(3),body+Y(2)};ClientToScreen(g_windows[u],&pt);
-  int ww=cw-Y(6),hh=bottom-body-Y(4);if(ww<100||hh<100)continue;
+  const RECT bounds=focusEQBounds(width,height);
+  POINT pt{bounds.left,bounds.top};ClientToScreen(g_windows[u],&pt);
+  int ww=bounds.right-bounds.left,hh=bounds.bottom-bounds.top;if(ww<100||hh<100)continue;
   RECT desired{pt.x,pt.y,pt.x+ww,pt.y+hh};
   // Do not continually fight a minimum size enforced by ReaEQ.
   if(!EqualRect(&a.requested,&desired)){
@@ -6730,7 +6735,9 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
     consoleBevel(dc,contentX-3,panelTop-3,contentW+6,panelBottom-panelTop+6,base);
     label(dc,std::string("Channel: ")+(focus?trackName(focus,0):"No channel selected"),contentX,Y(12),contentW,Y(34),font(22),contrastInk(shade(base,-38)),true,true);
     paintChannelOverview(dc,focus,panel,contentX,panelTop,contentW,Y(218),base,ink);
-    paintChannelMiniGraphs(dc,focus,panel,contentX,Y(274),contentW,Y(83),base,ink);
+    const int focusEQFX=channelEQFX(focus);
+    const bool nativeEQFocus=rack==RackEQ&&surfaceReaEQ(focus,focusEQFX);
+    if(!nativeEQFocus)paintChannelMiniGraphs(dc,focus,panel,contentX,Y(274),contentW,Y(83),base,ink);
     const int mt=Y(75),mb=panelBottom-Y(28),mx=contentRight+Y(12),mr=std::min(width-Y(2),mx+Y(78)),scaleW=std::max(5,Y(10)),arrowW=std::max(4,Y(7));
     const int barsX=mx+scaleW+Y(2),barsW=std::max(1,mr-barsX-arrowW-Y(3));
     rect(dc,mx,Y(52),mr-mx,panelBottom-Y(52),shade(base,-38));
@@ -6743,13 +6750,19 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
     g_focusMeter[panel].bg=shade(recess,-10);g_focusMeter[panel].grInk=grInk;g_focusMeter[panel].grBg=mixColor(g_focusMeter[panel].bg,grBg,.35);
     paintFocusMeterLive(dc,panel);
     if(focus&&apiGetVal){const double vol=surfaceVolume(focus);char v[32]{};if(vol>0)std::snprintf(v,sizeof(v),"%+.1f dB",ampDB(vol));else std::snprintf(v,sizeof(v),"-inf dB");label(dc,v,mx,mb+Y(5),mr-mx,Y(20),font(11),ink,true);}
-    const int top=Y(362),bottom=panelBottom,body=top+Y(23),h=std::max(1,bottom-body);
+    const int top=nativeEQFocus?Y(275):Y(362),bottom=panelBottom,body=top+Y(23),h=std::max(1,bottom-body);
     rect(dc,contentX,top,contentW,bottom-top,shade(base,-12));
-    rect(dc,contentX,top,contentW,Y(21),header);
+    if(!nativeEQFocus)rect(dc,contentX,top,contentW,Y(21),header);
     const auto pages=activeKnobset(panel);
     const std::string focusTitle=PluginEdit::active(panel)?"PLUG-IN EDIT   |   PAGE "+std::to_string(PluginEdit::current(panel)+1)+" / "+std::to_string(PluginEdit::count(panel)):std::string(focusModeName(panel))+(pages.page?"   |   PAGE "+std::to_string(*pages.page+1)+" / "+std::to_string(pages.count):"");
-    label(dc,focusTitle,contentX+6,top,contentW-12,Y(21),font(13),ink,true,true);
-    if(rack==RackStrip){
+    if(!nativeEQFocus)label(dc,focusTitle,contentX+6,top,contentW-12,Y(21),font(13),ink,true,true);
+    if(nativeEQFocus){
+      // Native editor occupies this whole region. Keep a response curve
+      // behind it as a fallback if the editor has not opened or is closed.
+      const RECT bounds=focusEQBounds(width,height);
+      if(!PluginEdit::floating||!PluginEdit::floating(focus,focusEQFX))
+        paintNuageEQGraph(dc,focus,focusEQFX,bounds.left+3,bounds.top+3,bounds.right-bounds.left-6,bounds.bottom-bounds.top-6);
+    }else if(rack==RackStrip){
       paintFocusDynamicsKnobs(dc,focus,panel,contentX+3,body,contentW-6,h,base,ink);
     }else if(rack==RackEQ||rack==RackPre){
       const int gx=contentX+Y(35),gy=body+Y(6),gw=contentRight-gx-Y(12),gh=std::max(8,h-Y(30));
