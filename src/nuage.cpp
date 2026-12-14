@@ -3461,7 +3461,7 @@ static std::vector<QSendPeer> qSendPeers(MediaTrack* tr,int logical,int send,con
   }
   return out;
 }
-static bool editSendUI(MediaTrack* tr,int logical,int send,bool pan,double value){
+static bool editSendUI(MediaTrack* tr,int logical,int send,bool pan,double value,bool absolute=false){
  if(!auxSendValid(tr,send))return false;
  auto setter=pan?apiSendUIPan:apiSendUIVol;
  if(!setter)return false;
@@ -3473,7 +3473,7 @@ static bool editSendUI(MediaTrack* tr,int logical,int send,bool pan,double value
  auto db=[](double v){return v<=0.?-90.:std::clamp(20.*std::log10(v),-90.,12.);};
  for(const auto& x:peers){
    double next=value;
-   if(!g_qAbs){
+   if(!g_qAbs&&!absolute){
      if(pan)next=std::clamp(x.before+value-before,-1.,1.);
      else{const double d=std::clamp(db(x.before)+db(value)-db(before),-90.,12.);
        next=d<=-90.?0.:std::pow(10.,d/20.);}
@@ -4315,8 +4315,6 @@ static void qFXEnable(MediaTrack* tr,int fx,bool enabled){
 namespace RackBypass {
 static bool (*sendString)(MediaTrack*,int,int,const char*,char*,bool)=nullptr;
 static void (*newGuid)(GUID*)=nullptr;
-static constexpr int MasterAction=29200;
-static constexpr int channelRacks[]={-1,RackEQ,RackStrip,RackSends,RackCues,-1,RackInserts,RackPre};
 static const char* key(int rack){
  switch(rack){
   case RackPre:return "P_EXT:ReaNuage_Bypass_Pre";
@@ -4490,30 +4488,6 @@ static bool shortcut(int rack){
  if(!routeValid(t))routeNotice("Select a channel for rack bypass");
  else toggle(t,rack);
  return true;
-}
-struct Hit {RECT box;MediaTrack* track;int strip,rack;};
-static std::vector<Hit> hits[2];
-static void button(HDC dc,int x,int y,int w,int h,bool lit,const char* name){
- rect(dc,x,y,w,h,lit?rgb(255,205,49):rgb(41,43,45));
- label(dc,name,x,y,w,h,std::clamp(h-3,8,12),lit?rgb(26,22,8):rgb(216,219,222),true,true);
-}
-static int header(HDC dc,int panel,MediaTrack* t,int rack,int strip,int x,int y,int w,int h,const char* caption=nullptr){
- if(!t||!key(rack)||w<52||h<9)return 0;
- const int bw=caption?w-6:w<108?16:std::clamp(w/4,26,38),bx=x+w-bw-3;
- button(dc,bx,y+1,bw,h-2,active(t,rack),caption?caption:bw<20?"B":"BYP");
- hits[panel].push_back({{bx,y+1,bx+bw,y+h-1},t,strip,rack});
- return bw+4;
-}
-static bool click(int panel,int x,int y){
- if(panel<0||panel>=2||PluginEdit::active(panel))return false;
- for(const auto& hit:hits[panel]){
-  if(!PtInRect(&hit.box,POINT{x,y}))continue;
-  if(unitFocused(panel)!=(hit.strip<0))return true;
-  auto* t=hit.strip<0?unitFocusTrack(panel):trackAt(g_bank+panel*8+hit.strip);
-  if(t==hit.track&&routeValid(t))toggle(t,hit.rack);
-  return true;
- }
- return false;
 }
 } // namespace RackBypass
 
@@ -5591,6 +5565,118 @@ static void setFlipNorm(const FlipBinding& b,double n){
     qFXWrite(b.track,b.fx,b.param,StripXML::nativePosition(n,response),b.steps==2,response);
   }else sendSetNormalized(b.track,b.slot,b.pan,n);
 }
+// Use the same live assignment as encoder rotation. Ctrl is consumed even
+// for blank cells and selectors, so reset cannot toggle or confirm a menu.
+namespace EncoderReset {
+struct Undo {
+ bool enabled=apiUndoBegin&&apiUndoEnd;
+ Undo(){if(enabled)apiUndoBegin(nullptr);}
+ ~Undo(){if(enabled)apiUndoEnd(nullptr,"ReaNuage: Reset encoder parameter",-1);}
+};
+static bool reported(MediaTrack* t,int fx,int p,double& out){
+ if(!apiFXNamedConfig)return false;
+ char text[128]{};
+ const auto key="param."+std::to_string(p)+".default_value";
+ if(!apiFXNamedConfig(t,fx,key.c_str(),text,sizeof(text)))return false;
+ char* end=nullptr;double value=std::strtod(text,&end);
+ if(end==text||!std::isfinite(value)||value<0.||value>1.)return false;
+ while(*end&&std::isspace(static_cast<unsigned char>(*end)))++end;
+ if(*end)return false;
+ out=value;return true;
+}
+// Some ReaEQ builds omit defaults. Search the formatter without sending
+// intermediate values to the plug-in or its automation envelope.
+static bool eqFallback(MediaTrack* t,int fx,int p,double& out){
+ if(!fxFormatNormalized||p<0||p>=18||p%3==1)return false;
+ const double hz[]={100.,400.,2500.,10000.,20.,20000.};
+ const double target=p%3==2?2.:hz[p/3]; // bandwidth in octaves
+ double lo=0.,hi=1.,error=target;
+ for(int i=0;i<24;++i){
+  const double n=.5*(lo+hi);
+  char text[128]{};
+  if(!fxFormatNormalized(t,fx,p,n,text,sizeof(text)))return false;
+  char* end=nullptr;double value=std::strtod(text,&end);
+  if(end==text||!std::isfinite(value))return false;
+  if(p%3==0&&lowerParam(end).find("khz")!=std::string::npos)value*=1000.;
+  if(std::abs(value-target)<error){error=std::abs(value-target);out=n;}
+  if(value<target)lo=n;else hi=n;
+ }
+ return error<=target*.005;
+}
+static bool fxDefault(MediaTrack* t,int fx,int p,double& out){
+ if(fx<0||p<0||!apiFXNumParams)return false;
+ const bool eq=surfaceReaEQ(t,fx);
+ if(eq){
+  if(reaGainParam(p)){out=.5;return true;} // 0 dB in surface space
+  if(p==reaPhase){out=0.;return true;}
+  if(p==reaTypeBase||p==reaTypeBase+3){out=.5;return true;} // outer shelf
+ }
+ if(p>=apiFXNumParams(t,fx))return false;
+ if(reported(t,fx,p,out))return true;
+ if(eq)return eqFallback(t,fx,p,out);
+ if(fx==channelPreFX(t)&&p==preParam(t,fx,"Pre Gain")){out=.5;return true;}
+ return false;
+}
+static void resetFX(MediaTrack* t,int fx,const std::vector<int>& params){
+ if(!routeValid(t)||fx<0||params.empty())return;
+ std::vector<double> defaults;
+ for(int p:params){
+  double value=0.;
+  if(!fxDefault(t,fx,p,value)){routeNotice("No default available for this parameter");return;}
+  defaults.push_back(value);
+ }
+ Undo undo;
+ for(size_t i=0;i<params.size();++i){
+  const int p=params[i];
+  if(!qFXWrite(t,fx,p,defaults[i],true)){routeNotice("Could not reset this parameter");break;}
+  if(!reaVirtual(p)&&PluginEdit::endEdit)PluginEdit::endEdit(t,fx,p);
+ }
+ redrawNuageRacks();
+}
+static void press(int unit,int strip){
+ if(unit<0||unit>=2||strip<0||strip>=8)return;
+ markAltUsed();
+ if(PluginEdit::active(unit)){
+  const int fx=PluginEdit::resolve(unit);if(fx<0)return;
+  const int p=PluginEdit::index(unit,strip,fx);if(p<0)return;
+  auto& editor=PluginEdit::units[unit];PluginEdit::sharedOwner=unit;
+  if(editor.gestures.erase(p)&&PluginEdit::endEdit)PluginEdit::endEdit(editor.track,fx,p);
+  resetFX(editor.track,fx,{p});return;
+ }
+ if(g_routeMenu.open)return;
+ if(g_flip){
+  auto* t=trackAt(g_bank+unit*8+strip);if(!routeValid(t)||!apiSetVal)return;
+  Undo undo;
+  const auto peers=qStructuralTargets(t);
+  if(apiSetVal(t,"D_VOL",1.))for(auto* peer:peers)if(routeValid(peer))apiSetVal(peer,"D_VOL",1.);
+  redrawNuageRacks();return;
+ }
+ const bool focused=unitFocused(unit);
+ if(!focused&&(g_rackPreviewMode||g_routingMode||g_vcaMode||g_insertMode))return;
+ const auto b=flipBinding(unit,strip);
+ if(!routeValid(b.track))return;
+ if(b.native!=NativeNone){resetNativePan(b.track,b.native);return;}
+ if(b.slot>=0){
+  const int send=nuageRouteSend(b.track,b.slot);
+  if(!auxSendValid(b.track,send)||nuageSendDest(b.track,send)!=b.dest)return;
+  Undo undo;
+  if(!editSendUI(b.track,b.slot,send,b.pan,b.pan?0.:1.,true))routeNotice("Could not reset this send");
+  redrawNuageRacks();return;
+ }
+ const bool pan=focused?g_unitFocus[unit].rack<0:g_panMode;
+ if(pan&&b.fx>=0){
+  const int slot=focused?g_unitFocus[unit].page*8+strip:g_panPage*2+(isAltHeld()?1:0);
+  if(slot==7){resetFX(b.track,b.fx,panLFEParams(b.track,b.fx));return;}
+ }
+ if(b.param<0)return;
+ if(surfaceReaEQ(b.track,b.fx)&&reaGainParam(b.param)){
+  const int type=reaActualType(b.track,b.fx,b.param/3);
+  if(type==0||type==5)return; // gain is unavailable on pass filters
+ }
+ resetFX(b.track,b.fx,{b.param});
+}
+} // namespace EncoderReset
+
 static void turnFocus(int panel,int strip,int ticks){
   MediaTrack* tr=unitFocusTrack(panel);if(!routeValid(tr))return;
   const auto c=focusCell(tr,panel,strip);
@@ -6656,8 +6742,7 @@ static void paintChannelOverview(HDC dc,MediaTrack* tr,int panel,int x,int y,int
     const int rack=columns[col],left=x+col*w/6,right=x+(col+1)*w/6,cw=right-left;
     if(cw<10)continue;
     consoleRackHeader(dc,left+1,y+1,cw-2,hh,head,rack==selected);
-    const int byp=RackBypass::header(dc,panel,tr,rack,-1,left+1,y+1,cw-2,hh);
-    label(dc,names[col],left+2,y+1,cw-4-byp,hh,font,contrastInk(head),true,true);
+    label(dc,names[col],left+2,y+1,cw-4,hh,font,contrastInk(head),true,true);
     
     for(int row=0;row<9;++row){
       const int sy=y+hh+3+row*pitch,sh=std::max(1,pitch-2);
@@ -6766,7 +6851,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
   std::array<MeterPixels,8> previousPixels{};
   for(int i=0;i<8;++i){previousTracks[i]=g_liveMeters[panel][i].tr;previousPixels[i]=g_liveMeters[panel][i].pixels;}
   g_gpu[panel].clearCurves();g_gpu[panel].setSceneScale(1.f,1.f);
-  g_liveGR[panel].clear();g_stripHits[panel].clear();g_stripOrderHits[panel].clear();RackBypass::hits[panel].clear();g_focusMeter[panel]=FocusMeter{};for(auto& m:g_liveMeters[panel])m=LiveMeterLayout{};
+  g_liveGR[panel].clear();g_stripHits[panel].clear();g_stripOrderHits[panel].clear();g_focusMeter[panel]=FocusMeter{};for(auto& m:g_liveMeters[panel])m=LiveMeterLayout{};
   RECT bounds{};GetClientRect(hwnd,&bounds);
   const int width=std::max(1,(int)bounds.right),height=std::max(1,(int)bounds.bottom);
   auto Y=[height](int y){return (int)std::lround(y*height/768.0);};
@@ -6816,8 +6901,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
       else{auto ob=SelectObject(dc,cachedBrush(lampColor));auto op=SelectObject(dc,GetStockObject(NULL_PEN));
         Ellipse(dc,x+7,ly,x+7+lamp,ly+lamp);SelectObject(dc,op);SelectObject(dc,ob);}
       std::string rn=g_rackNames[r];for(char& c:rn)if(c>='a'&&c<='z')c-=32;
-      const int byp=RackBypass::header(dc,panel,tr,r,i,x,top,w,hh);
-      label(dc,rn,x+7+lamp+5,top,w-7-lamp-9-byp,hh,std::min(font(10),std::max(8,(w-lamp-16-byp)/5)),hi,false,true);
+      label(dc,rn,x+7+lamp+5,top,w-7-lamp-9,hh,font(10),hi,false,true);
       if(!expanded)continue;
       const int start=designTop+20+(r==RackEQ?NuageEQGraphH:0);
       rect(dc,x,Y(designTop+20),w,Y(designTop+20+rackContentHeight(r))-Y(designTop+20),shade(base,i%2?-19:-12));
@@ -7089,10 +7173,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
     const int panelTop=Y(52),panelBottom=encoder-Y(35);
     rect(dc,contentX-3,panelTop-3,contentW+6,panelBottom-panelTop+6,recess);
     consoleBevel(dc,contentX-3,panelTop-3,contentW+6,panelBottom-panelTop+6,base);
-    const int reserve=std::clamp(contentW/6,75,102);
-    label(dc,std::string("Channel: ")+(focus?trackName(focus,0):"No channel selected"),contentX+reserve,Y(12),std::max(1,contentW-reserve*2),Y(34),font(22),contrastInk(shade(base,-38)),true,true);
-    RackBypass::header(dc,panel,focus,RackEQ,-1,contentX,Y(15),reserve,Y(26),"EQ BYP");
-    RackBypass::header(dc,panel,focus,RackStrip,-1,contentRight-reserve,Y(15),reserve,Y(26),"DYN BYP");
+    label(dc,std::string("Channel: ")+(focus?trackName(focus,0):"No channel selected"),contentX,Y(12),contentW,Y(34),font(22),contrastInk(shade(base,-38)),true,true);
     paintChannelOverview(dc,focus,panel,contentX,panelTop,contentW,Y(218),base,ink);
     const int focusEQFX=channelEQFX(focus);
     const bool nativeEQFocus=(rack==RackEQ||rack==RackPre)&&surfaceReaEQ(focus,focusEQFX);
@@ -7398,7 +7479,6 @@ static LRESULT CALLBACK winProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
       const int px=(short)LOWORD(lp),py=(short)HIWORD(lp);
       if(PluginEdit::active(panel)&&py>=(int)std::lround(755*b.bottom/768.0)){PluginEdit::editor(panel);return 0;}
       if(routeMenuClick(panel,px,py,(int)b.right,(int)b.bottom))return 0;
-      if(RackBypass::click(panel,px,py))return 0;
       if(startStripOrderDrag(hwnd,panel,px,py))return 0;
       if(unitFocused(panel)){if(!PluginEdit::active(panel))beginStripBody(hwnd,panel,px,py,true);return 0;}
       if(panel>=0&&panel<2&&b.right>0&&px>=0&&px<b.right){
@@ -7728,6 +7808,7 @@ static void clickBinding(const Binding& b){
  if(b.kind==BNativePan&&b.sw)resetNativePan(b.track,(NativePanControl)b.logical);
  else if(b.kind==BPanReset)resetPanInputs(b.track,b.fx);
  else if(b.kind==BModule)toggleStrip(b.track,b.logical);
+ else if(b.kind==BFX&&b.sw&&b.param==reaGlobal&&surfaceReaEQ(b.track,b.fx))RackBypass::toggle(b.track,RackEQ);
  else if(b.kind==BFX&&b.sw)write(b,active(b)?0.:1.);
  else if(b.kind==BSend&&b.sw){if(b.preSwitch||isShiftHeld()||(GetKeyState(VK_SHIFT)&0x8000))toggleSendPre(b.track,b.logical);else toggleRouteMute(b.track,b.logical);}
  else if(b.kind==BInsert){if(b.sw)toggleInsert(b.track,b.logical);else openInsertEditor(b.track,b.logical);}
@@ -7964,20 +8045,15 @@ static void model(){
   add(5,39,163,32,tr?trackName(tr,0):"No channel","",0,false,tr?channelTextColor(tr):rgb(55,55,55));
   for(int i=0;i<8;++i)add(171+i*78,39,76,32,tabs[i],"",200+i,sub==i);
   add(5,75,62,32,"REAPER","",tr?43:0,g_channelSettings);
-  if(tr&&sub>=0&&sub<8){
-   const int rack=RackBypass::channelRacks[sub];
-   if(RackBypass::key(rack))add(666,75,74,32,"BYP ALL","",RackBypass::MasterAction+rack,RackBypass::active(tr,rack));
-   if(sub==2||sub==5){
-    const int role=std::clamp(processingPage,0,4),fx=sub==5?surroundPanFX(tr):stripModuleFX(tr,role);
-    const int param=sub==5?exactPanParam(tr,fx,"pan defeat"):preParam(tr,fx,stripSpecs[role].enabled);
-    Binding b=sub==2&&stripModel(tr,role)?moduleBind(tr,role):fxBind(tr,fx,param,2,1,true);
-    if(b.kind!=BNone){bindings[690]=b;add(sub==2?606:684,75,56,32,sub==2?"MOD IN":"BYP","",690,active(b));}
-   }
-   if(sub==2)add(743,75,52,32,"TYPE","",29100);
-   if(sub==1||sub==5)add(743,75,52,32,"Preset");
+  if(tr&&(sub==1||sub==2||sub==5)){
+   int fx=sub==5?surroundPanFX(tr):sub==1?channelEQFX(tr):stripModuleFX(tr,std::clamp(processingPage,0,4));
+   int param=sub==1?preParam(tr,fx,"EQ Enabled"):sub==2?preParam(tr,fx,stripSpecs[std::clamp(processingPage,0,4)].enabled):exactPanParam(tr,fx,"pan defeat");
+   Binding b=sub==2&&stripModel(tr,processingPage)?moduleBind(tr,processingPage):fxBind(tr,fx,param,2,1,true);
+   if(b.kind!=BNone){bindings[690]=b;add(684,75,56,32,"BYP","",690,sub==5?active(b):!active(b));}
+   if(sub==2)add(743,75,52,32,"TYPE","",29100);else add(743,75,52,32,"Preset");
   }
   if(sub==1){add(74,75,140,32,"GAIN / FREQ","",240,processingPage==0);add(217,75,140,32,"TYPE / Q","",241,processingPage==1);}
-  if(sub==2){for(int i=0;i<5;++i)add(74+i*98,75,95,32,stripSpecs[i].title,"",240+i,processingPage==i);add(565,75,38,32,"ALT","",245,dynAlt||isAltHeld());}
+  if(sub==2){for(int i=0;i<5;++i)add(74+i*114,75,111,32,stripSpecs[i].title,"",240+i,processingPage==i);add(644,75,38,32,"ALT","",245,dynAlt||isAltHeld());}
   if(sub==3||sub==5||sub==6){int count=sub==5?3:2;for(int i=0;i<count;++i)add(74+i*153,75,149,32,sub==3?(i==0?"LEVEL":"PAN"):sub==6?(i==0?"INSERT 1-8":"INSERT 9-16"):"Page "+std::to_string(i+1),"",240+i,processingPage==i);}
   if(tr&&sub==0){
    const int fx=channelPreFX(tr);
@@ -8271,11 +8347,6 @@ static void refresh(bool force=false){
  if(force||sig!=fingerprint){fingerprint=std::move(sig);meterOnlyPaint=false;InvalidateRect(window,nullptr,FALSE);}
 }
 static void invoke(int a){
- if(page==0&&a>=RackBypass::MasterAction&&a<RackBypass::MasterAction+RackCount){
-  auto* t=selected();
-  if(t&&pressedTrack==focusGuid(t))RackBypass::toggle(t,a-RackBypass::MasterAction);
-  refresh(true);return;
- }
  if(a==29100&&page==0&&sub==2){MediaTrack* tr=selected();if(!routeValid(tr)||channelStripFX(tr)>=0)return;int role=std::clamp(processingPage,0,4);SelectionIdentity sel;sel.set(tr);const int state=apiProjectChangeCount?apiProjectChangeCount(nullptr):-1;HMENU menu=CreatePopupMenu();if(!menu)return;std::vector<std::string> ids{""};AppendMenuA(menu,MF_STRING,1,"No Module");auto cur=stripModel(tr,role);for(auto& m:g_stripModels)if(m.role==role){ids.push_back(m.id);AppendMenuA(menu,MF_STRING|(cur==&m?MF_CHECKED:0),(UINT_PTR)ids.size(),m.name.c_str());}POINT pt{};GetCursorPos(&pt);int pick=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY,pt.x,pt.y,0,window,nullptr);DestroyMenu(menu);if(pick>0&&pick<=(int)ids.size()&&sel.get()==selected()&&(!apiProjectChangeCount||state==apiProjectChangeCount(nullptr)))selectStrip(tr,role,ids[pick-1]);refresh(true);return;}
  if(page==0&&sub==5&&a>=29000&&a<29042){
   MediaTrack* tr=selected();const int fx=surroundPanFX(tr);
@@ -8505,9 +8576,6 @@ static void paint(HDC dc,int w,int h){
     if(c.on){line(dc,c.x+1,c.y+c.h-2,c.x+c.w-1,c.y+c.h-2,accent,2);}
    }
    continue;
-  }
-  if(page==0&&c.action>=RackBypass::MasterAction&&c.action<RackBypass::MasterAction+RackCount){
-   RackBypass::button(dc,c.x,c.y,c.w,c.h,c.on,"BYP ALL");continue;
   }
   COLORREF bg=c.on?c.color:rgb(17,17,17);if(c.y<110&&c.action)bg=c.on?rgb(176,182,183):rgb(68,70,71);if(c.y>=400&&!c.action&&c.value.empty())bg=rgb(55,57,55);rect(dc,c.x,c.y,c.w,c.h,bg);if(c.y<110&&c.action){for(int k=0;k<c.h;++k){int level=(c.on?190:91)-k*(c.on?40:42)/std::max(1,c.h);line(dc,c.x+1,c.y+k,c.x+c.w-2,c.y+k,rgb(level,level,level));}}
   line(dc,c.x,c.y,c.x+c.w,c.y,c.on?rgb(180,180,180):rgb(100,100,100));line(dc,c.x,c.y,c.x,c.y+c.h,rgb(80,80,80));
@@ -9616,6 +9684,10 @@ class ILP2Surface final:public IReaperControlSurface{
     // Inline switch is associated with the current Fairlight page/layer.
     if((status==0x90||status==0x80)&&m[1]>=0x20&&m[1]<=0x27){
       const int strip=m[1]-0x20;
+      if(isCtrlHeld()){
+        if(status==0x90&&m[2]!=0)EncoderReset::press(unit,strip);
+        return;
+      }
       if(PluginEdit::active(unit)){if(status==0x90&&m[2]!=0)PluginEdit::turn(unit,strip,0,true);return;}
       if(g_routeMenu.open){
         if(status==0x90&&m[2]!=0&&g_routeMenu.panel==unit&&g_routeMenu.strip==strip)confirmRouteMenu();
