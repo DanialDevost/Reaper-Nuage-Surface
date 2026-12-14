@@ -4595,13 +4595,52 @@ static double nuageGraphValue(MediaTrack* tr,int fx,int param,double fallback,do
   }
   return lo+(hi-lo)*std::pow(clamp01(apiFXNormalized(tr,fx,param)),1./skew);
 }
-struct FocusEQWindow {SelectionIdentity track;GUID guid{};HWND hwnd=nullptr;RECT original{};bool owned=false;DWORD opened=0;};
+// A floating FX host can resize without notifying its embedded editor.
+// Deliver the interactive sizing lifecycle, then fit the actual editor
+// child if the host did not lay it out. Do not resize individual controls.
+static void resizeFocusEQEditor(HWND w,int x,int y,int width,int height){
+ if(!IsWindow(w))return;
+ RECT old{},oldClient{};GetWindowRect(w,&old);GetClientRect(w,&oldClient);
+ const bool sized=old.right-old.left!=width||old.bottom-old.top!=height;
+ if(!sized){SetWindowPos(w,HWND_TOP,x,y,0,0,SWP_NOSIZE|SWP_NOACTIVATE);return;}
+ // Snapshot only large, direct editor children; exclude toolbar controls.
+ struct EditorChild{HWND hwnd;RECT rect;};std::vector<EditorChild> children;
+ for(HWND c=GetWindow(w,GW_CHILD);c;c=GetWindow(c,GW_HWNDNEXT)){
+  if(!IsWindowVisible(c))continue;
+  RECT r{};GetWindowRect(c,&r);MapWindowPoints(HWND_DESKTOP,w,reinterpret_cast<POINT*>(&r),2);
+  if(r.right-r.left>=oldClient.right*3/5&&r.bottom-r.top>=oldClient.bottom*3/5)
+   children.push_back({c,r});
+ }
+ RECT proposed{x,y,x+width,y+height};
+ SendMessage(w,WM_ENTERSIZEMOVE,0,0);
+ SendMessage(w,WM_SIZING,WMSZ_BOTTOMRIGHT,reinterpret_cast<LPARAM>(&proposed));
+ SetWindowPos(w,HWND_TOP,x,y,width,height,SWP_NOACTIVATE|SWP_FRAMECHANGED);
+ RECT client{};GetClientRect(w,&client);
+ SendMessage(w,WM_SIZE,SIZE_RESTORED,MAKELPARAM(client.right,client.bottom));
+ SendMessage(w,WM_EXITSIZEMOVE,0,0);
+ GetClientRect(w,&client);
+ for(const auto& child:children){
+  if(!IsWindow(child.hwnd)||GetParent(child.hwnd)!=w)continue;
+  RECT now{};GetWindowRect(child.hwnd,&now);MapWindowPoints(HWND_DESKTOP,w,reinterpret_cast<POINT*>(&now),2);
+  // Only intervene when the native host left the entire editor unchanged.
+  if(now.right-now.left!=child.rect.right-child.rect.left||now.bottom-now.top!=child.rect.bottom-child.rect.top)continue;
+  const int cw=std::max(1,(int)(client.right-now.left-(oldClient.right-child.rect.right)));
+  const int ch=std::max(1,(int)(client.bottom-now.top-(oldClient.bottom-child.rect.bottom)));
+  SendMessage(child.hwnd,WM_ENTERSIZEMOVE,0,0);
+  SetWindowPos(child.hwnd,nullptr,0,0,cw,ch,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
+  RECT cr{};GetClientRect(child.hwnd,&cr);
+  SendMessage(child.hwnd,WM_SIZE,SIZE_RESTORED,MAKELPARAM(cr.right,cr.bottom));
+  SendMessage(child.hwnd,WM_EXITSIZEMOVE,0,0);
+ }
+ RedrawWindow(w,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN|RDW_FRAME);
+}
+struct FocusEQWindow {SelectionIdentity track;GUID guid{};HWND hwnd=nullptr;RECT original{};RECT requested{};bool owned=false;DWORD opened=0;};
 static FocusEQWindow focusEQWindow[2];
 static void closeFocusEQ(int u){
  auto& a=focusEQWindow[u];auto* t=a.track.get();
  if(t&&apiFXGUID&&apiFXShow)for(int f:stripAllFX(t)){const GUID* g=apiFXGUID(t,f);if(g&&!std::memcmp(g,&a.guid,sizeof(GUID))){
    if(a.owned)apiFXShow(t,f,2);
-   else if(a.hwnd&&IsWindow(a.hwnd)&&a.original.right>a.original.left)SetWindowPos(a.hwnd,nullptr,a.original.left,a.original.top,a.original.right-a.original.left,a.original.bottom-a.original.top,SWP_NOZORDER|SWP_NOACTIVATE);
+   else if(a.hwnd&&IsWindow(a.hwnd)&&a.original.right>a.original.left)resizeFocusEQEditor(a.hwnd,a.original.left,a.original.top,a.original.right-a.original.left,a.original.bottom-a.original.top);
    break;
  }}
  a=FocusEQWindow{};
@@ -4618,15 +4657,19 @@ static void serviceFocusEQ(){
    if(a.hwnd)GetWindowRect(a.hwnd,&a.original);else apiFXShow(t,fx,3);
   }
   HWND w=PluginEdit::floating(t,fx);if(!w)continue;
-  if(a.hwnd!=w){a.hwnd=w;if(!a.owned)GetWindowRect(w,&a.original);}
+  if(a.hwnd!=w){a.hwnd=w;a.requested={};a.opened=GetTickCount();if(!a.owned)GetWindowRect(w,&a.original);}
+  if(GetTickCount()-a.opened<150)continue;
   RECT rc{};GetClientRect(g_windows[u],&rc);int width=rc.right,height=rc.bottom;
   auto Y=[height](int n){return (int)std::lround(n*height/768.);};
   int cw=std::min(width*3/4,Y(840)),cx=(width-cw)/2,body=Y(362)+Y(23),bottom=Y(690)-Y(35);
   POINT pt{cx+Y(3),body+Y(2)};ClientToScreen(g_windows[u],&pt);
   int ww=cw-Y(6),hh=bottom-body-Y(4);if(ww<100||hh<100)continue;
-  RECT current{};GetWindowRect(w,&current);
-  if(current.left!=pt.x||current.top!=pt.y||current.right-current.left!=ww||current.bottom-current.top!=hh)
-   SetWindowPos(w,HWND_TOP,pt.x,pt.y,ww,hh,SWP_NOACTIVATE);
+  RECT desired{pt.x,pt.y,pt.x+ww,pt.y+hh};
+  // Do not continually fight a minimum size enforced by ReaEQ.
+  if(!EqualRect(&a.requested,&desired)){
+   a.requested=desired;
+   resizeFocusEQEditor(w,pt.x,pt.y,ww,hh);
+  }
  }
 }
 static void paintNuageEQGraph(HDC dc,MediaTrack* tr,int fx,int x,int y,int w,int h,bool preOnly=false){
