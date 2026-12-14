@@ -8263,9 +8263,9 @@ static void model(){
    extraButton(20,164,108,35,"PRE ROLL",ExtraPre);extraButton(134,164,108,35,"PUNCH IN",ExtraPunchIn);extraButton(250,164,108,35,"POST ROLL",ExtraPost);extraButton(364,164,108,35,"PUNCH OUT",ExtraPunchOut);
    add(505,100,274,32,"CLICK","",33,toggle&&toggle(40364)>0);add(505,136,274,31,"TEMPO",tempo?num(tempo())+" BPM":"--");extraButton(505,171,274,28,"SYNC",ExtraSync);
    add(20,211,759,97,"",time((state&1)&&playpos?playpos(nullptr):cur,5));
-   const char* n[]={"|<",">|","<<",">>","STOP","PLAY","REC","CYCLE"};int ids[]={31,32,5,6,1,2,3,4};
-   bool on[]={false,false,false,false,(state&1)==0,(state&1)!=0,(state&4)!=0,apiRepeat&&apiRepeat(-1)};
-   for(int i=0;i<8;++i)add(20+i*95,321,92,55,n[i],"",ids[i],on[i],i==6?rgb(158,44,40):rgb(47,119,191));
+   const char* n[]={"|<",">|","<<",">>","CYCLE","STOP","PLAY","REC"};int ids[]={31,32,5,6,4,1,2,3};
+   bool on[]={false,false,false,false,apiRepeat&&apiRepeat(-1),(state&1)==0,(state&1)!=0,(state&4)!=0};
+   for(int i=0;i<8;++i)add(20+i*95,321,92,55,n[i],"",ids[i],on[i],i==7?rgb(158,44,40):rgb(47,119,191));
    bottom(0,"Left Locator",time(l,5),31);bottom(1,"Right Locator",time(rr,5),32);bottom(2,"Pre-roll",extraTransportAvailable(ExtraPre)?(extraTransportOn(ExtraPre)?"ON":"OFF"):"Unavailable",extraTransportAvailable(ExtraPre)?2100+ExtraPre:0,extraTransportOn(ExtraPre));bottom(3,"Post-roll",extraTransportAvailable(ExtraPost)?(extraTransportOn(ExtraPost)?"ON":"OFF"):"Unavailable",extraTransportAvailable(ExtraPost)?2100+ExtraPost:0,extraTransportOn(ExtraPost));bottom(4,"Tempo",tempo?num(tempo()):"--");bottom(5,"Click",toggle&&toggle(40364)>0?"ON":"OFF",33,toggle&&toggle(40364)>0);bottom(6,"Position",time(cur,5));bottom(7,"Cycle",apiRepeat&&apiRepeat(-1)?"ON":"OFF",4,apiRepeat&&apiRepeat(-1));
   }else if(sub==1){
    add(12,76,240,28,"Marker Track");add(256,76,160,28,"All Markers");add(420,76,180,28,"Position");
@@ -8747,7 +8747,13 @@ static void paintGraphs(HDC dc){
   paintFocusStrip(dc,tr,-1,mod,12,113,673,280,base,ink,true);
  }else{
   const int fx=surroundPanFX(tr);
-  if(fx<0){label(dc,"No surround panner",12,134,673,263,18,muted,true);masterMeter(dc,tr,692,113,99,280);return;}
+  if(fx<0){
+    const auto pan=nativePanModeRead(tr);
+    consoleSlot(dc,225,120,246,236,rgb(17,21,24),rgb(82,86,90),8);
+    paintNativePanInstrument(dc,tr,236,130,224,210,false,ink);
+    label(dc,pan.value,225,352,246,25,13,ink,true,true);
+    masterMeter(dc,tr,692,113,99,280);return;
+   }
   const auto& map=nuagePanMap(16,tr,fx);
   const int viewW=323,viewH=196;
   for(int i=0;i<2;++i){
@@ -8772,6 +8778,17 @@ static void paintMarkerOverview(HDC dc){
  for(int i=0;i<4096;++i){bool rg=false;double p=0,e=0;const char* name=nullptr;int id=0,col=0;if(!marker(nullptr,i,&rg,&p,&e,&name,&id,&col))break;int xx=px(p);if(rg)rect(dc,xx,y+7,std::max(2,px(e)-xx),8,rgb(135,94,152));else line(dc,xx,y+6,xx,y+h-3,rgb(115,165,177),2);}
  if(cursor){int xx=px(cursor(nullptr));line(dc,xx,y,xx,y+h-1,rgb(235,235,235));}
 }
+// Shared reference-style silver keys and dark navigation tabs.
+static void masterKey(HDC dc,const Cell& c,bool enabled,bool tab=false){
+  COLORREF top=enabled?rgb(188,193,195):rgb(58,59,60),bot=enabled?rgb(113,120,125):rgb(31,32,33);
+  if(tab){top=c.on?rgb(232,233,234):rgb(93,95,97);bot=c.on?rgb(169,173,175):rgb(39,40,42);}
+  else if(enabled&&c.on){top=mixColor(c.color,rgb(220,235,242),.48);bot=mixColor(c.color,rgb(10,12,14),.18);}
+  rect(dc,c.x,c.y,c.w,c.h,rgb(12,13,14));
+  nuageGradient(dc,c.x+1,c.y+1,c.w-2,c.h-2,top,bot);
+  line(dc,c.x+1,c.y+1,c.x+c.w-1,c.y+1,shade(top,15));
+  const COLORREF fg=!enabled?rgb(94,96,98):tab&&!c.on?rgb(211,213,214):contrastInk(mixColor(top,bot,.42));
+  label(dc,c.name,c.x+3,c.y,c.w-6,c.h,tab?11:12,fg,true,true);
+}
 static void paint(HDC dc,int w,int h){
  g_masterLiveGR.clear();masterMeterTrack=nullptr;meterPage=page;meterSub=sub;meterModule=processingPage;
  if(g_gpuPaintPanel==2){g_gpu[2].clearCurves();g_gpu[2].setSceneScale(w/800.f,h/480.f);}
@@ -8780,7 +8797,13 @@ static void paint(HDC dc,int w,int h){
  paintGraphs(dc);paintMarkerOverview(dc);
  if(page==10&&sub==1){rect(dc,5,77,790,403,rgb(47,49,51));rect(dc,205,79,390,397,rgb(88,90,92));rect(dc,211,83,378,23,rgb(22,24,26));line(dc,218,247,582,247,rgb(27,29,30),2);}
  const auto autoPal=page==2?AutomationPanel::palette():AutomationPanel::AutoPalette{};
- if(page==2){const auto& p=autoPal;rect(dc,5,36,790,442,p.bg);rect(dc,5,36,790,25,p.header);for(int i=0;i<6;++i){int x=6+i*132;rect(dc,x,97,128,378,p.well);rect(dc,x,98,128,24,p.header);}}
+ if(page==2){
+    rect(dc,5,36,790,442,rgb(91,91,91));rect(dc,5,36,790,25,rgb(5,5,5));
+    for(int i=0;i<6;++i){int x=6+i*132;rect(dc,x,97,128,378,rgb(91,91,91));nuageFrame(dc,x,97,128,378,rgb(14,14,14));}
+  }else{
+    if(page!=10)for(int i=0;i<8;++i){rect(dc,3+i*99,400,97,77,i%2?rgb(46,49,46):rgb(87,88,88));nuageFrame(dc,3+i*99,400,97,77,rgb(10,10,10));}
+    if(page==0&&(sub==3||sub==4||sub==6||sub==7))rect(dc,5,110,790,283,rgb(5,5,5));
+  }
  for(const auto& c:cells){
    if(SoftKeys::activePage()&&SoftKeys::pad(c.action)){SoftKeys::paint(dc,c);continue;}
    if(page==10&&sub==1&&c.y>=83){
@@ -8798,11 +8821,8 @@ static void paint(HDC dc,int w,int h){
    }
    if(page==2&&c.y>=37){
       const auto& p=autoPal;
-      if((c.y==37&&!c.action)||c.y==98){label(dc,c.name,c.x,c.y,c.w,c.h,13,p.ink,c.y==98,true);continue;}
-      const bool enabled=c.action!=0;
-      const COLORREF bg=!enabled?p.disabled:c.on?p.active:p.face;
-      rect(dc,c.x,c.y,c.w,c.h,p.edge);rect(dc,c.x+1,c.y+1,c.w-2,c.h-2,bg);
-      label(dc,c.name,c.x+2,c.y,c.w-4,c.h,12,!enabled?p.muted:c.on?contrastInk(bg):p.ink,true,true);continue;
+      if((c.y==37&&!c.action)||c.y==98){label(dc,c.name,c.x+3,c.y,c.w-6,c.h,13,rgb(228,228,228),c.y==98,true);continue;}
+      masterKey(dc,c,c.action!=0,false);continue;
     }
    if(page==1&&!overviewTracks&&c.y>=82&&c.y<398&&c.w==96&&c.h==75){
    const bool assigned=gridAction(c.action);
@@ -8825,7 +8845,32 @@ static void paint(HDC dc,int w,int h){
    }
    continue;
   }
-  COLORREF bg=c.on?c.color:rgb(17,17,17);if(c.y<110&&c.action)bg=c.on?rgb(176,182,183):rgb(68,70,71);if(c.y>=400&&!c.action&&c.value.empty())bg=rgb(55,57,55);rect(dc,c.x,c.y,c.w,c.h,bg);if(c.y<110&&c.action){for(int k=0;k<c.h;++k){int level=(c.on?190:91)-k*(c.on?40:42)/std::max(1,c.h);line(dc,c.x+1,c.y+k,c.x+c.w-2,c.y+k,rgb(level,level,level));}}
+  if(c.y<35){masterKey(dc,c,c.action!=0,true);continue;}
+   if(c.y<110&&c.action&&c.value.empty()){masterKey(dc,c,true,true);continue;}
+   if(c.y>=110&&c.y<397&&c.action&&c.value.empty()&&!pickerAction(c.action)){
+     const auto it=bindings.find(c.action);
+     if((it!=bindings.end()&&it->second.sw)||(it==bindings.end()&&c.w<=115)){masterKey(dc,c,true);continue;}
+   }
+   if(c.y>=400&&page!=10){
+     auto it=bindings.find(c.action);
+     if(c.h<32&&c.action){masterKey(dc,c,true);continue;}
+     if(c.value.empty()&&c.name.empty())continue;
+     rect(dc,c.x,c.y,c.w,c.h,rgb(12,13,14));
+     if(!c.name.empty()){rect(dc,c.x+1,c.y+1,c.w-2,3,c.color);rect(dc,c.x+1,c.y+5,c.w-2,17,rgb(58,60,62));label(dc,c.name,c.x+3,c.y+5,c.w-6,17,11,rgb(238,238,238),true,true);}
+     if(it!=bindings.end()&&!it->second.sw&&it->second.kind!=BInsert&&valid(it->second)){
+       const int ww=std::max(1,c.w-8),yy=c.y+c.h-8;rect(dc,c.x+4,yy,ww,5,rgb(42,43,44));rect(dc,c.x+4,yy,(int)std::lround(ww*norm(it->second)),5,c.color);
+     }
+     label(dc,c.value,c.x+3,c.y+23,c.w-6,std::max(1,c.h-29),12,rgb(240,240,240),true);continue;
+   }
+   if(page==0&&c.y>=110&&c.y<397&&c.w>=250&&c.action>=600&&c.action<608){
+     auto it=bindings.find(c.action);
+     if(it!=bindings.end()&&!it->second.sw&&it->second.kind!=BInsert&&valid(it->second)){
+       rect(dc,c.x,c.y,c.w,c.h,rgb(10,10,10));nuageGradient(dc,c.x+1,c.y+1,c.w-2,c.h-2,rgb(109,123,136),rgb(49,57,64));
+       const int fill=(int)std::lround((c.w-2)*norm(it->second));if(fill>0)nuageGradient(dc,c.x+1,c.y+1,fill,c.h-2,mixColor(c.color,rgb(220,225,230),.25),shade(c.color,-25));
+       label(dc,c.name,c.x+5,c.y,c.w/2-7,c.h,13,rgb(245,245,245),false,true);label(dc,c.value,c.x+c.w/2,c.y,c.w/2-5,c.h,13,rgb(245,245,245),true,true);continue;
+     }
+   }
+   COLORREF bg=c.on?c.color:rgb(17,17,17);if(c.y<110&&c.action)bg=c.on?rgb(176,182,183):rgb(68,70,71);if(c.y>=400&&!c.action&&c.value.empty())bg=rgb(55,57,55);rect(dc,c.x,c.y,c.w,c.h,bg);if(c.y<110&&c.action){for(int k=0;k<c.h;++k){int level=(c.on?190:91)-k*(c.on?40:42)/std::max(1,c.h);line(dc,c.x+1,c.y+k,c.x+c.w-2,c.y+k,rgb(level,level,level));}}
   line(dc,c.x,c.y,c.x+c.w,c.y,c.on?rgb(180,180,180):rgb(100,100,100));line(dc,c.x,c.y,c.x,c.y+c.h,rgb(80,80,80));
   if(((c.y>=140&&c.y<400)||(graphPage()&&c.y==400))&&c.w<=195&&!c.value.empty())rect(dc,c.x,c.y,3,c.h,c.color);
   if(page==0&&c.y>=115&&c.y<394&&(sub==0||sub==3||sub==4||sub==6||sub==7)&&(!c.value.empty()||pickerAction(c.action)||c.action>=600&&c.action<708))rect(dc,c.x,c.y,3,c.h,c.color);
