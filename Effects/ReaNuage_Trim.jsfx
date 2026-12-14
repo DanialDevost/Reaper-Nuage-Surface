@@ -1,5 +1,15 @@
 desc:ReaNuage Trim
-// One linked trim across every audio channel presented to this instance.
+// Linked trim, with optional fixed-width input/output buses.
+// Auto retains the original JSFX channel-count behavior.
+config: nch "Plugin bus width -preserve-config" 0 0="Auto (track width)" 1="Mono" 2="Stereo" 4 6 8 10 12 16 24 32 48 64
+<?
+  nch > 0 ? (
+    i = 0;
+    loop(nch, printf("in_pin:Input %d\n", i+1); i += 1;);
+    i = 0;
+    loop(nch, printf("out_pin:Output %d\n", i+1); i += 1;);
+  );
+?>
 slider1:0<-24,24,0.1>Pre Gain (dB)
 
 @init
@@ -18,13 +28,12 @@ left > 0 ? (
   left == 0 ? gain = target;
 );
 gain != 1 ? (
-  spl0 *= gain;
-  spl1 *= gain;
-  num_ch > 2 ? (
-    ch = 2;
-    loop(num_ch - 2,
-      spl(ch) = spl(ch) * gain;
-      ch += 1;
-    );
+<?
+  nch > 0 ? (
+    i = 0;
+    loop(nch, printf("  spl%d *= gain;\n", i); i += 1;);
+  ) : (
+    printf("  spl0 *= gain;\n  spl1 *= gain;\n  num_ch > 2 ? (\n    ch = 2;\n    loop(num_ch - 2,\n      spl(ch) = spl(ch) * gain;\n      ch += 1;\n    );\n  );\n");
   );
+?>
 );
