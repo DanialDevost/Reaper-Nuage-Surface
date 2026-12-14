@@ -67,12 +67,27 @@ local function combinedEQ(t,f)
  local ok,id=r.TrackFX_GetNamedConfigParm(t,f,'fx_ident')
  return ok and id:lower():find('channel eq.vst3',1,true) and Strip.param(t,f,'EQ Enabled')~=nil and Strip.param(t,f,'Pre Enabled')~=nil
 end
+local function nativeEQ(t,f)
+ if f==nil then return false end
+ local ok,n=r.TrackFX_GetNamedConfigParm(t,f,'renamed_name')
+ if not ok or n~='ReaNuage EQ' then return false end
+ local k,v=r.TrackFX_GetNamedConfigParm(t,f,'original_name')
+ local b=r.TrackFX_GetNamedConfigParm(t,f,'BANDTYPE5')
+ return k and v:lower():find('reaeq',1,true) and b
+end
+local function nativeEQFind(t)
+ local c=Strip.container(t)
+ if c then local ok,n=r.TrackFX_GetNamedConfigParm(t,c,'container_count');if ok then for i=0,tonumber(n)-1 do local k,v=r.TrackFX_GetNamedConfigParm(t,c,'container_item.'..i);if k and nativeEQ(t,tonumber(v)) then return tonumber(v) end end end end
+ for f=0,r.TrackFX_GetCount(t)-1 do if nativeEQ(t,f) then return f end end
+end
 local function eqfx(t)
+ local native=nativeEQFind(t);if native then return native end
  local st=Strip.resolve(t);if st.slots[5] then return st.slots[5].fx end
  for f=0,r.TrackFX_GetCount(t)-1 do if Strip.isEQ(t,f) or combinedEQ(t,f) then return f end end
  return legacyfx(t)
 end
 local function prefx(t)
+ local native=nativeEQFind(t);if native then return native end
  for f=0,r.TrackFX_GetCount(t)-1 do if Strip.isPre(t,f) or combinedEQ(t,f) then return f end end
  return legacyfx(t)
 end
@@ -209,7 +224,7 @@ local skew=math.log(.5)/math.log((632.4555-20)/19980)
 local function hzval(v) return 20+19980*v^(1/skew) end
 local function hznorm(h) return clamp((h-20)/19980,0,1)^skew end
 local function coeff(h,g,q,typ,sr)
- local w=2*math.pi*clamp(h,10,sr*.49)/sr;local c,s=math.cos(w),math.sin(w);local A=10^(g/40);local a=s/(2*clamp(q,.1,10));local b0,b1,b2,a0,a1,a2
+ local w=2*math.pi*clamp(h,10,sr*.49)/sr;local c,s=math.cos(w),math.sin(w);local A=10^(g/40);local a=s/(2*clamp(q,.0001,100000));local b0,b1,b2,a0,a1,a2
  if typ==0 then b0,b1,b2,a0,a1,a2=1+a*A,-2*c,1-a*A,1+a/A,-2*c,1-a/A
  elseif typ==3 then b0,b1,b2,a0,a1,a2=(1+c)/2,-(1+c),(1+c)/2,1+a,-2*c,1-a
  elseif typ==4 then b0,b1,b2,a0,a1,a2=(1-c)/2,1-c,(1-c)/2,1+a,-2*c,1-a
@@ -231,7 +246,25 @@ local function eqgraph(t,f,p,gw,gh)
  local function X(h) return left+math.log(clamp(h,20,20000)/20)/math.log(1000)*W end
  local function Y(g) return top+(.5-clamp(g,-24,24)/48)*H end
  local sr=r.GetSetProjectInfo(0,'PROJECT_SRATE',0,false);local ok,actual=r.GetAudioDeviceInfo('SRATE');if ok and tonumber(actual) then sr=tonumber(actual) end;if sr<1000 then sr=48000 end
+ local native=nativeEQ(t,f)
  local nodes,cs={},{};local eq=f and r.TrackFX_GetEnabled(t,f) and val(t,f,p,'EQ Enabled',0)>.5
+ if native then
+ eq=r.TrackFX_GetEnabled(t,f)
+ for i=0,5 do
+  local ok,ty,ord,pt,norm=r.TrackFX_GetEQParam(t,f,i*3)
+  if ok then
+   local _,hs=r.TrackFX_GetFormattedParamValue(t,f,i*3,'');local hz=tonumber(hs:match('[%d%.]+')) or 1000;if hs:lower():find('khz',1,true) then hz=hz*1000 end
+   local gn=r.TrackFX_GetParamNormalized(t,f,i*3+1);local amp=gn<=.5 and gn*2 or gn*6-2;local g=20*math.log(math.max(1e-12,amp),10)
+   local _,bw=r.TrackFX_GetFormattedParamValue(t,f,i*3+2,'');local oct=math.max(.0001,tonumber(bw:match('[%d%.]+')) or 1);local aa=2^(oct/2);local q=aa/(aa*aa-1)
+   local typ=({[0]=3,[1]=1,[2]=0,[4]=2,[5]=4})[ty]
+   local on=r.TrackFX_GetEQBandEnabled(t,f,ty,ord)
+   if typ then
+    if i<4 then nodes[i+1]={X(hz),Y(typ>=3 and 0 or g),on,typ,ty,ord} end
+    if eq and on then cs[#cs+1]=coeff(hz,g,q,typ,sr) end
+   end
+  end
+ end
+ else
  local pf=prefx(t);local pp=parameters(t,pf)
  if pf and r.TrackFX_GetEnabled(t,pf) and val(t,pf,pp,'Pre Enabled',0)>.5 then
  for _,v in ipairs({{'Pre Low Cut',3},{'Pre High Cut',4}}) do
@@ -243,6 +276,7 @@ local function eqgraph(t,f,p,gw,gh)
   end
  end end
  for i,n in ipairs(bandnames) do local h=hzval(val(t,f,p,n..' Frequency',hznorm(({100,500,2000,10000})[i])));local g=48*val(t,f,p,n..' Gain',.5)-24;local q=.1+9.9*val(t,f,p,n..' Q',.3)^(1/.45);local on=val(t,f,p,n..' Enabled',0)>.5;local ty=math.floor(val(t,f,p,n..' Type',0)*2+.5);local typ=ty==0 and 0 or (ty==1 and (i==1 and 1 or 2) or (i==1 and 3 or 4));nodes[i]={X(h),Y(typ>=3 and 0 or g),on,typ};if eq and on then cs[#cs+1]=coeff(h,g,q,typ,sr) end end
+ end
  r.ImGui_DrawList_AddRectFilled(dl,x,y,x+gw,y+gh,C.dark)
  for _,h in ipairs({20,50,100,200,500,1000,2000,5000,10000,20000}) do local xx=X(h);r.ImGui_DrawList_AddLine(dl,xx,top,xx,bottom,C.border,.6);r.ImGui_DrawList_AddText(dl,math.min(xx,right-25),bottom+2,C.text,h>=1000 and (h/1000)..'k' or tostring(h)) end
  for g=-24,24,6 do local yy=Y(g);r.ImGui_DrawList_AddLine(dl,left,yy,right,yy,g==0 and blend(C.dark,C.eq,.35) or C.border,.6);r.ImGui_DrawList_AddText(dl,x+2,yy-6,C.text,tostring(g)) end
@@ -255,6 +289,20 @@ local function eqgraph(t,f,p,gw,gh)
  local px,py;local zero=Y(0);local steps=math.min(400,math.floor(W));for j=0,steps do local h=20*1000^(j/steps);local g=0;for _,b in ipairs(cs) do g=g+response(b,h,sr) end;local xx,yy=X(h),Y(g);if px then r.ImGui_DrawList_AddLine(dl,xx,zero,xx,yy,curveFill,2);r.ImGui_DrawList_AddLine(dl,px,py,xx,yy,curveInk,1.5) end;px,py=xx,yy end
  for i,n in ipairs(nodes) do local col=n[3] and eq and nodeInk or C.border;r.ImGui_DrawList_AddCircleFilled(dl,n[1],n[2],4,col);r.ImGui_DrawList_AddText(dl,n[1]-3,n[2]-17,C.text,tostring(i)) end
  r.ImGui_InvisibleButton(ctx,'eqgraph',gw,gh);local mx,my=r.ImGui_GetMousePos(ctx);local near,dist=nil,15;for i,n in ipairs(nodes) do local d=math.sqrt((mx-n[1])^2+(my-n[2])^2);if d<dist then near,dist=i,d end end
+ if native then
+  if r.ImGui_IsItemHovered(ctx) and near then
+   local n=nodes[near];if r.ImGui_IsMouseDoubleClicked(ctx,0) then r.TrackFX_SetEQBandEnabled(t,f,n[5],n[6],not n[3]) end
+   local wheel=r.ImGui_GetMouseWheel(ctx);if wheel~=0 then local id=(near-1)*3+2;r.TrackFX_SetParamNormalized(t,f,id,clamp(r.TrackFX_GetParamNormalized(t,f,id)+wheel*.02,0,1));r.TrackFX_EndParamEdit(t,f,id) end
+  end
+  if r.ImGui_IsItemActivated(ctx) and near then drag={t=t,f=f,guid=r.TrackFX_GetFXGUID(t,f),i=near} end
+  if drag and (drag.t~=t or drag.f~=f or drag.guid~=r.TrackFX_GetFXGUID(t,f)) then drag=nil end
+  if drag and r.ImGui_IsItemActive(ctx) and r.ImGui_IsMouseDragging(ctx,0) then local n=nodes[drag.i];if n then
+   r.TrackFX_SetEQParam(t,f,n[5],n[6],0,20*1000^clamp((mx-left)/W,0,1),false)
+   if n[4]<3 then local db=math.floor((24-48*clamp((my-top)/H,0,1))*2+.5)/2;r.TrackFX_SetEQParam(t,f,n[5],n[6],1,10^(db/20),false) end
+  end end
+  if drag and r.ImGui_IsItemDeactivated(ctx) then r.TrackFX_EndParamEdit(t,f,(drag.i-1)*3);r.TrackFX_EndParamEdit(t,f,(drag.i-1)*3+1);drag=nil end
+  return
+ end
  local function write(n,v,finish) local id=p[n];if f and id~=nil then r.TrackFX_SetParamNormalized(t,f,id,clamp(v,0,1));if finish then r.TrackFX_EndParamEdit(t,f,id) end end end
  if f and r.ImGui_IsItemHovered(ctx) and near then local n=bandnames[near];if r.ImGui_IsMouseDoubleClicked(ctx,0) then write(n..' Enabled',nodes[near][3] and 0 or 1,true) end;local wheel=r.ImGui_GetMouseWheel(ctx);if wheel~=0 then write(n..' Q',val(t,f,p,n..' Q',.3)+wheel*.02,true) end end
  if f and r.ImGui_IsItemActivated(ctx) and near then drag={t=t,f=f,guid=r.TrackFX_GetFXGUID(t,f),i=near} end
