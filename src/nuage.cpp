@@ -3139,14 +3139,23 @@ static bool reaSurfaceWrite(MediaTrack* tr,int fx,int p,double v){
  if(p==reaPhase)return apiSetVal&&apiSetVal(tr,"B_PHASE",v>=.5?1.:0.);
  if(!apiFXSetConfig)return false;
  if(p>=reaEnableBase&&p<reaEnableBase+6)return apiFXSetConfig(tr,fx,("BANDENABLED"+std::to_string(p-reaEnableBase)).c_str(),v>=.5?"1":"0");
- if(p==reaTypeBase||p==reaTypeBase+3){int b=p-reaTypeBase;int k=std::clamp((int)std::lround(v*2),0,2);int t=k==0?2:k==1?(b==0?1:4):(b==0?0:5);const auto key="BANDTYPE"+std::to_string(b);const int old=reaConfig(tr,fx,"BANDTYPE",b);
- if(reaActualType(tr,fx,b)==t)return true;
- // Named configuration and EQ API enums are not assumed identical.
- // Try the known candidate first, then verify against actual parameter type.
- for(int candidate:{t,0,1,2,3,4,5,6,7,8,9}){
-   if(apiFXSetConfig(tr,fx,key.c_str(),std::to_string(candidate).c_str())&&reaActualType(tr,fx,b)==t)return true;
+ if(p==reaTypeBase||p==reaTypeBase+3){
+  const int b=p-reaTypeBase,k=std::clamp((int)std::lround(v*2),0,2);
+  const int target=k==0?2:k==1?(b==0?1:4):(b==0?0:5);
+  // The default six-band layout supplies all five required filter types.
+  // Translate from the API's type to the plug-in's own configuration enum.
+  int candidate=-1;
+  for(int j=0;j<6;++j){
+   if(reaActualType(tr,fx,j)==target){candidate=reaConfig(tr,fx,"BANDTYPE",j);if(candidate>=0)break;}
+  }
+  // Preserve the mapping even after the only shelf has been changed.
+  static std::map<int,int> typeCodes;
+  for(int j=0;j<6;++j){const int actual=reaActualType(tr,fx,j),code=reaConfig(tr,fx,"BANDTYPE",j);if(actual>=0&&code>=0)typeCodes[actual]=code;}
+  if(candidate<0){auto it=typeCodes.find(target);if(it!=typeCodes.end())candidate=it->second;}
+  if(candidate<0)return false;
+  return apiFXSetConfig(tr,fx,("BANDTYPE"+std::to_string(b)).c_str(),std::to_string(candidate).c_str());
  }
- if(old>=0)apiFXSetConfig(tr,fx,key.c_str(),std::to_string(old).c_str());return false;}
+
  return false;
 }
 static int scanStandaloneChannelEQ(MediaTrack* tr){
@@ -4595,44 +4604,13 @@ static double nuageGraphValue(MediaTrack* tr,int fx,int param,double fallback,do
   }
   return lo+(hi-lo)*std::pow(clamp01(apiFXNormalized(tr,fx,param)),1./skew);
 }
-// A floating FX host can resize without notifying its embedded editor.
-// Deliver the interactive sizing lifecycle, then fit the actual editor
-// child if the host did not lay it out. Do not resize individual controls.
+// ReaEQ enforces a minimum editor height. Do not force its children.
 static void resizeFocusEQEditor(HWND w,int x,int y,int width,int height){
  if(!IsWindow(w))return;
- RECT old{},oldClient{};GetWindowRect(w,&old);GetClientRect(w,&oldClient);
- const bool sized=old.right-old.left!=width||old.bottom-old.top!=height;
- if(!sized){SetWindowPos(w,HWND_TOP,x,y,0,0,SWP_NOSIZE|SWP_NOACTIVATE);return;}
- // Snapshot only large, direct editor children; exclude toolbar controls.
- struct EditorChild{HWND hwnd;RECT rect;};std::vector<EditorChild> children;
- for(HWND c=GetWindow(w,GW_CHILD);c;c=GetWindow(c,GW_HWNDNEXT)){
-  if(!IsWindowVisible(c))continue;
-  RECT r{};GetWindowRect(c,&r);MapWindowPoints(HWND_DESKTOP,w,reinterpret_cast<POINT*>(&r),2);
-  if(r.right-r.left>=oldClient.right*3/5&&r.bottom-r.top>=oldClient.bottom*3/5)
-   children.push_back({c,r});
- }
- RECT proposed{x,y,x+width,y+height};
- SendMessage(w,WM_ENTERSIZEMOVE,0,0);
- SendMessage(w,WM_SIZING,WMSZ_BOTTOMRIGHT,reinterpret_cast<LPARAM>(&proposed));
- SetWindowPos(w,HWND_TOP,x,y,width,height,SWP_NOACTIVATE|SWP_FRAMECHANGED);
- RECT client{};GetClientRect(w,&client);
- SendMessage(w,WM_SIZE,SIZE_RESTORED,MAKELPARAM(client.right,client.bottom));
- SendMessage(w,WM_EXITSIZEMOVE,0,0);
- GetClientRect(w,&client);
- for(const auto& child:children){
-  if(!IsWindow(child.hwnd)||GetParent(child.hwnd)!=w)continue;
-  RECT now{};GetWindowRect(child.hwnd,&now);MapWindowPoints(HWND_DESKTOP,w,reinterpret_cast<POINT*>(&now),2);
-  // Only intervene when the native host left the entire editor unchanged.
-  if(now.right-now.left!=child.rect.right-child.rect.left||now.bottom-now.top!=child.rect.bottom-child.rect.top)continue;
-  const int cw=std::max(1,(int)(client.right-now.left-(oldClient.right-child.rect.right)));
-  const int ch=std::max(1,(int)(client.bottom-now.top-(oldClient.bottom-child.rect.bottom)));
-  SendMessage(child.hwnd,WM_ENTERSIZEMOVE,0,0);
-  SetWindowPos(child.hwnd,nullptr,0,0,cw,ch,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
-  RECT cr{};GetClientRect(child.hwnd,&cr);
-  SendMessage(child.hwnd,WM_SIZE,SIZE_RESTORED,MAKELPARAM(cr.right,cr.bottom));
-  SendMessage(child.hwnd,WM_EXITSIZEMOVE,0,0);
- }
- RedrawWindow(w,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN|RDW_FRAME);
+ MINMAXINFO limits{};SendMessage(w,WM_GETMINMAXINFO,0,reinterpret_cast<LPARAM>(&limits));
+ width=std::max(width,(int)limits.ptMinTrackSize.x);
+ height=std::max(height,(int)limits.ptMinTrackSize.y);
+ SetWindowPos(w,HWND_TOP,x,y,width,height,SWP_NOACTIVATE);
 }
 struct FocusEQWindow {SelectionIdentity track;GUID guid{};HWND hwnd=nullptr;RECT original{};RECT requested{};bool owned=false;DWORD opened=0;};
 static FocusEQWindow focusEQWindow[2];
