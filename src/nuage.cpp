@@ -8307,7 +8307,10 @@ static void model(){
    if(sub==2)add(743,75,52,32,"TYPE","",29100);else add(743,75,52,32,"Preset");
   }
   if(sub==1){add(74,75,140,32,"GAIN / FREQ","",240,processingPage==0);add(217,75,140,32,"TYPE / Q","",241,processingPage==1);}
-  if(sub==2){for(int i=0;i<5;++i)add(74+i*114,75,111,32,stripSpecs[i].title,"",240+i,processingPage==i);add(644,75,38,32,"ALT","",245,dynAlt||isAltHeld());}
+  if(sub==2){
+    add(644,75,38,32,"ALT","",245,dynAlt||isAltHeld());
+    if(tr){int j=0;for(int m:stripOrder(tr)){if(m==5)continue;add(10+j*157,113,151,23,stripTitle(tr,m),"",240+m,processingPage==m,rackStripColor(m));++j;}}
+   }
   if(sub==3||sub==5||sub==6){int count=sub==5?3:2;for(int i=0;i<count;++i)add(74+i*153,75,149,32,sub==3?(i==0?"LEVEL":"PAN"):sub==6?(i==0?"INSERT 1-8":"INSERT 9-16"):"Page "+std::to_string(i+1),"",240+i,processingPage==i);}
   if(tr&&sub==0){
    const int fx=channelPreFX(tr);
@@ -8346,7 +8349,7 @@ static void model(){
        for(int j=0;j<perRow&&first+j<steps;++j)add(17+j*83,365,80,27,panShapeLabel(tr,pf,first+j,steps),"",29010+first+j,cur==first+j,rgb(47,140,62));
        if(steps>8)add(681,365,108,27,"Next shapes","",29002);
      }else if(pf>=0)add(17,365,658,27,"Z SHAPE: native control not exposed   /   Panner API diagnostic","",29001);
-     else{const bool ok=nativePanModeAvailable(tr),dual=nativePanState(tr).mode==6;add(239,351,110,34,"Stereo Combined","",ok&&!dual?29303:0,dual);add(351,351,110,34,"Stereo Balance","",ok&&dual?29303:0,!dual);}
+     else{const bool ok=nativePanModeAvailable(tr),dual=nativePanState(tr).mode==6;add(239,351,110,34,"Stereo Combined","",ok?29303:0,dual);add(351,351,110,34,"Stereo Balance","",ok?29304:0,!dual);}
    }
    const int fx=sub==7?channelPreFX(tr):sub==1?channelEQFX(tr):sub==2?stripModuleFX(tr,std::clamp(processingPage,0,4)):channelStripFX(tr);
    for(int i=0;i<8;++i){
@@ -8631,7 +8634,7 @@ static void invoke(int a){
  if(a==SoftKeys::Settings&&SoftKeys::group()>=0)SoftKeys::open(SoftKeys::group(),SoftKeys::bank(),0);
  else if(SoftKeys::activePage()&&SoftKeys::pad(a)){if(selectionCtrl())SoftKeys::open(SoftKeys::group(),SoftKeys::bank(),a-SoftKeys::Base);else SoftKeys::run(a);}
  else if(crAction(a))crInvoke(a);
- else if(page==0&&sub==5&&a==29303&&pressedTrack==focusGuid(selected()))toggleNativePanMode(selected());
+ else if(page==0&&sub==5&&(a==29303||a==29304)&&pressedTrack==focusGuid(selected())){auto* t=selected();if(nativePanModeAvailable(t)&&((nativePanState(t).mode==6)!=(a==29303)))toggleNativePanMode(t);}
  else if(page==0&&sub==0&&a==29302&&pressedTrack==focusGuid(selected()))trackModeMenu();
  else if(page==2&&a==29300)AutomationPanel::operationsMenu(window);
  else if(page==2&&a==29301)AutomationPanel::show();
@@ -8781,7 +8784,6 @@ static void paintGraphs(HDC dc){
  }else{
   const int fx=surroundPanFX(tr);
   if(fx<0){
-    const auto pan=nativePanModeRead(tr);
     consoleSlot(dc,222,114,254,275,rgb(17,21,24),rgb(82,86,90),8);
     paintNativePanInstrument(dc,tr,236,125,224,216,false,ink);
     
@@ -8876,7 +8878,8 @@ static void paint(HDC dc,int w,int h){
    }
    continue;
   }
-  if(page==0&&c.x==5&&c.y==39){
+  if(page==0&&sub==2&&c.y==113&&c.action>=240&&c.action<245)continue; // header is painted with the module itself
+   if(page==0&&c.x==5&&c.y==39){
      rect(dc,c.x,c.y,c.w,c.h,rgb(5,5,5));
      if(!c.value.empty()){rect(dc,c.x,c.y,54,c.h,c.color);label(dc,c.value,c.x+2,c.y,50,c.h,17,contrastInk(c.color),true,true);}
      label(dc,c.name,c.x+57,c.y,c.w-60,c.h,13,rgb(240,240,240),false,true);continue;
