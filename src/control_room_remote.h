@@ -1,6 +1,7 @@
 #pragma once
 #include "control_room_native_sources.h"
 #include "control_room_native_levels.h"
+#include "control_room_native_monitors.h"
 namespace CRRemote {
  struct Link{MediaTrack* track=nullptr;int fx=-1;GUID guid{};std::map<std::string,int> params;};
  static Link cached;
