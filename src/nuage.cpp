@@ -8518,7 +8518,7 @@ static void card(int i,const std::string& n,const std::string& v,int a=0,bool on
 }
 
 // Independent Master assignments; do not change the QCon knobset or focus owner.
-enum BindKind {BNone,BFX,BSend,BVolume,BPan,BInsert,BCR,BPanInput,BPanLFE,BPanReset,BModule,BNativePan,BNativePanMode};
+enum BindKind {BNone,BFX,BSend,BVolume,BPan,BInsert,BCR,BPanInput,BPanLFE,BPanReset,BModule,BNativePan,BNativePanMode,BCRNative};
 struct Binding {
  BindKind kind=BNone; MediaTrack* track=nullptr; std::string trackGuid,destGuid;
  int fx=-1,param=-1,logical=-1,steps=0,dir=1; bool pan=false,sw=false,preSwitch=false,hasFXGuid=false; GUID fxGuid{};int minChoice=0,responseRole=-1;
@@ -8559,6 +8559,7 @@ static bool valid(const Binding& b){
   if(!routeValid(b.track)||selected()!=b.track||focusGuid(b.track)!=b.trackGuid||!apiFXGUID||!b.hasFXGuid||surroundPanFX(b.track)!=b.fx)return false;
   const GUID* id=apiFXGUID(b.track,b.fx);return id&&!std::memcmp(id,&b.fxGuid,sizeof(GUID));
  }
+  if(b.kind==BCRNative)return CRLevels::ready()&&b.logical>=0&&b.logical<6&&b.track&&CRLevels::track(b.logical)==b.track&&!b.trackGuid.empty()&&focusGuid(b.track)==b.trackGuid;
   if(b.kind==BCR)return CRRemote::ready()&&b.track==CRRemote::cached.track&&b.fx==CRRemote::cached.fx&&b.hasFXGuid&&!std::memcmp(&b.fxGuid,&CRRemote::cached.guid,sizeof(GUID))&&b.param>=0&&b.param<apiFXNumParams(b.track,b.fx);
  if(b.kind==BNone||!routeValid(b.track)||selected()!=b.track||b.trackGuid.empty()||focusGuid(b.track)!=b.trackGuid)return false;
  if(b.kind==BNativePanMode)return nativePanModeAvailable(b.track);
@@ -8576,6 +8577,7 @@ static bool valid(const Binding& b){
 static double norm(const Binding& b){
  if(b.kind==BPanInput){const int n=nuagePanInputCount(b.track,b.fx);return n<=1?0.:((n+1)/2)/64.;}
  if(b.kind==BPanLFE)return panRead(b.track,b.fx,3,1).norm;
+ if(b.kind==BCRNative)return CRLevels::norm(b.logical);
  if(b.kind==BCR)return clamp01(nativeFXNormalized(b.track,b.fx,b.param));
   if(b.kind==BFX)return StripXML::displayPosition(apiFXNormalized(b.track,b.fx,b.param),stripResponse(b.track,b.fx,b.responseRole,b.param));
  if(b.kind==BSend)return sendRead(b.track,b.logical,b.pan).norm;
@@ -8598,6 +8600,7 @@ static void write(const Binding& b,double n){
  if(b.kind==BPanInput){int i=(int)std::lround(n*64);setPanConfig(b.track,b.fx,false,i==0?1:2*i);}
  else if(b.kind==BPanLFE){const double delta=n-norm(b);for(int p:panLFEParams(b.track,b.fx))apiFXSetNormalized(b.track,b.fx,p,clamp01(apiFXNormalized(b.track,b.fx,p)+delta));}
  else if(b.kind==BFX){const auto* response=stripResponse(b.track,b.fx,b.responseRole,b.param);qFXWrite(b.track,b.fx,b.param,StripXML::nativePosition(n,response),b.sw||b.steps==2,response);}
+ else if(b.kind==BCRNative)CRLevels::setNorm(b.logical,n);
  else if(b.kind==BCR)apiFXSetNormalized(b.track,b.fx,b.param,n);
  else if(b.kind==BSend)sendSetNormalized(b.track,b.logical,b.pan,n);
  else if(b.kind==BVolume&&apiVolumeChange)qVolume(b.track,n<=0?0.:std::pow(10.,(-90.+102.*n)/20.),false);
@@ -10413,6 +10416,14 @@ class ILP2Surface final:public IReaperControlSurface{
     deckLight(3,0,g_bank>0);deckLight(3,1,g_channelBankMode);deckLight(3,2,g_bank+1<surfaceTrackCount());
     const int aa[]={7,4,5,37,36,40,43,41,0};
     for(int i=0;i<9;++i)deckLight(4,i,AutomationPanel::state(AutomationPanel::actions[aa[i]].cmd)>0);
+    if(CRNative::present()){
+      const bool cr=CRLevels::ready();
+      const bool states[]={CRLevels::dimOn(),CRLevels::muted(0),CRSources::selected(0)==1,CRLevels::referenceOn(),CRLevels::muted(1),CRLevels::allMuted()};
+      for(int i=0;i<6;++i)deckLight(5,i,cr&&states[i]);
+      deckLight(5,6,false);deckLight(5,7,cr&&deckDownmix);deckLight(5,8,false);
+      deckLight(5,20,cr&&CRLevels::muted(0));deckLight(5,21,cr&&CRLevels::muted(1));deckLight(5,22,cr&&deckDownmix);
+      deckEditSync();return;
+    }
     bool cr=CRRemote::ready();
     const char* names[]={"CR Dim","CR Main Mute","CR External Active","CR Reference","CR Phones Mute","CR Output Enable"};
     for(int i=0;i<6;++i)deckLight(5,i,cr&&CRRemote::on(names[i]));
@@ -10429,7 +10440,9 @@ class ILP2Surface final:public IReaperControlSurface{
     if((status&0xF0)==0xB0){
       if(ch!=5)return;
       int delta=(v&64)?-(v&63):(v&63);
-      if(!delta||!CRRemote::ready())return;
+      if(!delta)return;
+      if(CRNative::present()){if(!CRLevels::ready())return;if(n==20||n==21)CRLevels::stepVolume(n-20,delta);else if(n==22&&deckDownmix)CRLevels::stepFold(delta);redrawNuageRacks();return;}
+      if(!CRRemote::ready())return;
       if(n==20||n==21){const char* p=CRRemote::levels[n-20];CRRemote::set(p,CRRemote::value(p)+std::clamp(delta,-8,8)/80.);}
       else if(n==22){
         if(!deckDownmix){int x=CRRemote::integer("CR Monitor",3);CRRemote::set("CR Monitor",std::clamp(x+(delta>0?1:-1),0,3)/3.);}
@@ -10454,6 +10467,16 @@ class ILP2Surface final:public IReaperControlSurface{
     else if(ch==2){if(n==8)qLinkAction(0);else if(n==10)virtualFaderControl(83);else if(n==11)virtualFaderControl(79);}
     else if(ch==3&&n<3)virtualFaderControl(80+n);
     else if(ch==4&&n<9){const int aa[]={7,4,5,37,36,40,43,41,0};if(n==8)AutomationPanel::show();else AutomationPanel::execute(n==6&&isAltHeld()?44:aa[n]);}
+    else if(ch==5&&CRNative::present()){
+      if(CRLevels::ready()){
+        if(n==0)CRLevels::toggleDim();else if(n==1||n==20)CRLevels::toggleMute(0);
+        else if(n==2)CRSources::chooseDestination(0,CRSources::selected(0)==1?0:1);
+        else if(n==3){if(isAltHeld())CRLevels::configureReference();else CRLevels::toggleReference();}
+        else if(n==4||n==21)CRLevels::toggleMute(1);else if(n==5)CRLevels::muteAll();
+        else if(n==7||n==22)deckDownmix=!deckDownmix;
+        redrawNuageRacks();
+      }
+    }
     else if(ch==5&&CRRemote::ready()){
       const char* names[]={"CR Dim","CR Main Mute","CR External Active","CR Reference","CR Phones Mute","CR Output Enable"};
       if(n<6)CRRemote::toggle(names[n]);
