@@ -26,6 +26,12 @@ static void crInvoke(int a){
  else if(op>=100&&op<100+cueCount()&&fourCues())set("CR Main Cue",(op-99)/4.);
  else if(op>=110&&op<110+cueCount()+2)CRRemote::toggle(mutes[op-110]);
  else if(op>=120&&op<120+cueCount()+1)CRRemote::toggle(tb[op-120]);
+ else if(op>=150&&op<150+cueCount()+1){
+   const int d=op-150,max=sourceMax(d);HMENU menu=CreatePopupMenu();if(!menu)return;
+   for(int i=0;i<=max;++i)if(i<12||on("CR Extra Cue Inputs"))AppendMenuA(menu,MF_STRING|(sourceValue(d)==i?MF_CHECKED:0),i+1,sourceName(i).c_str());
+   POINT pt{};GetCursorPos(&pt);const int pick=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY,pt.x,pt.y,0,window,nullptr);DestroyMenu(menu);
+   if(pick>0&&pick<=max+1&&ready()&&d<=cueCount()&&sourceMax(d)==max&&(pick<=12||on("CR Extra Cue Inputs")))set(sourceParam(d),double(pick-1)/max);
+ }
 }
 static void crModel(){
  using namespace CRRemote;
@@ -38,7 +44,7 @@ static void crModel(){
   auto v=linked?num(value(levels[i])*80.-80.)+" dB":"--";
   const auto c=i==0?rgb(173,76,69):rgb(105,150,76);
   add(x,y,w,h,n,v,linked&&bindings.count(action)?action:0,false,c);
-  bottom(i,n,v,linked&&bindings.count(action)?action:0,false,c);
+  bottom(page==7?(i-2)*2+1:i==1?1:page==3&&sub==0?3:0,n,v,linked&&bindings.count(action)?action:0,false,c);
  };
  auto srcControl=[&](int d,int x,int y,int w){
   add(x,y,w,46,sourceName(sourceValue(d)));
@@ -48,40 +54,64 @@ static void crModel(){
  if(page==3){
   add(8,40,400,31,"Control Room");add(440,40,115,31,"MAIN","",200,sub==0);add(559,40,115,31,"SPEAKERS","",201,sub==1);add(678,40,115,31,"INSERT","",202,sub==2);
   if(sub==0){
-   add(8,79,230,31,"PHONES");add(244,79,548,31,"CONTROL ROOM");
-   srcControl(0,12,115,222);
-   vol(1,12,202,222,95);button(12,302,108,40,"MUTE",1,on(mutes[1]));button(124,302,110,40,"TB",36,on(tb[0]));
-   mainMode(248,115,540);
-   add(248,159,540,34,mainName());
-   vol(0,248,202,280,95);button(534,202,122,44,"REF",5,on("CR Reference"));button(662,202,126,44,"DIM",4,on("CR Dim"));
-   button(534,253,254,44,"MUTE",0,on(mutes[0]),rgb(173,76,69));
-   button(248,302,280,40,fourCues()?"MUTE ALL":on("CR Output Enable")?"OUTPUTS ON":"ENABLE OUTPUTS",6,!fourCues()&&on("CR Output Enable"));
-   button(534,302,254,40,"TALKBACK (HOLD)",45,on("CR Talkback"));
+   add(8,79,192,31,"PHONES");add(204,79,386,31,"CONTROL ROOM");add(594,79,198,31,"MONITOR");
+   add(12,118,184,43,sourceName(sourceValue(0)),"",linked?CRBase+150:0);
+   vol(1,12,169,184,166);
+   button(12,342,88,42,"MUTE",1,on(mutes[1]));button(104,342,92,42,"TB",36,on(tb[0]));
+   mainMode(208,118,378);add(208,162,378,30,mainName());
+   vol(0,208,198,255,137);
+   button(467,198,119,41,"REF",5,on("CR Reference"));button(467,245,119,41,"DIM",4,on("CR Dim"));
+   button(467,292,119,43,"MUTE",0,on(mutes[0]),rgb(173,76,69));
+   button(208,342,255,42,fourCues()?"MUTE ALL":on("CR Output Enable")?"OUTPUTS ON":"ENABLE OUTPUTS",6,!fourCues()&&on("CR Output Enable"));
+   button(467,342,119,42,"TALKBACK",45,on("CR Talkback"));
+   add(599,118,189,46,"Monitor",std::string(1,char('A'+integer("CR Monitor",3))));
+   add(599,169,189,46,"Downmix",formatted("CR Downmix Slot"));
+   button(599,225,189,45,"CLEAR SOLO",42,soloMask()!=0,rgb(162,125,48));
+   button(599,278,189,45,"SPEAKER CONTROL",201,false); // use page tab below
+   cells.back().action=201;
    bottom(5,"Monitor",std::string(1,char('A'+integer("CR Monitor",3))));bottom(6,"Downmix",formatted("CR Downmix Slot"));
   }else if(sub==1){
-   add(8,79,210,31,"DOWN MIX");add(224,79,210,31,"MONITOR SELECT");
+   add(8,79,185,31,"DOWN MIX");add(198,79,185,31,"MONITOR SELECT");
    const char* monNames[]={"A  7.1.4","B  7.1","C  Stereo","D  Stereo"};
    for(int i=0;i<4;++i){
     const int f=integer("CR Downmix "+std::to_string(i+1)+" Format",10);
-    add(8,115+i*57,210,53,"Preset "+std::to_string(i+1),f==0?"Unused":f==1?"Auto / Native":formats[std::clamp(f-2,0,8)],linked&&f?CRBase+24+i:0,linked&&f&&integer("CR Downmix Slot",3)==i);
-    button(224,115+i*57,210,53,monNames[i],20+i,integer("CR Monitor",3)==i);
+    add(8,116+i*48,185,44,"Preset "+std::to_string(i+1),f==0?"Unused":f==1?"Auto / Native":formats[std::clamp(f-2,0,8)],linked&&f?CRBase+24+i:0,linked&&f&&integer("CR Downmix Slot",3)==i);
+    button(198,116+i*48,185,44,monNames[i],20+i,integer("CR Monitor",3)==i);
    }
-   button(440,79,174,31,"SPEAKERS",40,!on("CR Solo Source"));button(618,79,174,31,"SOURCE",41,on("CR Solo Source"));
+   button(8,321,185,34,"SPEAKERS",40,!on("CR Solo Source"));button(198,321,185,34,"SOURCE",41,on("CR Solo Source"));
+   button(8,358,375,30,soloMask()?"CLEAR SOLO":"ALL CHANNELS",42,soloMask()!=0,rgb(162,125,48));
    const unsigned available=maskFor(soloFormat()),mask=soloMask();
-   int k=0;for(int role=0;role<16;++role)if(available&(1u<<role)){button(440+(k%4)*88,115+(k/4)*38,84,34,roles[role],50+role,(mask&(1u<<role))!=0,rgb(162,125,48));++k;}
+   // Role positions around the listening position; heights occupy the inner rows.
+   const int xx[]={405,650,527,527,405,650,405,650,458,598,458,598,458,598,405,650};
+   const int yy[]={117,117,117,156,192,192,268,268,155,155,192,192,230,230,155,155};
+   for(int role=0;role<16;++role)if(available&(1u<<role))
+     button(xx[role],yy[role],53,31,roles[role],50+role,(mask&(1u<<role))!=0,rgb(162,125,48));
    const char* groupNames[]={"L/R","Front","Surround","LFE","Height"};
-   for(int i=0;i<5;++i){unsigned m=group(i)&available;add(440+(i%3)*117,270+(i/3)*30,113,28,groupNames[i],"",linked&&m?CRBase+70+i:0,linked&&m&&m==mask,rgb(162,125,48));}
-   button(440,333,174,28,"TO CENTER",43,integer("CR Solo Listen",2)==1);button(618,333,174,28,"SURROUND TO FRONT",44,integer("CR Solo Listen",2)==2);
-   button(440,365,352,26,mask?"CLEAR SOLO":"ALL CHANNELS",42,mask!=0,rgb(162,125,48));
+   for(int i=0;i<5;++i){unsigned m=group(i)&available;add(391+(i%3)*133,305+(i/3)*29,130,27,groupNames[i],"",linked&&m?CRBase+70+i:0,linked&&m&&m==mask,rgb(162,125,48));}
+   button(391,364,197,26,"TO CENTER",43,integer("CR Solo Listen",2)==1);button(592,364,197,26,"SURROUND TO FRONT",44,integer("CR Solo Listen",2)==2);
   }else{add(8,83,784,55,"Monitoring FX","Manage inserts in REAPER");button(8,146,784,55,"OPEN CONTROL ROOM PLUGIN",80);}
  }else if(page==8){
-  add(8,40,784,31,"Monitor Sources");
-  add(8,79,152,31,"EXTERNAL");button(8,115,152,43,"7.1",17,!on("CR External Source"));button(8,162,152,43,"STEREO",18,on("CR External Source"));
-  add(166,79,184,31,"MIX SOURCES");for(int i=0;i<7;++i)button(166,115+i*38,184,35,mixName(i),10+i,integer("CR Mix Source",6)==i&&!on("CR External Active")&&!mainCue());
-  add(356,79,436,31,"CONTROL ROOM");mainMode(356,115,436);
-  for(int d=0;d<cueCount()+1;++d){int y=166+d*44;add(356,y,90,35,d==0?"PHONES":"CUE "+std::to_string(d));add(450,y,256,35,sourceName(sourceValue(d)));button(710,y,39,35,"<",90+d*2);button(753,y,39,35,">",91+d*2);}
+  add(8,40,784,31,"Monitor Source");
+  add(8,79,95,31,"EXTERNAL");button(8,221,95,41,"7.1",17,!on("CR External Source"));button(8,265,95,41,"STEREO",18,on("CR External Source"));
+  add(107,79,95,31,"MIX SOURCES");for(int i=0;i<7;++i)button(107,115+i*38,95,35,mixName(i),10+i,integer("CR Mix Source",6)==i&&!on("CR External Active")&&!mainCue());
+  for(int i=0;i<4;++i){const int x=206+i*98,d=i+1;add(x,79,95,31,"CUE "+std::to_string(d));
+    if(i<cueCount()){add(x,197,95,68,sourceName(sourceValue(d)),"",linked?CRBase+150+d:0);button(x,268,46,35,"<",90+d*2);button(x+48,268,47,35,">",91+d*2);}
+  }
+  add(598,79,95,31,"PHONES");add(598,197,95,68,sourceName(sourceValue(0)),"",linked?CRBase+150:0);
+  button(598,268,46,35,"<",90);button(646,268,47,35,">",91);
+  add(697,79,95,31,"CONTROL ROOM");
+  button(697,128,95,36,"EXT",8,!mainCue()&&on("CR External Active"));
+  button(697,167,95,36,"MIX",7,!mainCue()&&!on("CR External Active"));
+  if(fourCues())for(int i=0;i<4;++i)button(697,206+i*38,95,35,"CUE "+std::to_string(i+1),100+i,mainCue()==i+1);
  }else if(page==7){
-  for(int d=0;d<cueCount();++d){int w=784/cueCount(),x=8+d*w;add(x,79,w-4,31,"CUE "+std::to_string(d+1));srcControl(d+1,x+4,115,w-12);vol(d+2,x+4,203,w-12,100);button(x+4,309,w/2-8,43,"MUTE",112+d,on(mutes[d+2]));button(x+w/2,309,w/2-8,43,"TB",121+d,on(tb[d+1]));}
+  add(8,40,784,31,"Cues");
+  for(int d=0;d<4;++d){
+    const int x=8+d*196;add(x,79,192,31,"CUE "+std::to_string(d+1));if(d>=cueCount())continue;
+    add(x+4,118,184,48,sourceName(sourceValue(d+1)),"",linked?CRBase+151+d:0);
+    button(x+4,170,90,32,"<",92+d*2);button(x+98,170,90,32,">",93+d*2);
+    vol(d+2,x+4,207,184,128);
+    button(x+4,341,90,43,"MUTE",112+d,on(mutes[d+2]));button(x+98,341,90,43,"TB",121+d,on(tb[d+1]));
+  }
  }else if(page==9){
   add(8,79,784,31,"Talkback");
   for(int d=0;d<cueCount()+1;++d){int w=784/(cueCount()+1);button(8+d*w,120,w-4,60,d==0?"PHONES":"CUE "+std::to_string(d),120+d,on(tb[d]));}
