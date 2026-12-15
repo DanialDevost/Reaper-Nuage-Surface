@@ -670,6 +670,7 @@ static int (*apiJogToggle)(int)=nullptr;
 static void (*apiJogCommand)(int,int)=nullptr;
 static KbdSectionInfo* (*apiTransportSection)(int)=nullptr;
 static int (*apiTransportEnumAction)(KbdSectionInfo*,int,const char**)=nullptr;
+namespace CRClick {static bool available();static bool on();static bool toggle();}
 enum TransportExtra {ExtraPre,ExtraPost,ExtraPunchIn,ExtraPunchOut,ExtraSync,ExtraClick,ExtraCount};
 static const int extraTransportNotes[ExtraCount]={0x54,0x55,0x57,0x58,0x5A,0x59};
 static int g_preRollRecord=41819,g_postRoll=0,g_autoPunch=0,g_normalRecord=0,g_externalSync=0;
@@ -693,18 +694,20 @@ static int extraTransportAction(int extra){
     case ExtraPost:return g_postRoll;
     case ExtraPunchIn:case ExtraPunchOut:return g_autoPunch;
     case ExtraSync:return g_externalSync;
-    case ExtraClick:return 40364;
+    case ExtraClick:return 0; // Dedicated CLICK track, not REAPER metronome.
     default:return 0;
   }
 }
 static bool extraTransportAvailable(int extra){
+  if(extra==ExtraClick)return CRClick::available();
   const int id=extraTransportAction(extra);
   return apiJogCommand&&apiJogToggle&&id>0&&apiJogToggle(id)>=0&&
     ((extra!=ExtraPunchIn&&extra!=ExtraPunchOut)||g_normalRecord>0);
 }
-static bool extraTransportOn(int extra){return extraTransportAvailable(extra)&&apiJogToggle(extraTransportAction(extra))==1;}
+static bool extraTransportOn(int extra){if(extra==ExtraClick)return CRClick::on();return extraTransportAvailable(extra)&&apiJogToggle(extraTransportAction(extra))==1;}
 static void toggleExtraTransport(int extra){
   if(!extraTransportAvailable(extra))return;
+  if(extra==ExtraClick){CRClick::toggle();return;}
   // Changing recording modes during a pass is not a punch gesture.
   if((extra==ExtraPunchIn||extra==ExtraPunchOut)){
     if(apiPlayState&&(apiPlayState()&4))return;
@@ -856,6 +859,8 @@ static void discover(bool force=false){
    if(!protectedTrack(t))continue;
    ++protectedCount;
    std::string tag=readRole(t),role=tag,parentRole;
+   // Optional CLICK inside the Control Room is protected but not a required role.
+   if(tag.empty()&&!_stricmp(name(t).c_str(),"CLICK"))continue;
    auto* par=apiGetParentTrack(t);auto it=proposed.find(par);if(it!=proposed.end())parentRole=it->second;
    if(root(t)){
      if(!tag.empty()&&tag!="ROOT")issues.push_back("Conflicting root role: "+name(t));
@@ -8420,6 +8425,85 @@ static bool ensureWindows(){
 // NUAGE Master MFD: 800x480 logical canvas, independently rendered.
 // Original APS.SRF resources were used as layout reference only.
 #include "control_room_remote.h"
+
+// Native click management uses a named track and its existing post-fader sends.
+// No insert, send, track, metronome, or audio state is created on discovery.
+namespace CRClick {
+static MediaTrack* track(){
+ auto* p=wheelProject();
+ if(!p||!apiCountTracks||!apiGetTrack||!apiValidatePtr2||!apiGetTrackName)return nullptr;
+ static ReaProject* previous=nullptr;static int lastChange=-1;static MediaTrack* found=nullptr;
+ const int change=apiProjectChangeCount?apiProjectChangeCount(p):-1;
+ if(p!=previous||change<0||change!=lastChange||(found&&!apiValidatePtr2(p,found,"MediaTrack*"))){
+  previous=p;lastChange=change;found=nullptr;
+  for(int i=0,n=apiCountTracks(p);i<n;++i){
+   auto* t=apiGetTrack(p,i);if(!t||_stricmp(CRNative::name(t).c_str(),"CLICK"))continue;
+   if(found){found=nullptr;break;} // Duplicate names are ambiguous.
+   found=t;
+  }
+ }
+ return found&&apiValidatePtr2(p,found,"MediaTrack*")&&!_stricmp(CRNative::name(found).c_str(),"CLICK")?found:nullptr;
+}
+static bool available(){
+ auto* t=track();
+ return t&&apiGetVal&&apiSetVal&&apiSendCount&&apiGetVal(t,"I_FOLDERDEPTH")<=0&&
+   apiGetVal(t,"B_MAINSEND")<.5&&apiSendCount(t,1)==0;
+}
+static bool on(){auto* t=track();return available()&&CRSources::active(t);}
+static bool toggle(){auto* t=track();return available()&&CRSources::setTrackMute(t,on());}
+static const char* stateText(){return available()?(on()?"ON":"OFF"):track()?"Check routing":"No unique CLICK";}
+struct Send {MediaTrack* source=nullptr;MediaTrack* dest=nullptr;int index=-1;
+ bool valid()const{return source&&dest&&index>=0;}
+};
+static Send route(int d){
+ Send r;
+ if(d<0||d>=6||!available()||!CRSources::ready())return r;
+ r.source=track();r.dest=CRSources::destination(d);if(!r.source||!r.dest)return {};
+ for(int j=0,n=apiSendCount(r.source,0);j<n;++j){
+  if(static_cast<MediaTrack*>(apiGetSetSendInfo(r.source,0,j,"P_DESTTRACK",nullptr))!=r.dest)continue;
+  // Require a unique audio send, and post-fader so the global level works.
+  if(r.index>=0||apiSendValue(r.source,0,j,"I_SRCCHAN")<0||apiSendValue(r.source,0,j,"I_DSTCHAN")<0||
+     (int)apiSendValue(r.source,0,j,"I_SENDMODE")!=0)return {};
+  r.index=j;
+ }
+ return r;
+}
+static bool sendOn(const Send& r){return r.valid()&&apiSendValue(r.source,0,r.index,"B_MUTE")<.5;}
+static bool toggleSend(int d){
+ const auto r=route(d);if(!r.valid())return false;
+ const bool wasOn=sendOn(r);
+ return apiSetSendValue(r.source,0,r.index,"B_MUTE",wasOn?1.:0.)&&sendOn(r)!=wasOn;
+}
+static std::string levelText(double v){
+ if(!std::isfinite(v)||v<0.)return "--";
+ if(v==0.)return "-inf dB";
+ char b[48]{};snprintf(b,sizeof(b),"%.1f dB",CRLevels::db(v));return b;
+}
+static std::string globalLevel(){auto* t=track();return available()?levelText(apiGetVal(t,"D_VOL")):"--";}
+static std::string sendLevel(const Send& r){return r.valid()?levelText(apiSendValue(r.source,0,r.index,"D_VOL")):"--";}
+static bool configureLevel(int d){
+ // d == -1 is the CLICK track fader; the six destinations are send gains.
+ if(d< -1||d>=6||!available()||!g_host)return false;
+ auto* t=track();auto* p=wheelProject();const auto guid=focusGuid(t);
+ const auto r=d<0?Send{}:route(d);
+ if(!p||guid.empty()||(d>=0&&!r.valid()))return false;
+ const auto destGuid=d<0?std::string{}:focusGuid(r.dest);
+ if(d>=0&&destGuid.empty())return false;
+ auto input=(bool(*)(const char*,int,const char*,char*,int))g_host->GetFunc("GetUserInputs");if(!input)return false;
+ double v=d<0?apiGetVal(t,"D_VOL"):apiSendValue(r.source,0,r.index,"D_VOL");
+ if(!std::isfinite(v)||v<0.)return false;
+ char b[80]{};snprintf(b,sizeof(b),"%.1f",std::clamp(CRLevels::db(v),CRLevels::minDB,CRLevels::maxDB));
+ if(!input(d<0?"CLICK Track Level":"CLICK Send Level",1,"Level (dB, -80 = off)",b,sizeof(b)))return true;
+ double db=0.;if(!CRLevels::readNumber(b,db)||db<CRLevels::minDB||db>CRLevels::maxDB)return false;
+ if(wheelProject()!=p||!available()||focusGuid(track())!=guid)return false;
+ const double next=db<=CRLevels::minDB?0.:CRLevels::amp(db);
+ if(d<0)return apiSetVal(track(),"D_VOL",next);
+ const auto current=route(d);
+ if(!current.valid()||focusGuid(current.dest)!=destGuid)return false;
+ return apiSetSendValue(current.source,0,current.index,"D_VOL",next);
+}
+}
+
 namespace MasterMFD {
 static HWND window=nullptr;
 static int page=4,sub=0,offset=0,processingPage=0;
@@ -8807,6 +8891,23 @@ static void touchPicker(int x,int y){
  if(dy>=60&&dx>=picker.w-34){if(dy<138)pickerScroll(-PickerRows);else if(dy>=266)pickerScroll(PickerRows);else {int n=std::max(0,(int)picker.shown.size()-PickerRows);picker.first=std::clamp((dy-138)*n/124,0,n);InvalidateRect(window,nullptr,FALSE);}return;}
  if(dy>=60&&dy<60+PickerRows*PickerRowHeight)choosePicker((dy-60)/PickerRowHeight);
 }
+static void clickModel(){
+   const bool ready=CRClick::available();
+   add(8,79,784,35,"CLICK track",ready?"Existing track and post-fader sends":CRClick::track()?"Disable parent send and direct hardware outputs":"Add one track named CLICK and insert a Click Source");
+   add(8,119,258,62,"CLICK",CRClick::stateText(),ready?33:0,CRClick::on(),rgb(47,119,191));
+   add(270,119,258,62,"Global Level",CRClick::globalLevel(),ready?2140:0,false,rgb(105,150,76));
+   add(532,119,260,62,"Native metronome",toggle&&toggle(40364)>0?"Enabled - disable in REAPER":"Independent of CLICK");
+   const char* titles[]={"MAIN","PHONES","STUDIO 1","STUDIO 2","STUDIO 3","STUDIO 4"};
+   for(int i=0;i<6;++i){
+    const auto send=CRClick::route(i);const int x=8+i*131;
+    add(x,196,127,33,titles[i]);
+    add(x,233,127,68,"CLICK",send.valid()?(CRClick::sendOn(send)?"ON":"OFF"):"No unique send",send.valid()?2141+i:0,CRClick::sendOn(send),rgb(47,119,191));
+    add(x,305,127,67,"Send Level",CRClick::sendLevel(send),send.valid()?2151+i:0,false,rgb(105,150,76));
+    bottom(i+1,titles[i],CRClick::sendLevel(send),send.valid()?2151+i:0,false,rgb(105,150,76));
+   }
+   bottom(0,"CLICK Level",CRClick::globalLevel(),ready?2140:0,false,rgb(105,150,76));
+   bottom(7,"CLICK",CRClick::stateText(),ready?33:0,CRClick::on());
+}
 #include "control_room_mfd.h"
 static void refresh(bool force);
 #include "soft_keys_mfd.h"
@@ -8821,17 +8922,17 @@ static void model(){
  const double cur=cursor?cursor(nullptr):0.;
  double l=0.,rr=0.;if(loop)loop(nullptr,false,true,&l,&rr,false);
  if(page==4){
-  add(8,40,420,28,"Transport");add(438,40,116,28,"MAIN","",200,sub==0);add(557,40,116,28,"MARKER","",201,sub==1);add(676,40,116,28,"OVER VIEW","",203,sub==3);
+  add(8,40,305,28,"Transport");add(316,40,116,28,"MAIN","",200,sub==0);add(435,40,116,28,"MARKER","",201,sub==1);add(554,40,116,28,"CLICK","",202,sub==2);add(673,40,119,28,"OVER VIEW","",203,sub==3);
   if(sub==0){
    add(20,137,52,31,"L","",31);add(74,137,166,31,"",transportTime(l));add(248,137,52,31,"R","",32);add(302,137,166,31,"",transportTime(rr));
    auto extraButton=[&](int x,int y,int w,int h,const char* name,int extra){add(x,y,w,h,name,extraTransportAvailable(extra)?"":"Unavailable",extraTransportAvailable(extra)?2100+extra:0,extraTransportOn(extra));};
    extraButton(20,171,108,32,"PRE ROLL",ExtraPre);extraButton(132,171,108,32,"PUNCH IN",ExtraPunchIn);extraButton(248,171,108,32,"POST ROLL",ExtraPost);extraButton(360,171,108,32,"PUNCH OUT",ExtraPunchOut);
-   add(575,94,68,34,"CLICK","",33,toggle&&toggle(40364)>0);add(645,94,134,34,"",toggle&&toggle(40364)>0?"ON":"OFF");add(575,130,68,34,"TEMPO");add(645,130,134,34,"",tempo?num(tempo(),3)+" BPM":"--");extraButton(575,166,204,34,"SYNC",ExtraSync);
+   add(575,94,68,34,"CLICK","",CRClick::available()?33:0,CRClick::on());add(645,94,134,34,"",CRClick::stateText(),202);add(575,130,68,34,"TEMPO");add(645,130,134,34,"",tempo?num(tempo(),3)+" BPM":"--");extraButton(575,166,204,34,"SYNC",ExtraSync);
    add(20,211,759,112,"",transportTime((state&1)&&playpos?playpos(nullptr):cur));
    const char* n[]={"|<",">|","<<",">>","CYCLE","STOP","PLAY","REC"};int ids[]={31,32,5,6,4,1,2,3};
    bool on[]={false,false,g_seekDirection<0,g_seekDirection>0,apiRepeat&&apiRepeat(-1),(state&1)==0&&!g_seekDirection,(state&1)!=0,(state&4)!=0};
    for(int i=0;i<8;++i)add(20+i*95,325,94,52,n[i],"",ids[i],on[i],i==7?rgb(158,44,40):rgb(47,119,191));
-   bottom(0,"Left Locator",transportTime(l),31);bottom(1,"Right Locator",transportTime(rr),32);bottom(2,"Pre-roll",extraTransportAvailable(ExtraPre)?(extraTransportOn(ExtraPre)?"ON":"OFF"):"Unavailable",extraTransportAvailable(ExtraPre)?2100+ExtraPre:0,extraTransportOn(ExtraPre));bottom(3,"Post-roll",extraTransportAvailable(ExtraPost)?(extraTransportOn(ExtraPost)?"ON":"OFF"):"Unavailable",extraTransportAvailable(ExtraPost)?2100+ExtraPost:0,extraTransportOn(ExtraPost));bottom(4,"Tempo",tempo?num(tempo()):"--");bottom(5,"Click",toggle&&toggle(40364)>0?"ON":"OFF",33,toggle&&toggle(40364)>0);bottom(6,"Position",transportTime((state&1)&&playpos?playpos(nullptr):cur));bottom(7,"Cycle",apiRepeat&&apiRepeat(-1)?"ON":"OFF",4,apiRepeat&&apiRepeat(-1));
+   bottom(0,"Left Locator",transportTime(l),31);bottom(1,"Right Locator",transportTime(rr),32);bottom(2,"Pre-roll",extraTransportAvailable(ExtraPre)?(extraTransportOn(ExtraPre)?"ON":"OFF"):"Unavailable",extraTransportAvailable(ExtraPre)?2100+ExtraPre:0,extraTransportOn(ExtraPre));bottom(3,"Post-roll",extraTransportAvailable(ExtraPost)?(extraTransportOn(ExtraPost)?"ON":"OFF"):"Unavailable",extraTransportAvailable(ExtraPost)?2100+ExtraPost:0,extraTransportOn(ExtraPost));bottom(4,"Tempo",tempo?num(tempo()):"--");bottom(5,"Click",CRClick::stateText(),CRClick::available()?33:0,CRClick::on());bottom(6,"Position",transportTime((state&1)&&playpos?playpos(nullptr):cur));bottom(7,"Cycle",apiRepeat&&apiRepeat(-1)?"ON":"OFF",4,apiRepeat&&apiRepeat(-1));
   }else if(sub==1){
    add(12,76,240,28,"Marker Track");add(256,76,160,28,"All Markers");add(420,76,180,28,"Position");
    add(604,76,90,28,"<","",offset>0?21:0);add(698,76,90,28,">","",22);
@@ -8842,6 +8943,8 @@ static void model(){
     add(x,y,194,78,std::string(rg?"R ":"M ")+std::to_string(id)+"  "+(name?name:""),transportTime(pos)+(rg?" - "+transportTime(e):""),400+i,false,rgb(72,152,161));
    }
    bottom(0,"Previous","Page",21);bottom(1,"Next","Page",22);bottom(7,"Locate","Touch marker");
+  }else if(sub==2){
+   clickModel();
   }else if(sub==3){
    add(12,90,776,94,"Edit Cursor",transportTime(cur));add(12,190,380,90,"Left Locator",transportTime(l),31);
    add(398,190,390,90,"Right Locator",transportTime(rr),32);add(12,288,776,96,"Loop Length",transportLength(l,rr));
@@ -9192,6 +9295,9 @@ static void invoke(int a){
  else if(page==2&&a==29301)AutomationPanel::show();
  else if(page==2&&a>=AutomationBase&&a<AutomationBase+AutomationPanel::count)AutomationPanel::execute(a-AutomationBase);
  else if(page==4&&a>=2100&&a<2100+ExtraCount)toggleExtraTransport(a-2100);
+ else if((page==4||(page==3&&sub==2))&&a==2140){if(!CRClick::configureLevel(-1))routeNotice("Check CLICK track configuration");}
+ else if((page==4||(page==3&&sub==2))&&a>=2141&&a<2147){if(!CRClick::toggleSend(a-2141))routeNotice("Check CLICK post-fader send");}
+ else if((page==4||(page==3&&sub==2))&&a>=2151&&a<2157){if(!CRClick::configureLevel(a-2151))routeNotice("Check CLICK post-fader send or level");}
  else if(page==10&&faderAction(a)){
   const int op=a-FaderBase;
   if(op>=60&&op<=62)qLinkAction(op==60?0:op==61?3:4);
@@ -9218,7 +9324,7 @@ static void invoke(int a){
  else if(a==23)offset=std::max(0,offset-TrackGridSize*(overviewTracks?12:1));
  else if(a==24&&offset+TrackGridSize*(overviewTracks?12:1)<(int)CRNative::mixTracks().size())offset+=TrackGridSize*(overviewTracks?12:1);
  else if((a==31||a==32)&&loop&&locate){double l=0,r=0;loop(nullptr,false,true,&l,&r,false);stationaryLocate(a==31?l:r);}
- else if(a==33&&command)command(40364,0);
+ else if(a==33&&(page==4||(page==3&&sub==2))){if(!CRClick::toggle())routeNotice("Check CLICK track configuration");}
  else if(a>=400&&a<400+MarkerBankSize&&marker&&locate){bool rg=false;double p=0,e=0;const char* n=nullptr;int i=0,c=0;if(marker(nullptr,offset+a-400,&rg,&p,&e,&n,&i,&c))stationaryLocate(p);}
  else if(page==1&&gridAction(a)&&apiGetTrack){const auto tracks=CRNative::mixTracks();const int idx=offset+a-300;MediaTrack* t=idx>=0&&idx<(int)tracks.size()?tracks[idx]:nullptr;if(routeValid(t)&&apiGetVal&&!pressedGridGUID.empty()&&focusGuid(t)==pressedGridGUID){
   if(sub==0){
