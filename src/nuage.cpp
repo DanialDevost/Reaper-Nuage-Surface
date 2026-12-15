@@ -756,6 +756,37 @@ static const char* wheelEditName(WheelMode m){
     case WheelMode::Split:return "ReaNuage: Split items";default:return "ReaNuage: Wheel edit";}
 }
 static ReaProject* wheelProject(){return apiWheelProject?apiWheelProject(-1,nullptr,0):nullptr;}
+// One seek latch for the Master and all three MCU inputs. Use the same
+// native seek step as before, repeated on the main surface thread.
+static int g_seekDirection=0,g_seekPlayState=0;
+static ReaProject* g_seekProject=nullptr;
+static DWORD g_seekLastStep=0;
+static bool g_seekInStep=false;
+static constexpr DWORD SeekRepeatMs=100;
+static void cancelTransportSeek(){
+  g_seekDirection=0;g_seekProject=nullptr;g_seekLastStep=0;
+}
+static void stepTransportSeek(){
+  if(!g_seekDirection||!apiRewFwd)return;
+  g_seekLastStep=GetTickCount();
+  g_seekInStep=true;apiRewFwd(0,g_seekDirection);g_seekInStep=false;
+}
+static void toggleTransportSeek(int dir){
+  if(g_seekDirection==dir){cancelTransportSeek();return;}
+  cancelTransportSeek();
+  if(!apiRewFwd||!apiPlayState||!wheelProject()||(apiPlayState()&4))return;
+  g_seekProject=wheelProject();g_seekDirection=dir;
+  g_seekPlayState=apiPlayState();
+  stepTransportSeek();
+}
+static void serviceTransportSeek(){
+  if(!g_seekDirection)return;
+  if(!apiPlayState||wheelProject()!=g_seekProject||apiPlayState()!=g_seekPlayState){
+    cancelTransportSeek();return;
+  }
+  // Never queue catch-up bursts after a slow UI or host stall.
+  if(GetTickCount()-g_seekLastStep>=SeekRepeatMs)stepTransportSeek();
+}
 static bool wheelProjectOpen(ReaProject* p){
   if(!p||!apiWheelProject)return false;
   for(int i=0;;++i){auto* q=apiWheelProject(i,nullptr,0);if(!q)return false;if(q==p)return true;}
@@ -850,6 +881,7 @@ static void centerJogView(double pos,double width){
   apiJogArrange(nullptr,true,0,0,&start,&end);
 }
 static void stationaryLocate(double pos){
+  cancelTransportSeek();
   if(!apiJogLocate)return;
   if(!stoppedForJog()||!g_stationaryCursor||!apiJogArrange){apiJogLocate(nullptr,pos,true,false);return;}
   double start=0,end=0;apiJogArrange(nullptr,false,0,0,&start,&end);
@@ -2152,6 +2184,13 @@ static void refreshChannelViewActionFeedback(){
   }
 }
 static bool stationaryCommandHook(int command,int){
+  // Native keyboard/toolbar transport commands also cancel the latch.
+  if(g_seekDirection&&!g_seekInStep&&
+     (command==1007||command==1008||command==1013||command==1016||
+      command==40042||command==40043||command==40044||command==40073||
+      (AutomationPanel::stopCmd&&command==AutomationPanel::stopCmd)||
+      (AutomationPanel::playStopCmd&&command==AutomationPanel::playStopCmd)||
+      (AutomationPanel::pauseCmd&&command==AutomationPanel::pauseCmd)))cancelTransportSeek();
   AutomationPanel::observeStopCommand(command);
   if(g_stripReloadCommand&&command==g_stripReloadCommand){reloadStripMaps(true);clearGRCache();return true;}
   if(g_eqInstallRegistered&&command==g_eqInstallCommand){installChannelEQSelected();return true;}
@@ -8612,7 +8651,7 @@ static void model(){
    add(575,94,68,34,"CLICK","",33,toggle&&toggle(40364)>0);add(645,94,134,34,"",toggle&&toggle(40364)>0?"ON":"OFF");add(575,130,68,34,"TEMPO");add(645,130,134,34,"",tempo?num(tempo(),3)+" BPM":"--");extraButton(575,166,204,34,"SYNC",ExtraSync);
    add(20,211,759,112,"",transportTime((state&1)&&playpos?playpos(nullptr):cur));
    const char* n[]={"|<",">|","<<",">>","CYCLE","STOP","PLAY","REC"};int ids[]={31,32,5,6,4,1,2,3};
-   bool on[]={false,false,false,false,apiRepeat&&apiRepeat(-1),(state&1)==0,(state&1)!=0,(state&4)!=0};
+   bool on[]={false,false,g_seekDirection<0,g_seekDirection>0,apiRepeat&&apiRepeat(-1),(state&1)==0&&!g_seekDirection,(state&1)!=0,(state&4)!=0};
    for(int i=0;i<8;++i)add(20+i*95,325,94,52,n[i],"",ids[i],on[i],i==7?rgb(158,44,40):rgb(47,119,191));
    bottom(0,"Left Locator",transportTime(l),31);bottom(1,"Right Locator",transportTime(rr),32);bottom(2,"Pre-roll",extraTransportAvailable(ExtraPre)?(extraTransportOn(ExtraPre)?"ON":"OFF"):"Unavailable",extraTransportAvailable(ExtraPre)?2100+ExtraPre:0,extraTransportOn(ExtraPre));bottom(3,"Post-roll",extraTransportAvailable(ExtraPost)?(extraTransportOn(ExtraPost)?"ON":"OFF"):"Unavailable",extraTransportAvailable(ExtraPost)?2100+ExtraPost:0,extraTransportOn(ExtraPost));bottom(4,"Tempo",tempo?num(tempo()):"--");bottom(5,"Click",toggle&&toggle(40364)>0?"ON":"OFF",33,toggle&&toggle(40364)>0);bottom(6,"Position",transportTime((state&1)&&playpos?playpos(nullptr):cur));bottom(7,"Cycle",apiRepeat&&apiRepeat(-1)?"ON":"OFF",4,apiRepeat&&apiRepeat(-1));
   }else if(sub==1){
@@ -8997,9 +9036,11 @@ static void invoke(int a){
  else if(a>=200&&a<208){sub=a-200;if(page!=1)offset=0;processingPage=0;dynAlt=false;}
  else if(a>=240&&a<245){processingPage=a-240;dynAlt=false;}
   else if(a==245&&page==0&&sub==2){dynAlt=!dynAlt;}
- else if(a==1&&apiStop){AutomationPanel::beforeStop();apiStop();}else if(a==2&&apiPlay)apiPlay();else if(a==3&&apiRecord)apiRecord();
+ else if(a==1&&apiStop){cancelTransportSeek();AutomationPanel::beforeStop();apiStop();}
+ else if(a==2&&apiPlay){cancelTransportSeek();apiPlay();}
+ else if(a==3&&apiRecord){cancelTransportSeek();apiRecord();}
  else if(a==4&&apiRepeat)apiRepeat(apiRepeat(-1)?0:1);
- else if((a==5||a==6)&&apiRewFwd)apiRewFwd(0,a==5?-1:1);
+ else if(a==5||a==6)toggleTransportSeek(a==5?-1:1);
  else if(a==21)offset=std::max(0,offset-MarkerBankSize);
  else if(a==22&&marker){bool rg;double p,e;const char* n;int i,c;if(marker(nullptr,offset+MarkerBankSize,&rg,&p,&e,&n,&i,&c))offset+=MarkerBankSize;}
  else if(a==27)overviewTracks=true;
@@ -9449,6 +9490,7 @@ class ILP2Surface final:public IReaperControlSurface{
     int lastAlt=-1,lastShift=-1,lastCtrl=-1;
     int lastKnobsetLED[18]{};
     int extraTransportLED[ExtraCount]{-1,-1,-1,-1,-1,-1};
+    int seekLED[2]{-1,-1};
     FlipBinding flipTouch[8]{};
     bool blockedTouch[8]{};
     int lastLights[8][4]{};
@@ -9470,7 +9512,8 @@ class ILP2Surface final:public IReaperControlSurface{
   bool deckDownmix=false;
   midi_Input* transportInput=nullptr;
   midi_Output* transportOutput=nullptr;
-  int transportLEDs[6+ExtraCount]{-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
+  int transportLEDs[8+ExtraCount]{-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
+  bool transportKeyHeld[3][5]{};
   int transportKnobsetLED[18]{-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
   DWORD lastFeedbackTick=0;
   SelectionIdentity lastSelectPress;
@@ -9541,6 +9584,7 @@ class ILP2Surface final:public IReaperControlSurface{
   }
   void applyJogBatch(const std::vector<JogTick>& ticks){
     if(ticks.empty())return;
+    cancelTransportSeek();
     markAltUsed();
     if(jogSeenRevision!=g_wheelRevision){jogSeenRevision=g_wheelRevision;resetJogAcceleration();}
     if(jogZoomHeld)jogZoomUsed=true;
@@ -9776,7 +9820,8 @@ class ILP2Surface final:public IReaperControlSurface{
     for(int unit=0;unit<2;++unit){
       Unit &u=units[unit];
       syncKnobsetLEDs(u.output,u.lastKnobsetLED,unit);
-      if(!u.output){u.lastAlt=u.lastShift=u.lastCtrl=-1;for(auto& v:u.extraTransportLED)v=-1;continue;}
+      if(!u.output){u.lastAlt=u.lastShift=u.lastCtrl=-1;for(auto& v:u.extraTransportLED)v=-1;for(auto& v:u.seekLED)v=-1;continue;}
+      for(int i=0;i<2;++i){const int v=g_seekDirection==(i?1:-1)?127:0;if(u.seekLED[i]!=v){u.output->Send(0x90,(unsigned char)(0x5B+i),(unsigned char)v,-1);u.seekLED[i]=v;}}
       for(int i=0;i<ExtraCount;++i){const int v=extraTransportOn(i)?127:0;if(u.extraTransportLED[i]!=v){u.output->Send(0x90,(unsigned char)extraTransportNotes[i],(unsigned char)v,-1);u.extraTransportLED[i]=v;}}
       const int alt=isAltHeld()?127:0;
       if(u.lastAlt!=alt){u.output->Send(0x90,0x49,(unsigned char)alt,-1);u.lastAlt=alt;}
@@ -9887,12 +9932,14 @@ class ILP2Surface final:public IReaperControlSurface{
     if(transportLastShift!=shift){transportOutput->Send(0x90,0x46,(unsigned char)shift,-1);transportLastShift=shift;}
     const int state=apiPlayState?apiPlayState():0;
     transportLight(0,0x56,apiRepeat&&apiRepeat(-1)!=0);
-    transportLight(1,0x5D,(state&1)==0);
+    transportLight(1,0x5D,(state&1)==0&&!g_seekDirection);
     transportLight(2,0x5E,(state&1)!=0);
     transportLight(3,0x5F,(state&4)!=0);
     transportLight(4,MCUZoomNote,g_wheelMode==WheelMode::Zoom);
     for(int i=0;i<ExtraCount;++i)transportLight(5+i,extraTransportNotes[i],extraTransportOn(i));
     transportLight(5+ExtraCount,MCUScrubNote,g_wheelMode==WheelMode::Select);
+    transportLight(6+ExtraCount,0x5B,g_seekDirection<0);
+    transportLight(7+ExtraCount,0x5C,g_seekDirection>0);
   }
   void processTransport(const MIDI_event_t* event){
     if(!event||event->size<3)return;
@@ -9937,11 +9984,7 @@ class ILP2Surface final:public IReaperControlSurface{
     if(status==0x80||msg[2]==0)return;
     switch(msg[1]){
       case 0x56: if(apiRepeat)apiRepeat(apiRepeat(-1)?0:1);break;
-      case 0x5B: if(apiRewFwd)apiRewFwd(0,-1);break;
-      case 0x5C: if(apiRewFwd)apiRewFwd(0,1);break;
-      case 0x5D: if(apiStop){AutomationPanel::beforeStop();apiStop();}break;
-      case 0x5E: if(apiPlay)apiPlay();break;
-      case 0x5F: if(apiRecord)apiRecord();break;
+      // REW, FF, STOP, PLAY and REC are handled by processGlobalMCU.
       default:break;
     }
   }
@@ -9999,6 +10042,20 @@ class ILP2Surface final:public IReaperControlSurface{
     if(kind!=0x90&&kind!=0x80)return false;
     const bool down=kind==0x90&&m[2]!=0;
     const int note=m[1];
+    if((m[0]&0x0F)==0&&source>=0&&source<3&&note>=0x5B&&note<=0x5F){
+      bool& held=transportKeyHeld[source][note-0x5B];
+      if(held==down)return true;
+      held=down;
+      if(!down)return true; // release never changes a latched seek
+      if(note==0x5B||note==0x5C)toggleTransportSeek(note==0x5B?-1:1);
+      else{
+        cancelTransportSeek();
+        if(note==0x5D&&apiStop){AutomationPanel::beforeStop();apiStop();}
+        else if(note==0x5E&&apiPlay)apiPlay();
+        else if(note==0x5F&&apiRecord)apiRecord();
+      }
+      return true;
+    }
     if(handleExtraTransportNote(note,down)){if(down)markAltUsed();return true;}
     if(note==0x46){ // Standard MCU SHIFT, shared momentary modifier.
       if(source>=0&&source<3)g_shiftHeld[source]=down;
@@ -10533,6 +10590,7 @@ public:
     MasterMFD::open();
   }
   ~ILP2Surface() override{
+    cancelTransportSeek();
     qFXGestureService(true);
     for(int u=0;u<2;++u){closeFocusEQ(u);PluginEdit::close(u,true);}
     finishWheelUndo();finishWheelRange();
@@ -10642,6 +10700,7 @@ public:
       }
     }
     }
+    serviceTransportSeek();
     // Handle keyboard ALT pressed after an existing fader touch as well
     // as ALT held before touching. Process pending touch releases first.
     if(keyboardAltPressed)
