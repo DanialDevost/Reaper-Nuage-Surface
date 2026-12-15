@@ -1,4 +1,5 @@
 #pragma once
+#include "control_room_native_sources.h"
 namespace CRRemote {
  struct Link{MediaTrack* track=nullptr;int fx=-1;GUID guid{};std::map<std::string,int> params;};
  static Link cached;
@@ -36,7 +37,7 @@ namespace CRRemote {
  }
  static int param(const std::string& name){auto it=cached.params.find(name);return it==cached.params.end()?-1:it->second;}
  static double value(const std::string& name,double fallback=0.){int p=param(name);return p>=0?std::clamp(nativeFXNormalized(cached.track,cached.fx,p),0.,1.):fallback;}
- static bool ready(){return locate()&&(!apiFXGetEnabled||apiFXGetEnabled(cached.track,cached.fx))&&value("CR Remote Link")>.5;}
+ static bool ready(){return !CRNative::present()&&locate()&&(!apiFXGetEnabled||apiFXGetEnabled(cached.track,cached.fx))&&value("CR Remote Link")>.5;}
  static bool set(const std::string& name,double v){int p=param(name);return p>=0&&apiFXSetNormalized(cached.track,cached.fx,p,std::clamp(v,0.,1.));}
  static int integer(const std::string& n,int max){return (int)std::lround(value(n)*max);}
  static bool on(const std::string& n){return value(n)>.5;}
