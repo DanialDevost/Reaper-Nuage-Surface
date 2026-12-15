@@ -1,8 +1,104 @@
 // Included inside MasterMFD after the binding helpers.
 static constexpr int CRBase=4000;
 static bool crAction(int a){return a>=CRBase&&a<CRBase+256;}
-static bool crTalkHeld=false;
-static void releaseCRTalk(){if(crTalkHeld){crTalkHeld=false;if(CRRemote::locate())CRRemote::set("CR Talkback",0.);}}
+// Momentary gate on the dedicated native input track. Destination controls
+// operate on existing sends; no routing or input monitoring is created.
+namespace CRTalk {
+struct Routes {MediaTrack* track=nullptr;int index[5]{-1,-1,-1,-1,-1};bool valid=false;};
+static ReaProject* heldProject=nullptr;
+static MediaTrack* heldTrack=nullptr;
+static std::string heldGuid;
+static bool pendingRelease=false;
+static Routes routes(){
+ Routes r;
+ if(!CRSources::ready())return r;
+ r.track=CRNative::roleTrack("TALKBACK");if(!r.track)return r;
+ if(apiGetVal(r.track,"B_MAINSEND")>.5||apiSendCount(r.track,1)!=0)return r;
+ MediaTrack* dest[5]{};for(int i=0;i<5;++i){dest[i]=CRSources::destination(i+1);if(!dest[i])return r;}
+ for(int j=0,n=apiSendCount(r.track,0);j<n;++j){
+   auto* t=static_cast<MediaTrack*>(apiGetSetSendInfo(r.track,0,j,"P_DESTTRACK",nullptr));
+   int d=-1;for(int i=0;i<5;++i)if(t==dest[i]){d=i;break;}
+   if(d<0||r.index[d]>=0||apiSendValue(r.track,0,j,"I_SRCCHAN")<0||apiSendValue(r.track,0,j,"I_DSTCHAN")<0)return r;
+   r.index[d]=j;
+ }
+ for(int j:r.index)if(j<0)return r;
+ r.valid=true;return r;
+}
+static bool available(){return routes().valid;}
+static bool enabled(const Routes& r,int d){return r.valid&&d>=0&&d<5&&apiSendValue(r.track,0,r.index[d],"B_MUTE")<.5;}
+static bool enabled(int d){return enabled(routes(),d);}
+static bool any(const Routes& r){for(int i=0;i<5;++i)if(enabled(r,i))return true;return false;}
+static bool open(){auto* t=CRNative::valid()?CRNative::roleTrack("TALKBACK"):nullptr;return t&&apiGetVal&&apiGetVal(t,"B_MUTE")<.5;}
+static bool held(){return heldTrack!=nullptr&&!pendingRelease;}
+static bool canStart(){const auto r=routes();return r.valid&&any(r)&&!heldTrack&&apiGetVal(r.track,"B_MUTE")>.5;}
+static bool toggle(int d){
+ const auto r=routes();if(!r.valid||d<0||d>=5||heldTrack||open())return false;
+ const bool mute=enabled(r,d);return apiSetSendValue(r.track,0,r.index[d],"B_MUTE",mute?1.:0.)&&enabled(r,d)==!mute;
+}
+static std::string gainText(int d){
+ const auto r=routes();if(!r.valid||d<0||d>=5)return "--";
+ double v=apiSendValue(r.track,0,r.index[d],"D_VOL");if(v<=0.)return "-inf dB";
+ char b[48]{};snprintf(b,sizeof(b),"%.1f dB",CRLevels::db(v));return b;
+}
+static bool configureGain(int d){
+ auto r=routes();if(!r.valid||d<0||d>=5||heldTrack||open()||!g_host)return false;
+ auto input=(bool(*)(const char*,int,const char*,char*,int))g_host->GetFunc("GetUserInputs");if(!input)return false;
+ auto* p=wheelProject();const auto guid=focusGuid(r.track);
+ double v=apiSendValue(r.track,0,r.index[d],"D_VOL");
+ char b[80]{};snprintf(b,sizeof(b),"%.1f",CRLevels::db(v));
+ if(!input("Talkback Send Level",1,"Level (dB, -80 = off)",b,sizeof(b)))return true;
+ double db=0.;if(!CRLevels::readNumber(b,db)||db< -80.||db>12.)return false;
+ r=routes();if(!r.valid||wheelProject()!=p||focusGuid(r.track)!=guid||heldTrack||open())return false;
+ return apiSetSendValue(r.track,0,r.index[d],"D_VOL",db<=-80.?0.:CRLevels::amp(db));
+}
+static bool sameHeld(){
+ return heldTrack&&heldProject&&apiValidatePtr2&&apiValidatePtr2(heldProject,heldTrack,"MediaTrack*")&&
+   CRNative::readRole(heldTrack)=="TALKBACK"&&!heldGuid.empty()&&focusGuid(heldTrack)==heldGuid;
+}
+static bool release(){
+ if(!heldTrack)return true;
+ pendingRelease=true;
+ if(sameHeld()&&!CRSources::setTrackMute(heldTrack,true))return false;
+ heldTrack=nullptr;heldProject=nullptr;heldGuid.clear();pendingRelease=false;return true;
+}
+static bool start(){
+ const auto r=routes();if(!r.valid||!any(r)||heldTrack||apiGetVal(r.track,"B_MUTE")<.5)return false;
+ auto* p=wheelProject();const auto guid=focusGuid(r.track);if(!p||guid.empty())return false;
+ heldProject=p;heldTrack=r.track;heldGuid=guid;pendingRelease=false;
+ if(!CRSources::setTrackMute(r.track,false)){release();return false;}
+ return true;
+}
+static bool closeMic(){
+ if(heldTrack)return release();
+ auto* t=CRNative::valid()?CRNative::roleTrack("TALKBACK"):nullptr;
+ return t&&CRSources::setTrackMute(t,true);
+}
+static void service(){
+ if(!heldTrack)return;
+ if(pendingRelease||wheelProject()!=heldProject||!sameHeld()){release();return;}
+ const auto r=routes();if(!r.valid||r.track!=heldTrack||!any(r))release();
+}
+}
+static bool crTalkHeld=false,crTalkNative=false;
+static bool startCRTalk(){
+ if(crTalkHeld)return false;
+ crTalkNative=CRNative::present();
+ if(crTalkNative){if(!CRTalk::start())return false;}
+ else if(!CRRemote::ready()||!CRRemote::set("CR Talkback",1.))return false;
+ crTalkHeld=true;return true;
+}
+static void releaseCRTalk(){
+ if(!crTalkHeld)return;
+ crTalkHeld=false;
+ if(crTalkNative){if(!CRTalk::release())routeNotice("Talkback mute failed - check input track");}
+ else if(CRRemote::locate())CRRemote::set("CR Talkback",0.);
+ crTalkNative=false;
+}
+static void serviceCRTalk(HWND hwnd){
+ if(crTalkHeld&&(GetCapture()!=hwnd||!IsWindowVisible(hwnd)||IsIconic(hwnd)))releaseCRTalk();
+ CRTalk::service();
+ if(crTalkHeld&&crTalkNative&&!CRTalk::held())releaseCRTalk();
+}
 static void crInvoke(int a){
  using namespace CRRemote;
  int op=a-CRBase;
@@ -22,6 +118,9 @@ static void crInvoke(int a){
   else if(op==42)ok=CRSpeakers::clear();
   else if(op>=50&&op<66)ok=CRSpeakers::toggle(op-50,selectionCtrl());
   else if(op>=70&&op<75)ok=CRSpeakers::toggleGroup(op-70);
+  else if(op>=120&&op<125)ok=CRTalk::toggle(op-120);
+  else if(op>=130&&op<135)ok=CRTalk::configureGain(op-130);
+  else if(op==46)ok=CRTalk::closeMic();
   else return;
   if(!ok)routeNotice("Check native Control Room track, receive or insert configuration");
   redrawNuageRacks();return;
@@ -102,12 +201,12 @@ static void crNativeSourceModel(){
     add(8,79,192,31,"PHONES");add(204,79,386,31,"CONTROL ROOM");add(594,79,198,31,"MONITOR");
     add(12,118,184,30,linked?CRSources::selectedName(1):"--");dest(1,12,152,184,37,2);
     add(208,118,378,30,linked?CRSources::selectedName(0):"--");dest(0,208,152,378,37,3);
-    vol(1,12,266,184,73,1);key(12,343,184,41,"MUTE",111,CRLevels::muted(1));
+    vol(1,12,266,184,73,1);key(12,343,90,41,"MUTE",111,CRLevels::muted(1));key(105,343,91,41,"TB",120,CRTalk::enabled(0),CRTalk::available()&&!CRTalk::open());
     vol(0,208,231,255,104,3);
     key(467,231,119,33,"REF  "+CRLevels::referenceText(),5,CRLevels::referenceOn());
     key(467,267,119,33,"DIM",4,CRLevels::dimOn(),CRLevels::dimFX()>=0&&CRLevels::fxReady(CRLevels::dimFX()));
     key(467,303,119,33,"MUTE",110,CRLevels::muted(0));
-    key(208,343,378,41,"MUTE ALL",6,CRLevels::allMuted());
+    key(208,343,255,41,"MUTE ALL",6,CRLevels::allMuted());key(467,343,119,41,"TALKBACK",45,CRTalk::held(),CRTalk::canStart()||CRTalk::held());
     add(599,118,189,31,"Monitor",linked?CRMonitors::selectedName():"--");
     for(int i=0;i<4;++i)key(599+(i%2)*95,153+(i/2)*35,92,32,std::string(1,char('A'+i))+" "+CRMonitors::name(i),20+i,CRMonitors::on(i),CRMonitors::available(i));
     add(599,225,189,30,"Folddown",linked?CRLevels::foldName():"--");
@@ -147,10 +246,22 @@ static void crNativeSourceModel(){
   for(int i=0;i<4;++i){
     const int x=8+i*196,d=i+2;add(x,79,192,31,"STUDIO "+std::to_string(i+1));
     add(x+4,118,184,44,linked?CRSources::selectedName(d):"--");dest(d,x+4,168,184,44,2);
-    vol(d,x+4,304,184,41,i*2+1);key(x+4,349,184,35,"MUTE",110+d,CRLevels::muted(d));
+    vol(d,x+4,304,184,41,i*2+1);key(x+4,349,90,35,"MUTE",110+d,CRLevels::muted(d));key(x+98,349,90,35,"TB",121+i,CRTalk::enabled(i+1),CRTalk::available()&&!CRTalk::open());
   }
  }else if(page==9){
-  add(8,79,784,100,"Native Talkback","Not connected in source-switching phase");
+  add(8,40,784,31,"Native Talkback");
+  const auto r=CRTalk::routes();const bool mic=CRTalk::open();
+  add(8,79,784,35,r.valid?"Talkback destinations":"Check Talkback track routing",
+      r.valid?"Enable destinations and set their individual send levels":"Requires five unique audio sends; no parent or hardware output");
+  for(int i=0;i<5;++i){
+    const int x=8+i*157;
+    key(x,122,153,48,i==0?"PHONES":"STUDIO "+std::to_string(i),120+i,CRTalk::enabled(r,i),r.valid&&!mic&&!CRTalk::held());
+    add(x,174,153,56,"Talkback Level",CRTalk::gainText(i),linked&&r.valid&&!mic&&!CRTalk::held()?CRBase+130+i:0);
+  }
+  key(8,239,784,91,"TALKBACK (HOLD)",45,CRTalk::held(),CRTalk::canStart()||CRTalk::held());
+  key(8,335,784,49,mic?"MUTE MICROPHONE NOW":"MICROPHONE MUTED",46,mic,linked&&mic);
+  bottom(0,"Microphone",mic?"OPEN":"Muted");
+  bottom(1,"Talkback",CRTalk::held()?"Active":r.valid?"Momentary":"Unavailable");
  }
  if(page!=7)bottom(7,"Control Room",linked?"Native":"Validate native tracks");
 }
