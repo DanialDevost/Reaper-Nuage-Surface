@@ -7901,6 +7901,7 @@ static bool moving=false;static POINT moveOrigin{};static RECT moveBounds{};
 static double (*cursor)(ReaProject*)=nullptr;
 static double (*playpos)(ReaProject*)=nullptr;
 static void (*fmt)(double,char*,int,int)=nullptr;
+ static void (*fmtLength)(double,char*,int,double,int)=nullptr;
 static void (*loop)(ReaProject*,bool,bool,double*,double*,bool)=nullptr;
 static void (*locate)(ReaProject*,double,bool,bool)=nullptr;
 static int (*marker)(ReaProject*,int,bool*,double*,double*,const char**,int*,int*)=nullptr;
@@ -7944,6 +7945,14 @@ static bool upperPages=false;
 static bool faderAction(int a){return a>=FaderBase&&a<FaderBase+100;}
 
 static std::string time(double pos,int mode=0){char b[96]{};if(fmt)fmt(pos,b,sizeof(b),mode);else std::snprintf(b,sizeof(b),"%.3f",pos);return b;}
+ // Read the transport override (not the ruler override) on each model
+ // refresh. -1 delegates to REAPER's current ruler/project time unit.
+ static int transportTimeMode(){return readMixerInt("projtimemode2",-1);}
+ static std::string transportTime(double pos){return time(pos,transportTimeMode());}
+ static std::string transportLength(double start,double end){
+   char b[128]{};if(fmtLength)fmtLength(std::max(0.,end-start),b,sizeof(b),start,transportTimeMode());
+   else return time(std::max(0.,end-start),0);return b;
+ }
 static std::string num(double v,int decimals=1){char b[48]{};std::snprintf(b,sizeof(b),"%.*f",decimals,v);return b;}
 static void add(int x,int y,int w,int h,std::string n,std::string v="",int a=0,bool on=false,COLORREF col=RGB(47,119,191)){
  cells.push_back({x,y,w,h,n,v,a,on,col});
@@ -8271,15 +8280,15 @@ static void model(){
  if(page==4){
   add(8,40,420,28,"Transport");add(438,40,116,28,"MAIN","",200,sub==0);add(557,40,116,28,"MARKER","",201,sub==1);add(676,40,116,28,"OVER VIEW","",203,sub==3);
   if(sub==0){
-   add(20,137,52,31,"L","",31);add(74,137,166,31,"",time(l,5));add(248,137,52,31,"R","",32);add(302,137,166,31,"",time(rr,5));
+   add(20,137,52,31,"L","",31);add(74,137,166,31,"",transportTime(l));add(248,137,52,31,"R","",32);add(302,137,166,31,"",transportTime(rr));
    auto extraButton=[&](int x,int y,int w,int h,const char* name,int extra){add(x,y,w,h,name,extraTransportAvailable(extra)?"":"Unavailable",extraTransportAvailable(extra)?2100+extra:0,extraTransportOn(extra));};
    extraButton(20,171,108,32,"PRE ROLL",ExtraPre);extraButton(132,171,108,32,"PUNCH IN",ExtraPunchIn);extraButton(248,171,108,32,"POST ROLL",ExtraPost);extraButton(360,171,108,32,"PUNCH OUT",ExtraPunchOut);
    add(575,94,68,34,"CLICK","",33,toggle&&toggle(40364)>0);add(645,94,134,34,"",toggle&&toggle(40364)>0?"ON":"OFF");add(575,130,68,34,"TEMPO");add(645,130,134,34,"",tempo?num(tempo(),3)+" BPM":"--");extraButton(575,166,204,34,"SYNC",ExtraSync);
-   add(20,211,759,112,"",time((state&1)&&playpos?playpos(nullptr):cur,5));
+   add(20,211,759,112,"",transportTime((state&1)&&playpos?playpos(nullptr):cur));
    const char* n[]={"|<",">|","<<",">>","CYCLE","STOP","PLAY","REC"};int ids[]={31,32,5,6,4,1,2,3};
    bool on[]={false,false,false,false,apiRepeat&&apiRepeat(-1),(state&1)==0,(state&1)!=0,(state&4)!=0};
    for(int i=0;i<8;++i)add(20+i*95,325,94,52,n[i],"",ids[i],on[i],i==7?rgb(158,44,40):rgb(47,119,191));
-   bottom(0,"Left Locator",time(l,5),31);bottom(1,"Right Locator",time(rr,5),32);bottom(2,"Pre-roll",extraTransportAvailable(ExtraPre)?(extraTransportOn(ExtraPre)?"ON":"OFF"):"Unavailable",extraTransportAvailable(ExtraPre)?2100+ExtraPre:0,extraTransportOn(ExtraPre));bottom(3,"Post-roll",extraTransportAvailable(ExtraPost)?(extraTransportOn(ExtraPost)?"ON":"OFF"):"Unavailable",extraTransportAvailable(ExtraPost)?2100+ExtraPost:0,extraTransportOn(ExtraPost));bottom(4,"Tempo",tempo?num(tempo()):"--");bottom(5,"Click",toggle&&toggle(40364)>0?"ON":"OFF",33,toggle&&toggle(40364)>0);bottom(6,"Position",time(cur,5));bottom(7,"Cycle",apiRepeat&&apiRepeat(-1)?"ON":"OFF",4,apiRepeat&&apiRepeat(-1));
+   bottom(0,"Left Locator",transportTime(l),31);bottom(1,"Right Locator",transportTime(rr),32);bottom(2,"Pre-roll",extraTransportAvailable(ExtraPre)?(extraTransportOn(ExtraPre)?"ON":"OFF"):"Unavailable",extraTransportAvailable(ExtraPre)?2100+ExtraPre:0,extraTransportOn(ExtraPre));bottom(3,"Post-roll",extraTransportAvailable(ExtraPost)?(extraTransportOn(ExtraPost)?"ON":"OFF"):"Unavailable",extraTransportAvailable(ExtraPost)?2100+ExtraPost:0,extraTransportOn(ExtraPost));bottom(4,"Tempo",tempo?num(tempo()):"--");bottom(5,"Click",toggle&&toggle(40364)>0?"ON":"OFF",33,toggle&&toggle(40364)>0);bottom(6,"Position",transportTime((state&1)&&playpos?playpos(nullptr):cur));bottom(7,"Cycle",apiRepeat&&apiRepeat(-1)?"ON":"OFF",4,apiRepeat&&apiRepeat(-1));
   }else if(sub==1){
    add(12,76,240,28,"Marker Track");add(256,76,160,28,"All Markers");add(420,76,180,28,"Position");
    add(604,76,90,28,"<","",offset>0?21:0);add(698,76,90,28,">","",22);
@@ -8287,12 +8296,12 @@ static void model(){
     bool rg=false;double pos=0,e=0;const char* name=nullptr;int id=0,c=0;
     if(!marker(nullptr,offset+i,&rg,&pos,&e,&name,&id,&c))break;
     const int x=8+(i%4)*198,y=145+(i/4)*82;
-    add(x,y,194,78,std::string(rg?"R ":"M ")+std::to_string(id)+"  "+(name?name:""),time(pos,5)+(rg?" - "+time(e,5):""),400+i,false,rgb(72,152,161));
+    add(x,y,194,78,std::string(rg?"R ":"M ")+std::to_string(id)+"  "+(name?name:""),transportTime(pos)+(rg?" - "+transportTime(e):""),400+i,false,rgb(72,152,161));
    }
    bottom(0,"Previous","Page",21);bottom(1,"Next","Page",22);bottom(7,"Locate","Touch marker");
   }else if(sub==3){
-   add(12,90,776,94,"Edit Cursor",time(cur,5));add(12,190,380,90,"Left Locator",time(l,5),31);
-   add(398,190,390,90,"Right Locator",time(rr,5),32);add(12,288,776,96,"Loop Length",time(std::max(0.,rr-l)));
+   add(12,90,776,94,"Edit Cursor",transportTime(cur));add(12,190,380,90,"Left Locator",transportTime(l),31);
+   add(398,190,390,90,"Right Locator",transportTime(rr),32);add(12,288,776,96,"Loop Length",transportLength(l,rr));
   }else add(12,90,776,300,"ADR","Not yet implemented");
  }else if(page==0){
   const char* tabs[]={"MAIN","EQ","DYN","SENDS","CUES","PAN","INSERT","PRE"};
@@ -8917,7 +8926,7 @@ static void paint(HDC dc,int w,int h){
   COLORREF fg=c.y<110&&c.on?rgb(18,18,18):c.action||c.on?rgb(230,230,230):rgb(177,177,177);
   bool two=!c.value.empty();int ts=c.y<35?10:c.y<80?13:c.y>=400?12:14;
   if(c.y>=400&&c.h>=48&&c.action>=600&&c.action<608){auto it=bindings.find(c.action);if(it!=bindings.end()&&!it->second.sw&&it->second.kind!=BInsert&&valid(it->second)){const int bw=c.w-10;const int yy=c.y+c.h-8;rect(dc,c.x+5,yy,bw,5,rgb(5,5,5));rect(dc,c.x+5,yy,(int)std::lround(bw*norm(it->second)),5,c.color);if(editing&&dragAction==c.action){line(dc,c.x+1,c.y+1,c.x+c.w-2,c.y+1,c.color,2);}}}
-  if(page==4&&sub==0&&c.y==211){label(dc,c.value,c.x,c.y,c.w,c.h,62,rgb(245,245,245),true,true);continue;}
+  if(page==4&&sub==0&&c.y==211){const int fs=std::clamp((int)(c.w*1.55/std::max<size_t>(1,c.value.size())),22,62);label(dc,c.value,c.x+5,c.y,c.w-10,c.h,fs,rgb(245,245,245),true,true);continue;}
   if(two){int hh=std::min(23,c.h/2);label(dc,c.name,c.x+5,c.y+2,c.w-10,hh,ts,fg,false,true);label(dc,c.value,c.x+5,c.y+hh,c.w-10,c.h-hh-1,c.y>=400?13:c.h>=65?22:13,rgb(226,226,226),true);}
   else if(pickerAction(c.action)){label(dc,c.name,c.x+5,c.y,c.w-29,c.h,ts,fg,false,true);label(dc,"v",c.x+c.w-24,c.y,20,c.h,12,rgb(150,175,188),true,true);}
   else label(dc,c.name,c.x+5,c.y,c.w-10,c.h,ts,fg,true,true);
@@ -9044,7 +9053,7 @@ static void open(){
  if(window||!g_host)return;
  auto load=[](const char* n){return g_host->GetFunc(n);};
  cursor=(decltype(cursor))load("GetCursorPositionEx");playpos=(decltype(playpos))load("GetPlayPositionEx");
- fmt=(decltype(fmt))load("format_timestr_pos");loop=(decltype(loop))load("GetSet_LoopTimeRange2");locate=(decltype(locate))load("SetEditCurPos2");
+ fmt=(decltype(fmt))load("format_timestr_pos");fmtLength=(decltype(fmtLength))load("format_timestr_len");loop=(decltype(loop))load("GetSet_LoopTimeRange2");locate=(decltype(locate))load("SetEditCurPos2");
  marker=(decltype(marker))load("EnumProjectMarkers3");tempo=(decltype(tempo))load("Master_GetTempo");toggle=(decltype(toggle))load("GetToggleCommandState");command=(decltype(command))load("Main_OnCommand");
  itemCount=(decltype(itemCount))load("CountSelectedMediaItems");itemAt=(decltype(itemAt))load("GetSelectedMediaItem");itemValue=(decltype(itemValue))load("GetMediaItemInfo_Value");
  WNDCLASSA wc{};wc.hInstance=g_dll;wc.lpfnWndProc=proc;wc.lpszClassName="ReaNuageMasterMFD";wc.hCursor=LoadCursor(nullptr,IDC_ARROW);wc.style=CS_DBLCLKS;
