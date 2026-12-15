@@ -13,8 +13,13 @@ static void crInvoke(int a){
   else if(op==208)ok=CRSources::toggleSum();
   else if(op>=210&&op<216)ok=CRSources::chooseExternal(op-210);
   else if(op>=220&&op<256)ok=CRSources::chooseDestination((op-220)/6,(op-220)%6);
+  else if(op>=110&&op<116)ok=CRLevels::toggleMute(op-110);
+  else if(op==4)ok=CRLevels::toggleDim();
+  else if(op==5){if(isAltHeld())CRLevels::configureReference();else CRLevels::toggleReference();ok=true;}
+  else if(op==6)ok=CRLevels::muteAll();
+  else if(op>=24&&op<28)ok=CRLevels::chooseFold(op-24);
   else return;
-  if(!ok)routeNotice("Check source selection, folder routing or destination receives");
+  if(!ok)routeNotice("Check native Control Room track, receive or insert configuration");
   redrawNuageRacks();return;
  }
  if(!ready())return;
@@ -50,6 +55,15 @@ static void crNativeSourceModel(){
  auto key=[&](int x,int y,int w,int h,const std::string& n,int op,bool on,bool enabled=true){
    add(x,y,w,h,n,"",linked&&enabled?CRBase+op:0,linked&&on,rgb(47,119,191));
  };
+ auto vol=[&](int d,int x,int y,int w,int h,int bottomSlot){
+   const int a=600+d;
+   const std::string label=d==0?"Main Level":d==1?"Phones Level":"Studio "+std::to_string(d-1)+" Level";
+   const auto c=d==0?rgb(173,76,69):rgb(105,150,76);
+   if(linked&&CRLevels::ready()){auto* t=CRLevels::track(d);if(t){Binding b=base(t,BCRNative);b.logical=d;bindings[a]=b;}}
+   const std::string v=linked?CRLevels::levelText(d):"--";
+   const int action=bindings.count(a)?a:0;
+   add(x,y,w,h,label,v,action,false,c);bottom(bottomSlot,label,v,action,false,c);
+ };
  auto dest=[&](int d,int x,int y,int w,int h,int cols){
    const int cur=linked?CRSources::selected(d):-3;
    const bool valid=linked&&CRSources::receives(d).valid;
@@ -82,23 +96,35 @@ static void crNativeSourceModel(){
   add(8,40,400,31,"Native Control Room");add(440,40,115,31,"MAIN","",200,sub==0);add(559,40,115,31,"SPEAKERS","",201,sub==1);add(678,40,115,31,"INSERT","",202,sub==2);
   if(sub==0){
     add(8,79,192,31,"PHONES");add(204,79,386,31,"CONTROL ROOM");add(594,79,198,31,"MONITOR");
-    add(12,118,184,40,linked?CRSources::selectedName(1):"--");dest(1,12,164,184,44,2);
-    add(208,118,378,40,linked?CRSources::selectedName(0):"--");dest(0,208,164,378,44,3);
-    add(12,315,574,72,"Levels / DIM / REF","Native level controls in next phase");
-    add(599,118,189,90,"Monitor routing","Next phase");
-    add(599,218,189,48,"MON SOURCE","",108);
-  }else add(8,83,784,100,sub==1?"Native speaker control":"Native monitoring FX","Not connected in source-switching phase");
+    add(12,118,184,30,linked?CRSources::selectedName(1):"--");dest(1,12,152,184,37,2);
+    add(208,118,378,30,linked?CRSources::selectedName(0):"--");dest(0,208,152,378,37,3);
+    vol(1,12,266,184,73,1);key(12,343,184,41,"MUTE",111,CRLevels::muted(1));
+    vol(0,208,231,255,104,3);
+    key(467,231,119,33,"REF  "+CRLevels::referenceText(),5,CRLevels::referenceOn());
+    key(467,267,119,33,"DIM",4,CRLevels::dimOn(),CRLevels::dimFX()>=0&&CRLevels::fxReady(CRLevels::dimFX()));
+    key(467,303,119,33,"MUTE",110,CRLevels::muted(0));
+    key(208,343,378,41,"MUTE ALL",6,CRLevels::allMuted());
+    add(599,118,189,39,"Folddown",linked?CRLevels::foldName():"--");
+    for(int i=0;i<4;++i)key(599,161+i*43,189,39,CRLevels::foldAvailable(i)?CRLevels::title(i):"Unused",24+i,CRLevels::foldOn(i),CRLevels::foldAvailable(i));
+    bottom(5,"Folddown",linked?CRLevels::foldName():"--");bottom(6,"REF","Alt: Set level");
+  }else if(sub==1){
+    add(8,79,185,31,"FOLDDOWNS");
+    for(int i=0;i<4;++i)key(8,116+i*48,185,44,CRLevels::foldAvailable(i)?CRLevels::title(i):"Unused",24+i,CRLevels::foldOn(i),CRLevels::foldAvailable(i));
+    add(198,79,594,31,"MONITOR / SPEAKER CONTROL");
+    add(198,116,594,100,"Native speaker control","Next phase");
+    bottom(0,"Folddown",linked?CRLevels::foldName():"--");
+  }else add(8,83,784,100,"Native monitoring FX","Manage Main inserts in REAPER");
  }else if(page==7){
   add(8,40,784,31,"Studio Outputs");
   for(int i=0;i<4;++i){
     const int x=8+i*196,d=i+2;add(x,79,192,31,"STUDIO "+std::to_string(i+1));
     add(x+4,118,184,44,linked?CRSources::selectedName(d):"--");dest(d,x+4,168,184,44,2);
-    add(x+4,315,184,70,"Level / TB","Next phase");
+    vol(d,x+4,304,184,41,i*2+1);key(x+4,349,184,35,"MUTE",110+d,CRLevels::muted(d));
   }
  }else if(page==9){
   add(8,79,784,100,"Native Talkback","Not connected in source-switching phase");
  }
- bottom(7,"Control Room",linked?"Native sources":"Validate native tracks");
+ if(page!=7)bottom(7,"Control Room",linked?"Native":"Validate native tracks");
 }
 static void crModel(){
  if(CRNative::present()){crNativeSourceModel();return;}
