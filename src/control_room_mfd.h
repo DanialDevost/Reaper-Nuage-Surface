@@ -1,11 +1,23 @@
 // Included inside MasterMFD after the binding helpers.
 static constexpr int CRBase=4000;
-static bool crAction(int a){return a>=CRBase&&a<CRBase+200;}
+static bool crAction(int a){return a>=CRBase&&a<CRBase+256;}
 static bool crTalkHeld=false;
 static void releaseCRTalk(){if(crTalkHeld){crTalkHeld=false;if(CRRemote::locate())CRRemote::set("CR Talkback",0.);}}
 static void crInvoke(int a){
  using namespace CRRemote;
- if(!ready())return;int op=a-CRBase;
+ int op=a-CRBase;
+ if(CRNative::present()){
+  if(!CRSources::ready())return;
+  bool ok=false;
+  if(op>=200&&op<208)ok=CRSources::chooseMix(op-200,isAltHeld());
+  else if(op==208)ok=CRSources::toggleSum();
+  else if(op>=210&&op<216)ok=CRSources::chooseExternal(op-210);
+  else if(op>=220&&op<256)ok=CRSources::chooseDestination((op-220)/6,(op-220)%6);
+  else return;
+  if(!ok)routeNotice("Check source selection, folder routing or destination receives");
+  redrawNuageRacks();return;
+ }
+ if(!ready())return;
  if(op>=0&&op<4)CRRemote::toggle(mutes[op]);
  else if(op==4)CRRemote::toggle("CR Dim");else if(op==5)CRRemote::toggle("CR Reference");else if(op==6){if(fourCues()){for(int i=0;i<6;++i)set(mutes[i],1.);}else CRRemote::toggle("CR Output Enable");}
  else if(op==7)set("CR External Active",0);else if(op==8)set("CR External Active",1);
@@ -33,7 +45,64 @@ static void crInvoke(int a){
    if(pick>0&&pick<=max+1&&ready()&&d<=cueCount()&&sourceMax(d)==max&&(pick<=12||on("CR Extra Cue Inputs")))set(sourceParam(d),double(pick-1)/max);
  }
 }
+static void crNativeSourceModel(){
+ using namespace CRSources;
+ const bool linked=ready();
+ auto key=[&](int x,int y,int w,int h,const std::string& n,int op,bool on,bool enabled=true){
+   add(x,y,w,h,n,"",linked&&enabled?CRBase+op:0,linked&&on,rgb(47,119,191));
+ };
+ auto dest=[&](int d,int x,int y,int w,int h,int cols){
+   const int cur=linked?selected(d):-3;
+   const bool valid=linked&&receives(d).valid;
+   for(int i=0;i<6;++i){
+     const int cw=w/cols;
+     const bool exclusiveOK=i==0?(sum()||activeCount(false)<=1):i==1?activeCount(true)<=1:true;
+     key(x+(i%cols)*cw,y+(i/cols)*h,cw-3,h-3,categoryNames[i],220+d*6+i,cur==i,valid&&exclusiveOK);
+   }
+ };
+ if(page==8){
+  add(8,40,784,31,"Monitor Source — Native Control Room");
+  add(8,79,95,31,"EXTERNAL");
+  int row=0;
+  for(int i=0;i<6;++i)if(linked&&extTrack(i)){
+    key(8,115+row*42,95,38,extName(i),210+i,active(extTrack(i)),sourcePath(extTrack(i),true));++row;
+  }
+  add(107,79,95,31,"MIX SOURCES");
+  key(107,114,95,29,"SUM",208,linked&&sum());
+  for(int i=0;i<8;++i)key(107,146+i*32,95,29,mixName(i),200+i,linked&&active(mixTrack(i)),linked&&sourcePath(mixTrack(i),false));
+  for(int col=0;col<6;++col){
+    const int d=col<4?col+2:col==4?1:0,x=206+col*98;
+    const std::string title=col<4?"STUDIO "+std::to_string(col+1):col==4?"PHONES":"CONTROL ROOM";
+    add(x,79,95,31,title);add(x,114,95,30,linked?selectedName(d):"--");
+    dest(d,x,149,98,41,1);
+  }
+  if(linked&&!sum()&&activeCount(false)>1)bottom(0,"MIX","Select one source");
+  else bottom(0,"MIX",linked?(sum()?"SUM":"Exclusive"):"--");
+  bottom(1,"External",linked&&activeCount(true)>1?"Select one source":"Exclusive");
+ }else if(page==3){
+  add(8,40,400,31,"Native Control Room");add(440,40,115,31,"MAIN","",200,sub==0);add(559,40,115,31,"SPEAKERS","",201,sub==1);add(678,40,115,31,"INSERT","",202,sub==2);
+  if(sub==0){
+    add(8,79,192,31,"PHONES");add(204,79,386,31,"CONTROL ROOM");add(594,79,198,31,"MONITOR");
+    add(12,118,184,40,linked?selectedName(1):"--");dest(1,12,164,184,44,2);
+    add(208,118,378,40,linked?selectedName(0):"--");dest(0,208,164,378,44,3);
+    add(12,315,574,72,"Levels / DIM / REF","Native level controls in next phase");
+    add(599,118,189,90,"Monitor routing","Next phase");
+    add(599,218,189,48,"MON SOURCE","",108);
+  }else add(8,83,784,100,sub==1?"Native speaker control":"Native monitoring FX","Not connected in source-switching phase");
+ }else if(page==7){
+  add(8,40,784,31,"Studio Outputs");
+  for(int i=0;i<4;++i){
+    const int x=8+i*196,d=i+2;add(x,79,192,31,"STUDIO "+std::to_string(i+1));
+    add(x+4,118,184,44,linked?selectedName(d):"--");dest(d,x+4,168,184,44,2);
+    add(x+4,315,184,70,"Level / TB","Next phase");
+  }
+ }else if(page==9){
+  add(8,79,784,100,"Native Talkback","Not connected in source-switching phase");
+ }
+ bottom(7,"Control Room",linked?"Native sources":"Validate native tracks");
+}
 static void crModel(){
+ if(CRNative::present()){crNativeSourceModel();return;}
  using namespace CRRemote;
  const bool linked=ready();
  auto button=[&](int x,int y,int w,int h,const std::string& n,int op,bool active=false,COLORREF c=RGB(47,119,191)){add(x,y,w,h,n,"",linked?CRBase+op:0,linked&&active,c);};
