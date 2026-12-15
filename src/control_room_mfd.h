@@ -52,8 +52,11 @@ static bool configureGain(int d){
  return apiSetSendValue(r.track,0,r.index[d],"D_VOL",db<=-80.?0.:CRLevels::amp(db));
 }
 static bool sameHeld(){
- return heldTrack&&heldProject&&apiValidatePtr2&&apiValidatePtr2(heldProject,heldTrack,"MediaTrack*")&&
-   CRNative::readRole(heldTrack)=="TALKBACK"&&!heldGuid.empty()&&focusGuid(heldTrack)==heldGuid;
+ if(!heldTrack||!heldProject||!apiValidatePtr2||!apiWheelProject||heldGuid.empty())return false;
+ bool projectExists=false;
+ for(int i=0;;++i){auto* p=apiWheelProject(i,nullptr,0);if(!p)break;if(p==heldProject){projectExists=true;break;}}
+ // Release the original GUID even if the track was renamed or retagged.
+ return projectExists&&apiValidatePtr2(heldProject,heldTrack,"MediaTrack*")&&focusGuid(heldTrack)==heldGuid;
 }
 static bool release(){
  if(!heldTrack)return true;
