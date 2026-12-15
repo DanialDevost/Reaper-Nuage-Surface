@@ -1686,7 +1686,7 @@ static void close(){if(window){if(docked&&dockRemove)dockRemove(window);docked=f
 static constexpr int opBase=45,opCount=15;
 static int (*opCountAI)(TrackEnvelope*)=nullptr;
 static bool (*opDeleteRange)(TrackEnvelope*,double,double)=nullptr;
-static void (*opSort)(TrackEnvelope*)=nullptr;
+static bool (*opSort)(TrackEnvelope*)=nullptr;
 static int (*opGetState)(ReaProject*,const char*,const char*,char*,int)=nullptr;
 static int (*opSetState)(ReaProject*,const char*,const char*,const char*)=nullptr;
 static int opFreezeCmd=0;
@@ -1725,7 +1725,7 @@ static bool opHasSnapshot(ReaProject* p){
 static bool opAvailable(int op){
   auto* p=currentFillProject();if(op<0||op>=opCount||!opSafe(p))return false;
   if(op==3||op==4||op==5)return false; // REAPER has no native virgin territories or all-parameter initializer.
-  if(op==9||op==10)return opGetState&&opSetState&&opHasSnapshot(p);
+  if(op==9||op==10)return opGetState&&opSetState&&opHasSnapshot(p)&&(op==10||(apiSetVal&&apiFXSetNormalized&&apiTrackString&&apiFXGUID&&apiFXNumParams));
   if(op==8)return opSetState&&opGetState&&apiTrackString&&apiGetVal&&apiFXGUID&&apiFXNormalized&&apiFXNumParams;
   if(opTracks(p,opSelected(op)).empty())return false;
   if(op==0||op==1)return opRemoveCmd()>0&&apiJogCommand&&apiSetTrackSelected;
@@ -1774,10 +1774,13 @@ static void opSnapshot(ReaProject* p,int op){
         for(int k=0;k<apiFXNumParams(t,fx);++k){const double v=apiFXNormalized(t,fx,k);const unsigned sig=opParamSignature(t,fx,k);if(sig&&std::isfinite(v)&&v>=0.&&v<=1.){out<<"F "<<id<<" "<<f<<" "<<k<<" "<<sig<<" "<<v<<" ";++n;}}
       }
       for(auto& pair:opUniqueSends(t))if(pair.second>=0)for(int k=0;k<3;++k){double v=apiSendValue(t,0,pair.second,opSendProps[k]);if(std::isfinite(v)){out<<"S "<<id<<" "<<pair.first<<" "<<k<<" "<<v<<" ";++n;}}
-      if(out.tellp()>snapshotLimit-64){fillStatus="Snapshot too large; existing snapshot preserved";return;}
+      if(static_cast<std::streamoff>(out.tellp())>snapshotLimit-64){fillStatus="Snapshot too large; existing snapshot preserved";return;}
     }
-    std::string data=out.str();if(n<=0||data.size()>=snapshotLimit){fillStatus="No snapshot saved";return;}
-    opSetState(p,snapshotSection,snapshotKey,data.c_str());fillStatus="Global snapshot saved: "+std::to_string(n)+" mixer values";return;
+    out<<"END";std::string data=out.str();if(n<=0||data.size()>=snapshotLimit){fillStatus="No snapshot saved";return;}
+    opSetState(p,snapshotSection,snapshotKey,data.c_str());
+    std::vector<char> verify(data.size()+2,0);
+    if(opGetState(p,snapshotSection,snapshotKey,verify.data(),(int)verify.size())<=0||data!=verify.data()){fillStatus="Snapshot storage verification failed";return;}
+    fillStatus="Global snapshot saved: "+std::to_string(n)+" mixer values";return;
   }
   if(!apiSetVal||!apiFXSetNormalized){fillStatus="Snapshot restore API unavailable";return;}
   std::vector<char> buf(snapshotLimit,0);if(opGetState(p,snapshotSection,snapshotKey,buf.data(),(int)buf.size())<=0||buf.back()!=0){fillStatus="Snapshot missing or unreadable";return;}
@@ -1785,12 +1788,13 @@ static void opSnapshot(ReaProject* p,int op){
   std::string tag;if(!(in>>tag)||tag!="RN1"){fillStatus="Unknown snapshot format";return;}
   struct Rec{char type;std::string track,other;int k;unsigned sig;double v;};std::vector<Rec> records;
   // Parse the complete snapshot before touching the project.
-  while(in>>tag){Rec x{};if(tag=="T"){x.type='T';if(!(in>>x.track>>x.k>>x.v)||x.k<0||x.k>=6)break;}
+  bool ended=false;
+  while(in>>tag){if(tag=="END"){ended=true;break;}Rec x{};if(tag=="T"){x.type='T';if(!(in>>x.track>>x.k>>x.v)||x.k<0||x.k>=6)break;}
     else if(tag=="F"){x.type='F';if(!(in>>x.track>>x.other>>x.k>>x.sig>>x.v)||x.k<0||x.v<0.||x.v>1.)break;}
     else if(tag=="S"){x.type='S';if(!(in>>x.track>>x.other>>x.k>>x.v)||x.k<0||x.k>=3)break;}else break;
     if(!std::isfinite(x.v))break;records.push_back(std::move(x));tag.clear();
   }
-  if(!tag.empty()||!in.eof()||records.empty()){fillStatus="Invalid snapshot; no changes applied";return;}
+  if(!ended||records.empty()||(in>>tag)){fillStatus="Invalid or incomplete snapshot; no changes applied";return;}
   std::map<std::string,MediaTrack*> tracks;std::map<MediaTrack*,std::map<std::string,int>> fxIDs,sends;
   for(auto* t:opTracks(p,false)){tracks[opTrackID(t)]=t;for(int fx:stripAllFX(t)){auto f=opFXID(t,fx);if(!f.empty())fxIDs[t][f]=fx;}sends[t]=opUniqueSends(t);}
   int n=0,skipped=0;
@@ -8153,7 +8157,19 @@ static bool faderAction(int a){return a>=FaderBase&&a<FaderBase+100;}
 static std::string time(double pos,int mode=0){char b[96]{};if(fmt)fmt(pos,b,sizeof(b),mode);else std::snprintf(b,sizeof(b),"%.3f",pos);return b;}
  // Read the transport override (not the ruler override) on each model
  // refresh. -1 delegates to REAPER's current ruler/project time unit.
- static int transportTimeMode(){return readMixerInt("projtimemode2",-1);}
+ static int transportTimeMode(){
+   using GetOff=int(*)(const char*,int*);using GetAddr=void*(*)(ReaProject*,int);
+   static auto getOff=(GetOff)g_host->GetFunc("projectconfig_var_getoffs");
+   static auto getAddr=(GetAddr)g_host->GetFunc("projectconfig_var_addr");
+   auto read=[&](const char* key,int fallback){
+     if(getOff&&getAddr){int size=0,offset=getOff(key,&size);if(offset>0&&size==sizeof(int)){
+       if(const void* ptr=getAddr(nullptr,offset)){int value=0;std::memcpy(&value,ptr,sizeof(value));return value;}
+     }}
+     return readMixerInt(key,fallback);
+   };
+   const int mode=read("projtimemode2",-1);
+   return mode<0?-1:mode;
+ }
  static std::string transportTime(double pos){return time(pos,transportTimeMode());}
  static std::string transportLength(double start,double end){
    char b[128]{};if(fmtLength)fmtLength(std::max(0.,end-start),b,sizeof(b),start,transportTimeMode());
