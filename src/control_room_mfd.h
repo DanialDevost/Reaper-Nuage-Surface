@@ -17,7 +17,11 @@ static void crInvoke(int a){
   else if(op==4)ok=CRLevels::toggleDim();
   else if(op==5){if(isAltHeld())CRLevels::configureReference();else CRLevels::toggleReference();ok=true;}
   else if(op==6)ok=CRLevels::muteAll();
+  else if(op>=20&&op<24)ok=CRMonitors::choose(op-20);
   else if(op>=24&&op<28)ok=CRLevels::chooseFold(op-24);
+  else if(op==42)ok=CRSpeakers::clear();
+  else if(op>=50&&op<66)ok=CRSpeakers::toggle(op-50,selectionCtrl());
+  else if(op>=70&&op<75)ok=CRSpeakers::toggleGroup(op-70);
   else return;
   if(!ok)routeNotice("Check native Control Room track, receive or insert configuration");
   redrawNuageRacks();return;
@@ -104,15 +108,39 @@ static void crNativeSourceModel(){
     key(467,267,119,33,"DIM",4,CRLevels::dimOn(),CRLevels::dimFX()>=0&&CRLevels::fxReady(CRLevels::dimFX()));
     key(467,303,119,33,"MUTE",110,CRLevels::muted(0));
     key(208,343,378,41,"MUTE ALL",6,CRLevels::allMuted());
-    add(599,118,189,39,"Folddown",linked?CRLevels::foldName():"--");
-    for(int i=0;i<4;++i)key(599,161+i*43,189,39,CRLevels::foldAvailable(i)?CRLevels::title(i):"Unused",24+i,CRLevels::foldOn(i),CRLevels::foldAvailable(i));
-    bottom(5,"Folddown",linked?CRLevels::foldName():"--");bottom(6,"REF","Alt: Set level");
+    add(599,118,189,31,"Monitor",linked?CRMonitors::selectedName():"--");
+    for(int i=0;i<4;++i)key(599+(i%2)*95,153+(i/2)*35,92,32,std::string(1,char('A'+i))+" "+CRMonitors::name(i),20+i,CRMonitors::on(i),CRMonitors::available(i));
+    add(599,225,189,30,"Folddown",linked?CRLevels::foldName():"--");
+    for(int i=0;i<4;++i)key(599+(i%2)*95,258+(i/2)*35,92,32,CRLevels::foldAvailable(i)?CRLevels::title(i):"Unused",24+i,CRLevels::foldOn(i),CRLevels::foldAvailable(i));
+    const auto sm=CRSpeakers::resolve();key(599,343,189,41,"CLEAR SOLO",42,CRSpeakers::mask(sm)!=0,sm.valid());
+    bottom(5,"Monitor",linked?CRMonitors::selectedName():"--");bottom(6,"Folddown",linked?CRLevels::foldName():"--");
   }else if(sub==1){
     add(8,79,185,31,"FOLDDOWNS");
     for(int i=0;i<4;++i)key(8,116+i*48,185,44,CRLevels::foldAvailable(i)?CRLevels::title(i):"Unused",24+i,CRLevels::foldOn(i),CRLevels::foldAvailable(i));
-    add(198,79,594,31,"MONITOR / SPEAKER CONTROL");
-    add(198,116,594,100,"Native speaker control","Next phase");
-    bottom(0,"Folddown",linked?CRLevels::foldName():"--");
+    add(198,79,185,31,"MONITOR SELECT");
+    for(int i=0;i<4;++i)key(198,116+i*48,185,44,std::string(1,char('A'+i))+"  "+CRMonitors::name(i),20+i,CRMonitors::on(i),CRMonitors::available(i));
+    const auto sm=CRSpeakers::resolve();const unsigned solos=CRSpeakers::mask(sm);
+    add(391,79,398,31,"MAIN OUTPUT SPEAKERS");
+    if(sm.valid()){
+      if(sm.standard&&sm.count<=12){
+        const int xx[]={405,650,527,527,405,650,405,650,458,598,458,598};
+        const int yy[]={117,117,117,156,192,192,268,268,155,155,230,230};
+        for(int i=0;i<sm.count;++i){
+          const int y=sm.count==10&&i>=8?192:yy[i];
+          key(xx[i],y,53,31,CRSpeakers::label(sm,i),50+i,(solos&(1u<<i))!=0);
+        }
+      }else{
+        for(int i=0;i<sm.count;++i)key(391+(i%4)*100,116+(i/4)*42,96,38,CRSpeakers::label(sm,i),50+i,(solos&(1u<<i))!=0);
+      }
+      const char* groupNames[]={"L/R","Front","Surround","LFE","Height"};
+      for(int i=0;i<5;++i){
+        const unsigned m=CRSpeakers::group(sm,i);
+        key(391+(i%3)*133,305+(i/3)*29,130,27,groupNames[i],70+i,m!=0&&m==solos,m!=0);
+      }
+    }else add(391,117,398,110,"Speaker solo unavailable","Add or enable one ReaSurroundPan on Main");
+    key(8,358,375,30,solos?"CLEAR SOLO":"ALL CHANNELS",42,solos!=0,sm.valid());
+    bottom(0,"Folddown",linked?CRLevels::foldName():"--");bottom(1,"Monitor",linked?CRMonitors::selectedName():"--");
+    bottom(5,"Speaker solo",sm.valid()?(solos?"Active":"All channels"):"Unavailable");
   }else add(8,83,784,100,"Native monitoring FX","Manage Main inserts in REAPER");
  }else if(page==7){
   add(8,40,784,31,"Studio Outputs");
