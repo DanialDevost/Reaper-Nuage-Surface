@@ -781,6 +781,10 @@ static const RoleSpec specs[]={
   {"Ext Sources","EXT_SOURCES","SOURCES"},
   {"Ext PC","EXT_PC","EXT_SOURCES"},
   {"Aux","EXT_AUX","EXT_SOURCES"},
+  {"","EXT_3","EXT_SOURCES"},
+  {"","EXT_4","EXT_SOURCES"},
+  {"","EXT_5","EXT_SOURCES"},
+  {"","EXT_6","EXT_SOURCES"},
   {"Talkback","TALKBACK","ROOT"},
   {"Destinations","DESTINATIONS","ROOT"},
   {"Main","MAIN","DESTINATIONS"},
@@ -823,16 +827,29 @@ static const RoleSpec* spec(const std::string& role){
 static ReaProject* lastProject=nullptr;
 static int lastChange=-1;
 static std::string report="No Control Room scanned.";
-static bool scanning=false;
+static bool scanning=false,nativePresent=false,nativeValid=false;
+static std::map<std::string,MediaTrack*> resolved;
+static const char* extRoles[]={"EXT_PC","EXT_AUX","EXT_3","EXT_4","EXT_5","EXT_6"};
+static bool externalRole(const std::string& role){for(auto* x:extRoles)if(role==x)return true;return false;}
 static void discover(bool force=false){
- auto* p=wheelProject();if(scanning||!p||!apiCountTracks||!apiGetTrack||!apiTrackString||!apiGetParentTrack)return;
+ auto* p=wheelProject();if(scanning)return;
+ if(!p||!apiCountTracks||!apiGetTrack||!apiTrackString||!apiGetParentTrack){nativePresent=nativeValid=false;resolved.clear();lastProject=nullptr;return;}
  const int change=apiProjectChangeCount?apiProjectChangeCount(p):-1;
  if(!force&&p==lastProject&&change>=0&&change==lastChange)return;
- scanning=true;lastProject=p;
+ scanning=true;lastProject=p;nativePresent=nativeValid=false;resolved.clear();
  std::vector<MediaTrack*> roots,all;
  for(int i=0,n=apiCountTracks(p);i<n;++i){auto* t=apiGetTrack(p,i);if(t){all.push_back(t);if(root(t))roots.push_back(t);}}
  std::map<MediaTrack*,std::string> proposed;
  std::map<std::string,int> counts;
+ std::map<std::string,int> reserved;
+ for(auto* t:all){const auto tag=readRole(t);if(externalRole(tag))++reserved[tag];}
+ // Reserve canonical names before allocating unnamed/new external slots.
+ for(auto* t:all)if(readRole(t).empty()){
+   auto* par=apiGetParentTrack(t);if(!par||!protectedTrack(par))continue;
+   if(readRole(par)!="EXT_SOURCES"&&_stricmp(name(par).c_str(),"Ext Sources"))continue;
+   if(!_stricmp(name(t).c_str(),"Ext PC"))++reserved["EXT_PC"];
+   else if(!_stricmp(name(t).c_str(),"Aux"))++reserved["EXT_AUX"];
+ }
  std::vector<std::string> issues;
  int protectedCount=0;
  for(auto* t:all){
@@ -845,31 +862,41 @@ static void discover(bool force=false){
      role="ROOT";
      if(!parentRole.empty())issues.push_back("Nested Control Room root: "+name(t));
    }else if(role.empty()){
-     for(const auto& x:specs)if(parentRole==x.parent&&_stricmp(name(t).c_str(),x.name)==0){role=x.role;break;}
+     for(const auto& x:specs)if(*x.name&&parentRole==x.parent&&_stricmp(name(t).c_str(),x.name)==0){role=x.role;break;}
+     if(role.empty()&&parentRole=="EXT_SOURCES"&&apiGetVal(t,"I_FOLDERDEPTH")<=0){for(auto* x:extRoles)if(!reserved[x]&&!counts[x]){role=x;break;}}
    }
    const auto* def=spec(role);
    if(!def){issues.push_back("Unrecognized or orphaned Control Room track: "+name(t));continue;}
    proposed[t]=role;++counts[role];
    if(role!="ROOT"&&parentRole!=def->parent)issues.push_back("Incorrect parent for "+name(t)+" ("+role+")");
  }
+ nativePresent=protectedCount>0;
  if(roots.empty()){report=protectedCount?"Control Room root missing; tagged tracks remain protected.":"No Control Room template found in this project.";}
  else{
    if(roots.size()!=1)issues.push_back("Multiple Control Room roots: "+std::to_string(roots.size()));
-   int recognized=0;
-   for(const auto& x:specs){auto found=counts.find(x.role);int n=found==counts.end()?0:found->second;if(n>0)++recognized;if(n==0)issues.push_back(std::string("Missing role: ")+x.role);else if(n>1)issues.push_back(std::string("Duplicate role: ")+x.role);}
+   int recognized=0,externalCount=0;
+   for(const auto& x:specs){auto found=counts.find(x.role);int n=found==counts.end()?0:found->second;
+     if(n>0)++recognized;
+     if(externalRole(x.role)){if(n>0)++externalCount;}else if(n==0)issues.push_back(std::string("Missing role: ")+x.role);
+     if(n>1)issues.push_back(std::string("Duplicate role: ")+x.role);
+   }
+   if(externalCount<1)issues.push_back("At least one external source is required.");
    int tagged=0,failed=0;
    // Only tag a fully unambiguous template. Existing tags are never replaced.
    if(issues.empty()&&roots.size()==1){
      for(auto& x:proposed)if(readRole(x.first).empty()){std::string v=x.second;if(apiTrackString(x.first,roleKey,v.data(),true)&&readRole(x.first)==x.second)++tagged;else ++failed;}
    }
-   report="Control Room: "+std::to_string(protectedCount)+" protected tracks; "+std::to_string(recognized)+"/"+std::to_string(roleCount)+" roles recognized.";
+   report="Control Room: "+std::to_string(protectedCount)+" protected tracks; "+std::to_string(recognized)+"/"+std::to_string(roleCount-6+externalCount)+" roles recognized. External sources: "+std::to_string(externalCount)+"/6.";
    if(tagged)report+="\nNew persistent roles: "+std::to_string(tagged);
    if(failed)issues.push_back("Role writes failed: "+std::to_string(failed));
-   if(issues.empty())report+="\nValidation passed. Audio and envelope settings unchanged.";
+   if(issues.empty()){nativeValid=true;for(auto& x:proposed)resolved[x.second]=x.first;report+="\nValidation passed. Audio and envelope settings unchanged.";}
    else for(const auto& issue:issues)report+="\n"+issue;
  }
  lastChange=apiProjectChangeCount?apiProjectChangeCount(p):-1;scanning=false;
 }
+static bool present(){discover();return nativePresent;}
+static bool valid(){discover();return nativeValid;}
+static MediaTrack* roleTrack(const std::string& role){auto it=resolved.find(role);return nativeValid&&it!=resolved.end()&&apiValidatePtr2&&apiValidatePtr2(lastProject,it->second,"MediaTrack*")?it->second:nullptr;}
 static void showStatus(){discover(true);MessageBoxA(g_host?g_host->hwnd_main:nullptr,report.c_str(),"ReaNuage Native Control Room",MB_OK|MB_ICONINFORMATION);}
 }
 static bool isControlRoomTrack(MediaTrack* t){return CRNative::protectedTrack(t);}
