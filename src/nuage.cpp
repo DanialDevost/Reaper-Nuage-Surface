@@ -9819,7 +9819,6 @@ class ILP2Surface final:public IReaperControlSurface{
   midi_Input* transportInput=nullptr;
   midi_Output* transportOutput=nullptr;
   int transportLEDs[8+ExtraCount]{-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
-  bool transportKeyHeld[3][5]{};
   int transportKnobsetLED[18]{-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
   DWORD lastFeedbackTick=0;
   SelectionIdentity lastSelectPress;
@@ -10349,10 +10348,10 @@ class ILP2Surface final:public IReaperControlSurface{
     const bool down=kind==0x90&&m[2]!=0;
     const int note=m[1];
     if((m[0]&0x0F)==0&&source>=0&&source<3&&note>=0x5B&&note<=0x5F){
-      bool& held=transportKeyHeld[source][note-0x5B];
-      if(held==down)return true;
-      held=down;
-      if(!down)return true; // release never changes a latched seek
+      // Artist Transport may deliver a press without a matching release.
+      // Dispatch every nonzero Note On; both styles of Note Off are ignored.
+      // Seek latches/clears on a press, never on the physical release.
+      if(!down)return true;
       if(note==0x5B||note==0x5C)toggleTransportSeek(note==0x5B?-1:1);
       else{
         cancelTransportSeek();
