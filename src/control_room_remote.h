@@ -1,5 +1,6 @@
 #pragma once
 #include "control_room_native_sources.h"
+#include "control_room_native_levels.h"
 namespace CRRemote {
  struct Link{MediaTrack* track=nullptr;int fx=-1;GUID guid{};std::map<std::string,int> params;};
  static Link cached;
@@ -65,7 +66,16 @@ namespace CRRemote {
  static void midi(const MIDI_event_t* e){
   if(!e||e->size<3||e->midi_message[0]!=0xB1)return;
   const int cc=e->midi_message[1],v=e->midi_message[2];
-  if(cc<20||cc>27||!ready())return;
+  if(cc<20||cc>27)return;
+  if(CRNative::present()){
+   if(!CRLevels::ready())return;
+   if(cc<=21){int ticks=v&63;int delta=(v&64)?-ticks:ticks;if(delta)CRLevels::stepVolume(cc-20,delta);}
+   else if(cc<=23)CRLevels::setMute(cc-22,v>=64);
+   else if(cc<=25){int delta=v==64?0:v<64?v:v-128;if(delta)CRLevels::stepVolume(cc-24,delta);}
+   else if(v>=64)CRLevels::toggleMute(cc-26);
+   return;
+  }
+  if(!ready())return;
   if(cc<=21){
    // MCU V-Pot-style relative encoder: bit 6 indicates decrement,
    // low six bits are the number of increments. 0 and 64 are neutral.
