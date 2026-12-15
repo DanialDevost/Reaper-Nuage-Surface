@@ -18,3 +18,7 @@ endif()
 enable_testing()
 add_executable(strip_xml_test tests/strip_xml_test.cpp)
 add_test(NAME strip_xml_maps COMMAND strip_xml_test "${CMAKE_CURRENT_SOURCE_DIR}/maps/Channel Strip.xml")
+
+# Native Control Room persistence lifecycle test (mock host; no REAPER runtime).
+add_executable(control_room_persistence_test tests/control_room_persistence_test.cpp)
+add_test(NAME control_room_persistence COMMAND control_room_persistence_test)
