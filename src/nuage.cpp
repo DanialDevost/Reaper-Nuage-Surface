@@ -2089,11 +2089,74 @@ static bool controlOn(int i){
 }
 static void shutdown(){close();for(auto& a:actions)if(a.registered){g_host->Register("-gaccel",&a.accel);a.registered=false;} }
 }
+// Registered CVC actions share the surface's native mixer operations.
+struct ChannelViewAction {const char* id;const char* name;int op;int cmd=0;gaccel_register_t accel{};bool registered=false;int lastState=-2;};
+static ChannelViewAction g_channelViewActions[]={
+  {"REANUAGE_CVC_TOGGLE_INSTRUMENT","ReaNuage: Channel View Control - Toggle Instrument Channels",160},
+  {"REANUAGE_CVC_ISOLATE_INSTRUMENT","ReaNuage: Channel View Control - Show Only Instrument Channels",170},
+  {"REANUAGE_CVC_TOGGLE_AUDIO","ReaNuage: Channel View Control - Toggle Audio Channels",161},
+  {"REANUAGE_CVC_ISOLATE_AUDIO","ReaNuage: Channel View Control - Show Only Audio Channels",171},
+  {"REANUAGE_CVC_TOGGLE_OUTPUT","ReaNuage: Channel View Control - Toggle Output Channels",162},
+  {"REANUAGE_CVC_ISOLATE_OUTPUT","ReaNuage: Channel View Control - Show Only Output Channels",172},
+  {"REANUAGE_CVC_TOGGLE_FX","ReaNuage: Channel View Control - Toggle FX Channels",163},
+  {"REANUAGE_CVC_ISOLATE_FX","ReaNuage: Channel View Control - Show Only FX Channels",173},
+  {"REANUAGE_CVC_TOGGLE_GROUP","ReaNuage: Channel View Control - Toggle Group Channels",164},
+  {"REANUAGE_CVC_ISOLATE_GROUP","ReaNuage: Channel View Control - Show Only Group Channels",174},
+  {"REANUAGE_CVC_TOGGLE_VCA","ReaNuage: Channel View Control - Toggle VCA Channels",165},
+  {"REANUAGE_CVC_ISOLATE_VCA","ReaNuage: Channel View Control - Show Only VCA Channels",175},
+  {"REANUAGE_CVC_EVENT_ON_TRACK","ReaNuage: Channel View Control - Event on Track",76},
+  {"REANUAGE_CVC_EVENT_CYCLE","ReaNuage: Channel View Control - Event in Cycle",77},
+  {"REANUAGE_CVC_PLAYING_CHANNELS","ReaNuage: Channel View Control - Playing Channels",78},
+  {"REANUAGE_CVC_SELECTED_CHANNELS","ReaNuage: Channel View Control - Selected Channels",45},
+  {"REANUAGE_CVC_EXPAND","ReaNuage: Channel View Control - Expand VCA Followers / Bus Sources",86},
+  {"REANUAGE_CVC_ALL_CHANNELS","ReaNuage: Channel View Control - Show All Channels",46},
+  {"REANUAGE_CVC_HIDE_SELECTED","ReaNuage: Channel View Control - Hide Selected Channels",79},
+  {"REANUAGE_CVC_RECALL_VIEW_1","ReaNuage: Channel View Control - Recall Track View 1",200},
+  {"REANUAGE_CVC_SAVE_VIEW_1","ReaNuage: Channel View Control - Save Track View 1",210},
+  {"REANUAGE_CVC_RECALL_VIEW_2","ReaNuage: Channel View Control - Recall Track View 2",201},
+  {"REANUAGE_CVC_SAVE_VIEW_2","ReaNuage: Channel View Control - Save Track View 2",211},
+  {"REANUAGE_CVC_RECALL_VIEW_3","ReaNuage: Channel View Control - Recall Track View 3",202},
+  {"REANUAGE_CVC_SAVE_VIEW_3","ReaNuage: Channel View Control - Save Track View 3",212},
+  {"REANUAGE_CVC_RECALL_VIEW_4","ReaNuage: Channel View Control - Recall Track View 4",203},
+  {"REANUAGE_CVC_SAVE_VIEW_4","ReaNuage: Channel View Control - Save Track View 4",213},
+  {"REANUAGE_CVC_RECALL_VIEW_5","ReaNuage: Channel View Control - Recall Track View 5",204},
+  {"REANUAGE_CVC_SAVE_VIEW_5","ReaNuage: Channel View Control - Save Track View 5",214},
+  {"REANUAGE_CVC_RECALL_VIEW_6","ReaNuage: Channel View Control - Recall Track View 6",205},
+  {"REANUAGE_CVC_SAVE_VIEW_6","ReaNuage: Channel View Control - Save Track View 6",215},
+  {"REANUAGE_CVC_RECALL_VIEW_7","ReaNuage: Channel View Control - Recall Track View 7",206},
+  {"REANUAGE_CVC_SAVE_VIEW_7","ReaNuage: Channel View Control - Save Track View 7",216},
+  {"REANUAGE_CVC_RECALL_VIEW_8","ReaNuage: Channel View Control - Recall Track View 8",207},
+  {"REANUAGE_CVC_SAVE_VIEW_8","ReaNuage: Channel View Control - Save Track View 8",217},
+  {"REANUAGE_CVC_PREVIOUS_BANK","ReaNuage: Channel View Control - Previous Bank / Channel",80},
+  {"REANUAGE_CVC_BANK_MODE","ReaNuage: Channel View Control - Toggle Bank / Channel Mode",81},
+  {"REANUAGE_CVC_NEXT_BANK","ReaNuage: Channel View Control - Next Bank / Channel",82}
+};
+static bool g_channelViewActionTimer=false;
+static void invokeChannelViewAction(int op);
+static void channelViewActionTimer();
+static int channelViewActionState(int op){
+  if(op>=160&&op<166)return (g_channelTypes&(1u<<(op-160)))!=0;
+  if(op>=76&&op<=78)return g_channelAgent==op-75;
+  if(op==45)return g_channelAgent==4;
+  if(op==ExpandOp)return g_channelAgent==ExpandAgent;
+  if(op==46)return g_channelAllVisible?1:0;
+  if(op==81)return g_channelBankMode?1:0;
+  return -1;
+}
+static void refreshChannelViewActionFeedback(){
+  if(!apiJogRefreshToolbar)return;
+  for(auto& a:g_channelViewActions)if(a.registered){
+    const int state=channelViewActionState(a.op);
+    if(state<0||state==a.lastState)continue;
+    a.lastState=state;apiJogRefreshToolbar(a.cmd);
+  }
+}
 static bool stationaryCommandHook(int command,int){
   AutomationPanel::observeStopCommand(command);
   if(g_stripReloadCommand&&command==g_stripReloadCommand){reloadStripMaps(true);clearGRCache();return true;}
   if(g_eqInstallRegistered&&command==g_eqInstallCommand){installChannelEQSelected();return true;}
   if(AutomationPanel::command(command))return true;
+  for(auto& a:g_channelViewActions)if(a.registered&&a.cmd==command){invokeChannelViewAction(a.op);return true;}
   for(int i=0;i<5;++i)if(g_qActions[i].registered&&g_qActions[i].cmd==command){qLinkAction(i);return true;}
   if(!g_wheelInternal)finishWheelUndo();
   for(const auto& a:g_wheelActions)if(a.registered&&a.command==command){
@@ -2117,6 +2180,7 @@ static bool stationaryCommandHook(int command,int){
 }
 static int stationaryToggleHook(int command){
   int autoState=AutomationPanel::state(command);if(autoState>=0)return autoState;
+  for(const auto& a:g_channelViewActions)if(a.registered&&a.cmd==command)return channelViewActionState(a.op);
   for(int i=0;i<5;++i)if(g_qActions[i].registered&&g_qActions[i].cmd==command)return i==0?(int)g_qLink:i==3?(int)g_qAbs:i==4?(int)g_qSus:-1;
   for(const auto& a:g_wheelActions)if(a.registered&&a.command==command)
     return a.quick?(quickZoomActive()?1:0):
@@ -2129,6 +2193,8 @@ static int stationaryToggleHook(int command){
 static void unregisterStationaryAction(){
   if(!g_host)return;
   for(auto& a:g_qActions){if(a.registered)g_host->Register("-gaccel",&a.accel);a.registered=false;}
+  if(g_channelViewActionTimer){g_host->Register("-timer",(void*)channelViewActionTimer);g_channelViewActionTimer=false;}
+  for(auto& a:g_channelViewActions){if(a.registered)g_host->Register("-gaccel",&a.accel);a.registered=false;a.cmd=0;a.lastState=-2;}
   finishWheelUndo();finishWheelRange();
   if(g_stationaryToggleHook)g_host->Register("-toggleaction",(void*)stationaryToggleHook);
   if(g_stripReloadRegistered)g_host->Register("-gaccel",&g_stripReloadAccel);
@@ -2159,6 +2225,8 @@ static void registerStationaryAction(){
   g_eqInstallCommand=g_host->Register("command_id",(void*)"REANUAGE_INSTALL_CHANNEL_EQ_SELECTED");
   if(g_eqInstallCommand){g_eqInstallAccel.accel.cmd=(WORD)g_eqInstallCommand;g_eqInstallAccel.desc="ReaNuage: Install Channel Pre and Channel EQ on selected tracks";g_eqInstallRegistered=g_host->Register("gaccel",&g_eqInstallAccel)!=0;}
   for(auto& a:g_qActions){a.cmd=g_host->Register("command_id",(void*)a.id);if(a.cmd){a.accel.accel.cmd=(WORD)a.cmd;a.accel.desc=a.name;a.registered=g_host->Register("gaccel",&a.accel)!=0;}}
+  for(auto& a:g_channelViewActions){a.cmd=g_host->Register("command_id",(void*)a.id);if(a.cmd){a.accel.accel.cmd=(WORD)a.cmd;a.accel.desc=a.name;a.registered=g_host->Register("gaccel",&a.accel)!=0;}}
+  g_channelViewActionTimer=g_host->Register("timer",(void*)channelViewActionTimer)!=0;
   for(auto& a:g_wheelActions){
     a.command=g_host->Register("command_id",(void*)a.id);
     if(!a.command)continue;
@@ -2334,6 +2402,7 @@ static void channelViewFeedback(){
   if(channelNativeVisible(t))any|=channelType(t);else all=false;
  }
  g_channelTypes=any;g_channelAllVisible=all;
+ refreshChannelViewActionFeedback();
 }
 // Apply a visibility agent once, as a normal native mixer visibility edit.
 // No deferred filter will overwrite manual visibility changes or screensets.
@@ -2392,9 +2461,12 @@ static bool expandedChannels(const std::vector<MediaTrack*>& tracks,std::vector<
 static int channelViewApply(int op){
  if(!apiGetVal||!apiSetVal||!apiGetTrack||!apiCountTracks)return -1;
  channelViewFeedback();
+ const bool explicitToggle=op>=160&&op<166,explicitIsolate=op>=170&&op<176;
+ if(explicitToggle)op=70+op-160;
+ if(explicitIsolate)op=70+op-170;
  const bool category=op>=70&&op<=75;
  const unsigned bit=category?1u<<(op-70):0;
- const bool isolate=category&&selectionCtrl(),showCategory=category&&!(g_channelTypes&bit);
+ const bool isolate=category&&(explicitIsolate||(!explicitToggle&&selectionCtrl())),showCategory=category&&!(g_channelTypes&bit);
  const int agent=op>=76&&op<=78?op-75:op==45?4:op==ExpandOp?ExpandAgent:0;
  const bool moving=(agent==2||agent==3)&&apiPlayState&&(apiPlayState()&1);
  const bool same=agent&&g_channelAgent==agent;
@@ -2517,6 +2589,38 @@ static bool refreshMixerTracks(bool force=false){
   return changed;
 }
 static int surfaceTrackCount(){return (int)g_mixerTracks.size();}
+namespace MasterMFD {static int trackViewAction(int slot,bool save);}
+static void channelViewActionTimer(){
+  static DWORD last=0;const DWORD now=GetTickCount();
+  if(now-last<500)return;last=now;
+  // Surface map scanning already keeps native visibility feedback current.
+  if(!g_surfaceControl||!g_perfMap||now-g_lastMixerMapScan>750)channelViewFeedback();
+  else refreshChannelViewActionFeedback();
+}
+static void invokeChannelViewAction(int op){
+  finishWheelUndo();
+  const bool recall=op>=200&&op<208,save=op>=210&&op<218;
+  if(recall||save){
+    const int cmd=MasterMFD::trackViewAction(op-(save?210:200),save);
+    if(!cmd||!apiJogCommand)return;
+    apiJogCommand(cmd,0);
+    if(recall){
+      forgetChannelAgents();
+      if(g_surfaceControl)g_surfaceControl(g_surfaceControlContext,10000);
+      else{refreshMixerTracks(true);g_bank=0;redrawNuageRacks();}
+    }
+  }else if(g_surfaceControl){
+    g_surfaceControl(g_surfaceControlContext,op);
+  }else if(op==81){g_channelBankMode=!g_channelBankMode;}
+  else if(op==80||op==82){
+    refreshMixerTracks(true);
+    g_bank=std::clamp(g_bank+(op==80?-1:1)*(g_channelBankMode?8:1),0,std::max(0,surfaceTrackCount()-1));
+  }else{
+    const int target=channelViewApply(op);
+    if(target>=0){refreshMixerTracks(true);g_bank=std::clamp(target,0,std::max(0,surfaceTrackCount()-1));redrawNuageRacks();}
+  }
+  refreshChannelViewActionFeedback();
+}
 static MediaTrack* trackAt(int id){
   return id>=0&&id<(int)g_mixerTracks.size()?g_mixerTracks[(size_t)id]:nullptr;
 }
@@ -10155,7 +10259,7 @@ class ILP2Surface final:public IReaperControlSurface{
       g_flip=!g_flip;
       for(auto& u:units)for(int i=0;i<8;++i){u.lastFader[i]=-1;u.altTouchUnity[i]=false;u.blockedTouch[i]=u.touched[i];u.flipTouch[i]=FlipBinding{};}
     }else if(op==33)g_altLatched=!g_altLatched;
-    else if(op==45||op==46||op==ExpandOp||(op>=70&&op<=79)){
+    else if(op==45||op==46||op==ExpandOp||(op>=70&&op<=79)||(op>=160&&op<166)||(op>=170&&op<176)){
       const int target=channelViewApply(op);
       if(target>=0)bankBy(target-g_bank);
     }
@@ -10166,7 +10270,7 @@ class ILP2Surface final:public IReaperControlSurface{
       const int step=op==47?-8:op==48?-1:op==49?1:op==50?8:op==51?-g_bank:std::max(0,surfaceTrackCount()-16)-g_bank;
       bankBy(step);
     }
-    sync();syncTransport();redrawNuageRacks();
+    sync();syncTransport();redrawNuageRacks();refreshChannelViewActionFeedback();
   }
   void selectStrip(int unit,int strip){
     const int target=g_bank+unit*8+strip;
