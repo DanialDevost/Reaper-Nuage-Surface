@@ -19,6 +19,9 @@
 #include <cctype>
 #include <vector>
 #include <map>
+#include <sstream>
+#include <iomanip>
+#include <limits>
 #include "strip_xml.h"
 #include "display_d2d.h"
 #include "reaper_plugin.h"
@@ -1338,7 +1341,22 @@ static Action actions[]={
  {"REANUAGE_TOUCH_ASSIST","Touch Assist",601},
  {"REANUAGE_AUTO_TRIM","Automation Off (Trim/Read)",0},
  {"REANUAGE_TRIM_SWAP_SELECTED","Trim: Swap volume and trim envelopes (selected tracks)",700},
- {"REANUAGE_TRIM_SWAP_ALL","Trim: Swap volume and trim envelopes (all tracks)",701}
+ {"REANUAGE_TRIM_SWAP_ALL","Trim: Swap volume and trim envelopes (all tracks)",701},
+  {"REANUAGE_OP_DELETE_ALL","Delete All Automation in Project",800},
+  {"REANUAGE_OP_DELETE_SELECTED","Delete Automation of Selected Tracks",801},
+  {"REANUAGE_OP_DELETE_RANGE","Delete Automation in Range",802},
+  {"REANUAGE_OP_FILL_GAPS","Fill Gaps on Selected Tracks",803},
+  {"REANUAGE_OP_FILL_GAPS_CURRENT","Fill Gaps with Current Value (Selected Tracks)",804},
+  {"REANUAGE_OP_INITIAL_EVENTS","Create Initial Parameter Events",805},
+  {"REANUAGE_OP_FREEZE_TRIM_ALL","Freeze All Trim Automation in Project",806},
+  {"REANUAGE_OP_FREEZE_TRIM_SELECTED","Freeze Trim Automation of Selected Tracks",807},
+  {"REANUAGE_OP_SNAPSHOT_SAVE","Global Snapshot: Save",808},
+  {"REANUAGE_OP_SNAPSHOT_APPLY","Global Snapshot: Apply",809},
+  {"REANUAGE_OP_SNAPSHOT_REMOVE","Global Snapshot: Remove",810},
+  {"REANUAGE_OP_REDUCE_ALL","Reduce Automation Events",811},
+  {"REANUAGE_OP_REDUCE_SELECTED","Reduce Automation Events of Selected Tracks",812},
+  {"REANUAGE_OP_SPIKES_ALL","Delete Automation Spikes",813},
+  {"REANUAGE_OP_SPIKES_SELECTED","Delete Automation Spikes of Selected Tracks",814}
 };
 static constexpr int count=sizeof(actions)/sizeof(actions[0]);
 static std::string names[count];
@@ -1664,8 +1682,207 @@ static void swapTrim(bool all){
  refreshAutoActions();
 }
 static void close(){if(window){if(docked&&dockRemove)dockRemove(window);docked=false;DestroyWindow(window);window=nullptr;}}
+// Operations are independent registered actions and share the menu's guards.
+static constexpr int opBase=45,opCount=15;
+static int (*opCountAI)(TrackEnvelope*)=nullptr;
+static bool (*opDeleteRange)(TrackEnvelope*,double,double)=nullptr;
+static void (*opSort)(TrackEnvelope*)=nullptr;
+static int (*opGetState)(ReaProject*,const char*,const char*,char*,int)=nullptr;
+static int (*opSetState)(ReaProject*,const char*,const char*,const char*)=nullptr;
+static int opFreezeCmd=0;
+static const char* snapshotSection="ReaNuageAutomation";
+static const char* snapshotKey="GlobalSnapshotV1";
+static constexpr int snapshotLimit=4*1024*1024;
+static std::vector<MediaTrack*> opTracks(ReaProject* project,bool selectedOnly){
+  std::vector<MediaTrack*> out;
+  if(!project||!apiCountTracks||!apiGetTrack||!apiGetVal)return out;
+  // Keep tempo and master/monitoring infrastructure out of these mixer operations.
+  for(int i=0;i<apiCountTracks(project);++i){auto* t=apiGetTrack(project,i);if(t&&(!selectedOnly||apiGetVal(t,"I_SELECTED")>.5))out.push_back(t);}
+  return out;
+}
+static bool opSafe(ReaProject* p){
+  if(!p||!apiPlayState||apiPlayState()!=0||previewSuspended||punchOnPlay)return false;
+  const int mode=currentMode();
+  if(mode!= -1&&mode!=0&&mode!=1&&mode!=5)return false;
+  if(mode==-1&&apiGetAutoMode){for(auto* t:opTracks(p,false))if(apiGetAutoMode(t)>1)return false;}
+  return true;
+}
+static bool opSelected(int op){return op==1||op==3||op==4||op==7||op==12||op==14;}
+static int opRemoveCmd(){return touchAssistLookup?touchAssistLookup("_S&M_REMOVE_ALLENVS"):0;}
+static int opResolveFreeze(){
+  if(opFreezeCmd)return opFreezeCmd;
+  if(!apiTransportSection||!apiTransportEnumAction)return 0;
+  auto* section=apiTransportSection(0);if(!section)return 0;
+  for(int i=0,miss=0;i<50000&&miss<128;++i){
+    const char* n=nullptr;int id=apiTransportEnumAction(section,i,&n);if(id<=0||!n){++miss;continue;}miss=0;
+    if(!strcmp(n,"Track: Apply trim envelope to volume envelope, clear trim envelope")){opFreezeCmd=id;break;}
+  }
+  return opFreezeCmd;
+}
+static bool opHasSnapshot(ReaProject* p){
+  char b[32]{};return p&&opGetState&&opGetState(p,snapshotSection,snapshotKey,b,sizeof(b))>0&&b[0];
+}
+static bool opAvailable(int op){
+  auto* p=currentFillProject();if(op<0||op>=opCount||!opSafe(p))return false;
+  if(op==3||op==4||op==5)return false; // REAPER has no native virgin territories or all-parameter initializer.
+  if(op==9||op==10)return opGetState&&opSetState&&opHasSnapshot(p);
+  if(op==8)return opSetState&&opGetState&&apiTrackString&&apiGetVal&&apiFXGUID&&apiFXNormalized&&apiFXNumParams;
+  if(opTracks(p,opSelected(op)).empty())return false;
+  if(op==0||op==1)return opRemoveCmd()>0&&apiJogCommand&&apiSetTrackSelected;
+  if(op==6||op==7)return opResolveFreeze()>0&&apiJogCommand&&apiSetTrackSelected;
+  if(!envAt||!envCount||!joinPoint||!joinPointCount||!opCountAI||!opDeleteRange||!opSort)return false;
+  if(op==2){double a=0,b=0;if(!timeRange)return false;timeRange(p,false,false,&a,&b,false);return b>a;}
+  return op>=11;
+}
+static std::string opTrackID(MediaTrack* t){char b[128]{};return t&&apiTrackString&&apiTrackString(t,"GUID",b,false)?b:"";}
+static std::string opFXID(MediaTrack* t,int fx){
+  auto* g=apiFXGUID?apiFXGUID(t,fx):nullptr;if(!g)return {};
+  static const char hex[]="0123456789abcdef";std::string out;const auto* bytes=reinterpret_cast<const unsigned char*>(g);
+  for(size_t i=0;i<sizeof(GUID);++i){out+=hex[bytes[i]>>4];out+=hex[bytes[i]&15];}return out;
+}
+static unsigned opParamSignature(MediaTrack* t,int fx,int p){
+  char b[512]{};if(!apiFXName||!apiFXName(t,fx,p,b,sizeof(b)))return 0;
+  unsigned h=2166136261u;for(const unsigned char* a=reinterpret_cast<unsigned char*>(b);*a;++a)h=(h^*a)*16777619u;return h;
+}
+static const char* opTrackProps[]={"D_VOL","D_PAN","D_WIDTH","D_DUALPANL","D_DUALPANR","B_MUTE"};
+static const char* opSendProps[]={"D_VOL","D_PAN","B_MUTE"};
+static std::string opSendID(MediaTrack* t,int i){
+  if(!apiSendValue)return {};
+  // P_DESTTRACK is a pointer transported through GetSetTrackSendInfo,
+  // not GetTrackSendInfo_Value. Resolve through the pointer-return API.
+  using SendInfo=void*(*)(MediaTrack*,int,int,const char*,void*);
+  static auto info=(SendInfo)g_host->GetFunc("GetSetTrackSendInfo");
+  auto* d=info?static_cast<MediaTrack*>(info(t,0,i,"P_DESTTRACK",nullptr)):nullptr;
+  std::string id=opTrackID(d);if(id.empty())return {};
+  for(const char* key:{"I_SRCCHAN","I_DSTCHAN","I_MIDIFLAGS"})id+=":"+std::to_string((int)apiSendValue(t,0,i,key));
+  return id;
+}
+static std::map<std::string,int> opUniqueSends(MediaTrack* t){
+  std::map<std::string,int> ids;if(!apiSendCount||!apiSendValue)return ids;
+  for(int i=0;i<apiSendCount(t,0);++i){auto id=opSendID(t,i);if(id.empty())continue;auto it=ids.find(id);if(it==ids.end())ids[id]=i;else it->second=-1;}return ids;
+}
+static void opSnapshot(ReaProject* p,int op){
+  if(op==10){opSetState(p,snapshotSection,snapshotKey,"");fillStatus="Global snapshot removed";return;}
+  if(op==8){
+    std::ostringstream out;out.imbue(std::locale::classic());out<<std::setprecision(17)<<"RN1 ";
+    int n=0;
+    for(auto* t:opTracks(p,false)){
+      auto id=opTrackID(t);if(id.empty())continue;
+      for(int k=0;k<6;++k){const double v=apiGetVal(t,opTrackProps[k]);if(std::isfinite(v)){out<<"T "<<id<<" "<<k<<" "<<v<<" ";++n;}}
+      for(int fx:stripAllFX(t)){
+        auto f=opFXID(t,fx);if(f.empty())continue;
+        for(int k=0;k<apiFXNumParams(t,fx);++k){const double v=apiFXNormalized(t,fx,k);const unsigned sig=opParamSignature(t,fx,k);if(sig&&std::isfinite(v)&&v>=0.&&v<=1.){out<<"F "<<id<<" "<<f<<" "<<k<<" "<<sig<<" "<<v<<" ";++n;}}
+      }
+      for(auto& pair:opUniqueSends(t))if(pair.second>=0)for(int k=0;k<3;++k){double v=apiSendValue(t,0,pair.second,opSendProps[k]);if(std::isfinite(v)){out<<"S "<<id<<" "<<pair.first<<" "<<k<<" "<<v<<" ";++n;}}
+      if(out.tellp()>snapshotLimit-64){fillStatus="Snapshot too large; existing snapshot preserved";return;}
+    }
+    std::string data=out.str();if(n<=0||data.size()>=snapshotLimit){fillStatus="No snapshot saved";return;}
+    opSetState(p,snapshotSection,snapshotKey,data.c_str());fillStatus="Global snapshot saved: "+std::to_string(n)+" mixer values";return;
+  }
+  if(!apiSetVal||!apiFXSetNormalized){fillStatus="Snapshot restore API unavailable";return;}
+  std::vector<char> buf(snapshotLimit,0);if(opGetState(p,snapshotSection,snapshotKey,buf.data(),(int)buf.size())<=0||buf.back()!=0){fillStatus="Snapshot missing or unreadable";return;}
+  std::istringstream in(buf.data());in.imbue(std::locale::classic());
+  std::string tag;if(!(in>>tag)||tag!="RN1"){fillStatus="Unknown snapshot format";return;}
+  struct Rec{char type;std::string track,other;int k;unsigned sig;double v;};std::vector<Rec> records;
+  // Parse the complete snapshot before touching the project.
+  while(in>>tag){Rec x{};if(tag=="T"){x.type='T';if(!(in>>x.track>>x.k>>x.v)||x.k<0||x.k>=6)break;}
+    else if(tag=="F"){x.type='F';if(!(in>>x.track>>x.other>>x.k>>x.sig>>x.v)||x.k<0||x.v<0.||x.v>1.)break;}
+    else if(tag=="S"){x.type='S';if(!(in>>x.track>>x.other>>x.k>>x.v)||x.k<0||x.k>=3)break;}else break;
+    if(!std::isfinite(x.v))break;records.push_back(std::move(x));tag.clear();
+  }
+  if(!tag.empty()||!in.eof()||records.empty()){fillStatus="Invalid snapshot; no changes applied";return;}
+  std::map<std::string,MediaTrack*> tracks;std::map<MediaTrack*,std::map<std::string,int>> fxIDs,sends;
+  for(auto* t:opTracks(p,false)){tracks[opTrackID(t)]=t;for(int fx:stripAllFX(t)){auto f=opFXID(t,fx);if(!f.empty())fxIDs[t][f]=fx;}sends[t]=opUniqueSends(t);}
+  int n=0,skipped=0;
+  for(const auto& x:records){
+    auto it=tracks.find(x.track);if(it==tracks.end()){++skipped;continue;}auto* t=it->second;bool ok=false;
+    if(x.type=='T')ok=apiSetVal(t,opTrackProps[x.k],x.v);
+    else if(x.type=='F'){auto f=fxIDs[t].find(x.other);if(f!=fxIDs[t].end()&&x.k<apiFXNumParams(t,f->second)&&opParamSignature(t,f->second,x.k)==x.sig)ok=apiFXSetNormalized(t,f->second,x.k,x.v);}
+    else{auto si=sends[t].find(x.other);if(apiSetSendValue&&si!=sends[t].end()&&si->second>=0)ok=apiSetSendValue(t,0,si->second,opSendProps[x.k],x.v);}
+    if(ok)++n;else ++skipped;
+  }
+  fillStatus="Snapshot applied: "+std::to_string(n)+" values; skipped "+std::to_string(skipped);
+}
+static void opNativeSelection(ReaProject* p,int cmd,bool selectedOnly){
+  // Native actions own envelope/automation-item removal and trim baking.
+  // Temporarily select only intended regular tracks, restoring selection.
+  auto tracks=opTracks(p,false);
+  std::vector<std::pair<MediaTrack*,bool>> saved;
+  if(apiGetMasterTrack)if(auto* t=apiGetMasterTrack(p))saved.emplace_back(t,apiGetVal(t,"I_SELECTED")>.5);
+  for(auto* t:tracks)saved.emplace_back(t,apiGetVal(t,"I_SELECTED")>.5);
+  const bool wasBusy=g_surfaceSelectionBusy;g_surfaceSelectionBusy=true;
+  {JogRefreshScope scope;
+    auto* master=apiGetMasterTrack?apiGetMasterTrack(p):nullptr;
+    for(auto& x:saved){bool want=x.first!=master&&(!selectedOnly||x.second);if(want!=x.second)apiSetTrackSelected(x.first,want);}
+    apiJogCommand(cmd,0);
+    for(auto& x:saved)if((apiGetVal(x.first,"I_SELECTED")>.5)!=x.second)apiSetTrackSelected(x.first,x.second);
+  }
+  g_surfaceSelectionBusy=wasBusy;
+}
+struct OpPoint{double t=0,v=0,tension=0;int shape=0;};
+static void opEditPoints(ReaProject* p,int op){
+  double a=0,b=0;if(op==2)timeRange(p,false,false,&a,&b,false);
+  int changed=0,skipped=0;
+  for(auto* t:opTracks(p,opSelected(op)))for(int i=0;i<envCount(t);++i){
+    auto* e=envAt(t,i);if(!e)continue;
+    // Do not edit pooled/looped item contents or underlying points on
+    // an item-bearing envelope without an explicit automation-item policy.
+    if(opCountAI(e)>0){++skipped;continue;}
+    int n=joinPointCount(e);if(n<=0)continue;
+    if(op==2){int before=n;opDeleteRange(e,a,b);opSort(e);changed+=std::max(0,before-joinPointCount(e));continue;}
+    if(n<3)continue;
+    std::vector<OpPoint> points;points.reserve(n);
+    for(int k=0;k<n;++k){OpPoint q;if(!joinPoint(e,k,&q.t,&q.v,&q.shape,&q.tension,nullptr)){points.clear();break;}points.push_back(q);}
+    if((int)points.size()!=n)continue;
+    // Conservative reduction: remove only exactly collinear linear points,
+    // preserving shapes, discrete transitions, endpoints and duplicate times.
+    // Spike cleanup requires a short isolated excursion returning to a flat baseline.
+    std::vector<int> remove;
+    for(int k=1;k<n-1;++k){
+      const auto& x=points[k-1];const auto& y=points[k];const auto& z=points[k+1];
+      if(x.shape!=0||y.shape!=0||!(x.t<y.t&&y.t<z.t))continue;
+      const double scale=std::max({1.,std::abs(x.v),std::abs(y.v),std::abs(z.v)});
+      const double eps=scale*1.e-9;
+      if(op==11||op==12){
+        const double line=x.v+(z.v-x.v)*(y.t-x.t)/(z.t-x.t);
+        if(std::abs(y.v-line)<=eps)remove.push_back(k);
+      }else{
+        if(z.t-x.t<=.100&&std::abs(x.v-z.v)<=eps&&std::abs(y.v-x.v)>scale*.001){
+          if(remove.empty()||k-remove.back()>2)remove.push_back(k);
+        }
+      }
+    }
+    // Delete by a narrow time range bounded by neighboring points; no
+    // selection changes and no effect on unrelated envelopes.
+    for(auto it=remove.rbegin();it!=remove.rend();++it){int k=*it;
+      if(opDeleteRange(e,(points[k-1].t+points[k].t)*.5,(points[k].t+points[k+1].t)*.5))++changed;
+    }
+    opSort(e);
+  }
+  fillStatus=std::to_string(changed)+" automation points removed; "+std::to_string(skipped)+" item-bearing envelopes skipped";
+}
+static void executeOperation(int op){
+  if(op<0||op>=opCount)return;auto* p=currentFillProject();
+  if(!opAvailable(op)){fillStatus="Operation unavailable: stop playback, exit writing/Preview, and check selection or required API.";if(op==3||op==4||op==5)fillStatus="Operation needs explicit virgin-territory / initial-parameter support.";refreshAutoActions();return;}
+  const char* title=actions[opBase+op].label;
+  std::string question=std::string(title)+"?\n\nThis affects regular track automation or mixer values only; master and take automation are excluded.";
+  if(op==2||op>=11)question+="\nEnvelopes containing automation items are skipped.";
+  if(op==8&&opHasSnapshot(p))question+="\nThis overwrites the previous project snapshot.";
+  if(op==9)question+="\nRestores mixer values, not envelope data. Active read automation may reassert its values.";
+  if(op>=13)question+="\nOnly isolated linear excursions returning to the same value within 100 ms are removed.";
+  if(MessageBoxA(window?window:g_host->hwnd_main,question.c_str(),"ReaNuage Automation",MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)!=IDYES)return;
+  if(p!=currentFillProject()||!opAvailable(op))return;
+  finishWheelUndo();const bool undo=apiUndoBegin&&apiUndoEnd;if(undo)apiUndoBegin(p);
+  if(op==0||op==1||op==6||op==7){opNativeSelection(p,op<2?opRemoveCmd():opResolveFreeze(),opSelected(op));fillStatus=std::string(title)+": native action executed";}
+  else if(op>=8&&op<=10)opSnapshot(p,op);
+  else opEditPoints(p,op);
+  if(undo)apiUndoEnd(p,title,-1);
+  if(adjustWindows)adjustWindows(false);if(apiJogUpdateArrange)apiJogUpdateArrange();
+  refreshVisibility();refreshAutoActions();
+}
 static void execute(int i){
  if(i==0)return;
+ if(i>=opBase){executeOperation(i-opBase);return;}
  ensureNativeActions();
  // Use the native global Preview command rather than the undocumented
  // SetGlobalAutomationOverride(6). Do not touch envelopes or latch presets.
@@ -1736,27 +1953,13 @@ static bool controlEnabled(int i);
 static bool controlOn(int i);
 // Shared desktop/MFD Operations menu. Unsupported actions remain disabled.
 static void operationsMenu(HWND owner){
-  const char* names[]={"Delete All Automation in Project","Delete Automation of Selected Tracks","Delete Automation in Range","Fill Gaps on Selected Tracks","Fill Gaps with Current Value (Selected Tracks)","Create Initial Parameter Events","Freeze All Trim Automation in Project","Freeze Trim Automation of Selected Tracks","Global Snapshot: Save","Global Snapshot: Apply","Global Snapshot: Remove","Reduce Automation Events","Reduce Automation Events of Selected Tracks","Delete Automation Spikes","Delete Automation Spikes of Selected Tracks"};
-  int cmd=0;bool selected=false;
-  if(apiGetVal&&apiCountTracks&&apiGetTrack)for(int i=0;i<apiCountTracks(nullptr);++i){
-    auto* t=apiGetTrack(nullptr,i);if(t&&apiGetVal(t,"I_SELECTED")>.5){selected=true;break;}
-  }
-  if(selected&&apiTransportSection&&apiTransportEnumAction&&apiJogCommand&&(!apiPlayState||apiPlayState()==0)){
-    if(auto* sec=apiTransportSection(0))for(int i=0;i<100000;++i){
-      const char* name=nullptr;int id=apiTransportEnumAction(sec,i,&name);if(id<=0)break;
-      if(name&&!strcmp(name,"SWS/S&M: Remove all envelopes for selected tracks")){cmd=id;break;}
-    }
-  }
   HMENU menu=CreatePopupMenu();if(!menu)return;
-  for(int i=0;i<15;++i){
+  for(int i=0;i<opCount;++i){
     if(i==6||i==8||i==11)AppendMenuA(menu,MF_SEPARATOR,0,nullptr);
-    AppendMenuA(menu,MF_STRING|((i==1&&cmd)?0:MF_GRAYED),i+1,names[i]);
+    AppendMenuA(menu,MF_STRING|(opAvailable(i)?0:MF_GRAYED),i+1,actions[opBase+i].label);
   }
   POINT pt{};GetCursorPos(&pt);int choice=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY,pt.x,pt.y,0,owner,nullptr);DestroyMenu(menu);
-  if(choice!=2||!cmd||!apiJogCommand)return;
-  if(MessageBoxA(owner,"Remove all track envelopes and their automation from selected tracks?","ReaNuage Automation",MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)!=IDYES)return;
-  if(apiPlayState&&apiPlayState()!=0)return;
-  apiJogCommand(cmd,0);refreshVisibility();refreshAutoActions();
+  if(choice>0&&choice<=opCount)executeOperation(choice-1);
 }
 static LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM w,LPARAM l){
  switch(msg){
@@ -1769,7 +1972,7 @@ static LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM w,LPARAM l){
  case WM_LBUTTONUP:{RECT r;GetClientRect(h,&r);POINT pt{(short)LOWORD(l),(short)HIWORD(l)};
  RECT operations=logicalRect(5,2,122,20,r.right);
   if(PtInRect(&operations,pt)){operationsMenu(h);InvalidateRect(h,nullptr,FALSE);return 0;}
-  for(int i=1;i<count;++i){RECT b=buttonRect(i,r.right);if(PtInRect(&b,pt)){if(controlEnabled(i))execute(i);return 0;}}
+  for(int i=1;i<opBase;++i){RECT b=buttonRect(i,r.right);if(PtInRect(&b,pt)){if(controlEnabled(i))execute(i);return 0;}}
  for(int j=0;j<8&&j+presetScroll<(int)occupiedPresets.size();++j){RECT b=logicalRect(304,91+j*23,192,21,r.right);if(PtInRect(&b,pt)){selectedPreset=occupiedPresets[j+presetScroll];InvalidateRect(h,nullptr,FALSE);return 0;}}
  RECT load=logicalRect(304,275,95,21,r.right),del=logicalRect(401,275,95,21,r.right);
  if(selectedPreset>=0&&apiJogCommand){
@@ -1838,6 +2041,7 @@ static bool command(int cmd){for(int i=0;i<count;++i)if(actions[i].registered&&a
 static int state(int cmd){for(int i=0;i<count;++i)if(actions[i].registered&&actions[i].cmd==cmd)return i==0?(window!=nullptr):i>=43?-1:i==42?(getMode&&getMode()==0):i==41?touchAssistState():i>=36?(i==36?(int)previewSuspended:i==38?(int)punchOnPlay:-1):i>=12?(int)hidden[(i-12)/8][(i-12)%8]:i>=8?-1:(currentMode()==actions[i].mode);return -1;}
 static void init(){touchAssistLookup=(decltype(touchAssistLookup))g_host->GetFunc("NamedCommandLookup");getMode=(decltype(getMode))g_host->GetFunc("GetGlobalAutomationOverride");setMode=(decltype(setMode))g_host->GetFunc("SetGlobalAutomationOverride");dockAdd=(decltype(dockAdd))g_host->GetFunc("DockWindowAdd");dockRemove=(decltype(dockRemove))g_host->GetFunc("DockWindowRemove");if(!getMode||!setMode)return;
  joinPointCount=(decltype(joinPointCount))g_host->GetFunc("CountEnvelopePoints");joinPoint=(decltype(joinPoint))g_host->GetFunc("GetEnvelopePoint");timeRange=(decltype(timeRange))g_host->GetFunc("GetSet_LoopTimeRange2");envUIState=(decltype(envUIState))g_host->GetFunc("GetEnvelopeUIState");envCount=(decltype(envCount))g_host->GetFunc("CountTrackEnvelopes");envAt=(decltype(envAt))g_host->GetFunc("GetTrackEnvelope");fxEnv=(decltype(fxEnv))g_host->GetFunc("GetFXEnvelope");builtinEnv=(decltype(builtinEnv))g_host->GetFunc("GetTrackEnvelopeByChunkName");envInfo=(decltype(envInfo))g_host->GetFunc("GetEnvelopeInfo_Value");envString=(decltype(envString))g_host->GetFunc("GetSetEnvelopeInfo_String");adjustWindows=(decltype(adjustWindows))g_host->GetFunc("TrackList_AdjustWindows");resolveFill();
+ opCountAI=(decltype(opCountAI))g_host->GetFunc("CountAutomationItems");opDeleteRange=(decltype(opDeleteRange))g_host->GetFunc("DeleteEnvelopePointRange");opSort=(decltype(opSort))g_host->GetFunc("Envelope_SortPoints");opGetState=(decltype(opGetState))g_host->GetFunc("GetProjExtState");opSetState=(decltype(opSetState))g_host->GetFunc("SetProjExtState");
  for(int i=0;i<count;++i){auto& a=actions[i];names[i]=std::string("ReaNuage: ")+(i>=36?"":i>=28?"Show/Hide ":i>=20?"Suspend Read ":i>=12?"Suspend Write ":i>=8?"Fill ":"")+a.label;a.cmd=g_host->Register("command_id",(void*)a.id);if(a.cmd){a.accel.accel.cmd=(WORD)a.cmd;a.accel.desc=names[i].c_str();a.registered=g_host->Register("gaccel",&a.accel)!=0;}}
 }
 static void refreshShared(){
@@ -1849,6 +2053,7 @@ static void refreshShared(){
  ensureNativeActions();
 }
 static bool controlEnabled(int i){
+ if(i>=opBase)return opAvailable(i-opBase);
  const int mode=currentMode();
  if(i==5)return globalPreviewCmd&&apiJogCommand;
  if(i>=1&&i<=7)return setMode!=nullptr;
@@ -1867,6 +2072,7 @@ static bool controlEnabled(int i){
  }
 }
 static bool controlOn(int i){
+ if(i>=opBase)return false;
  const int mode=currentMode();
  if(i==5)return mode==6||previewSuspended;
  if(i>=1&&i<=7)return mode==actions[i].mode;
