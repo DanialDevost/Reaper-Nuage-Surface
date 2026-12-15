@@ -10420,7 +10420,7 @@ class ILP2Surface final:public IReaperControlSurface{
       const bool cr=CRLevels::ready();
       const bool states[]={CRLevels::dimOn(),CRLevels::muted(0),CRSources::selected(0)==1,CRLevels::referenceOn(),CRLevels::muted(1),CRLevels::allMuted()};
       for(int i=0;i<6;++i)deckLight(5,i,cr&&states[i]);
-      deckLight(5,6,false);deckLight(5,7,cr&&deckDownmix);deckLight(5,8,false);
+      deckLight(5,6,cr&&CRSpeakers::mask()!=0);deckLight(5,7,cr&&deckDownmix);deckLight(5,8,false);
       deckLight(5,20,cr&&CRLevels::muted(0));deckLight(5,21,cr&&CRLevels::muted(1));deckLight(5,22,cr&&deckDownmix);
       deckEditSync();return;
     }
@@ -10441,7 +10441,7 @@ class ILP2Surface final:public IReaperControlSurface{
       if(ch!=5)return;
       int delta=(v&64)?-(v&63):(v&63);
       if(!delta)return;
-      if(CRNative::present()){if(!CRLevels::ready())return;if(n==20||n==21)CRLevels::stepVolume(n-20,delta);else if(n==22&&deckDownmix)CRLevels::stepFold(delta);redrawNuageRacks();return;}
+      if(CRNative::present()){if(!CRLevels::ready())return;if(n==20||n==21)CRLevels::stepVolume(n-20,delta);else if(n==22){if(deckDownmix)CRLevels::stepFold(delta);else CRMonitors::step(delta);}redrawNuageRacks();return;}
       if(!CRRemote::ready())return;
       if(n==20||n==21){const char* p=CRRemote::levels[n-20];CRRemote::set(p,CRRemote::value(p)+std::clamp(delta,-8,8)/80.);}
       else if(n==22){
@@ -10473,6 +10473,7 @@ class ILP2Surface final:public IReaperControlSurface{
         else if(n==2)CRSources::chooseDestination(0,CRSources::selected(0)==1?0:1);
         else if(n==3){if(isAltHeld())CRLevels::configureReference();else CRLevels::toggleReference();}
         else if(n==4||n==21)CRLevels::toggleMute(1);else if(n==5)CRLevels::muteAll();
+        else if(n==6)CRSpeakers::clear();
         else if(n==7||n==22)deckDownmix=!deckDownmix;
         redrawNuageRacks();
       }
