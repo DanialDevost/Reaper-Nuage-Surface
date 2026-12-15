@@ -6265,7 +6265,7 @@ static void paintFocusSettingsControls(HDC dc,MediaTrack* tr,int panel,int strip
   const int swH=switchRows?std::clamp(available/std::max(1,layout.rows*3+switchRows),8,fs+4):0;
   const int knobSpace=std::max(0,available-switchRows*swH);
   auto hit=[&](const StripXML::Parameter& p,int index,bool toggle,int bx,int by,int bw,int bh){
-    if(index>=0&&bw>0&&bh>0)g_stripHits[panel].push_back({{bx,by,bx+bw,by+bh},tr,fx,m,strip,index,p.id,toggle,true});
+    if(panel>=0&&panel<2&&index>=0&&bw>0&&bh>0)g_stripHits[panel].push_back({{bx,by,bx+bw,by+bh},tr,fx,m,strip,index,p.id,toggle,true});
   };
   int by=top;
   for(int row=1;row<=layout.rows;++row){
@@ -6304,12 +6304,12 @@ static void paintFocusSettingsControls(HDC dc,MediaTrack* tr,int panel,int strip
   }
 }
 static void paintStripBody(HDC dc,MediaTrack* tr,int panel,int strip,int m,int x,int y,int w,int h,COLORREF base,COLORREF ink,bool focus,bool alt){
-  if(w<20||h<20||panel<0||panel>=2)return;
+  if(w<20||h<20||panel< -1||panel>=2)return;
   const int fx=stripModuleFX(tr,m);if(!stripAvailable(tr,fx,m))return;
   const COLORREF fg=mixColor(ink,contrastInk(base),.65),well=shade(base,-25);
   int top=y+2;
   const auto* settings=focus?stripModel(tr,m):nullptr;
-  if(focus){
+  if(focus&&panel>=0){
     int gh=std::max(12,h/4);
     if(settings){
       int sr=0;for(int row=1;row<=settings->settings.rows;++row)sr+=focusSettingsSwitchRows(settings->settings,row);
@@ -6323,7 +6323,7 @@ static void paintStripBody(HDC dc,MediaTrack* tr,int panel,int strip,int m,int x
     const COLORREF grBg=themeColor("vu_gr_bgcol",well),grInk=themeColor("vu_gr_fgcol",rgb(208,45,49));
     consoleSlot(dc,x+2,top,w-4,mh+2,grBg,shade(base,-10));
     LiveGR bar{tr,m,x+3,top+1,w-6,mh,false,0,0,0,0,10,grBg,grInk,0,0};
-    paintLiveGR(dc,bar);g_liveGR[panel].push_back(bar);top+=mh+5;
+    paintLiveGR(dc,bar);if(panel>=0)g_liveGR[panel].push_back(bar);else g_masterLiveGR.push_back(bar);top+=mh+5;
   }
   if(settings){
     paintFocusSettingsControls(dc,tr,panel,strip,m,fx,*settings,x,top,w,y+h-2,base,fg);
@@ -6348,7 +6348,7 @@ static void paintStripBody(HDC dc,MediaTrack* tr,int panel,int strip,int m,int x
   const int rows=focus?((int)knobs.size()+1)/2:2;
   const int rowH=rows?std::max(1,(swTop-top)/rows):0;
   auto hit=[&](const StripVisualControl& c,int bx,int by,int bw,int bh){
-    if(c.param>=0&&c.read.value!="--"&&bw>0&&bh>0)g_stripHits[panel].push_back({{bx,by,bx+bw,by+bh},tr,fx,m,strip,c.param,c.id,c.toggle,focus});
+    if(panel>=0&&panel<2&&c.param>=0&&c.read.value!="--"&&bw>0&&bh>0)g_stripHits[panel].push_back({{bx,by,bx+bw,by+bh},tr,fx,m,strip,c.param,c.id,c.toggle,focus});
   };
   for(int i=0;i<(int)knobs.size();++i){
     const auto& c=knobs[i];const int bx=x+(i%2)*w/2,by=top+(i/2)*rowH,bw=w/2;
@@ -8568,6 +8568,7 @@ static void graphSignature(std::string& sig){
  if(!routeValid(tr)||!apiFXNormalized)return;
  const int fx=sub==5?surroundPanFX(tr):sub==1?channelEQFX(tr):stripModuleFX(tr,std::clamp(processingPage,0,4));
  sig+=":"+std::to_string(fx);
+ if(sub==2){for(int m:stripOrder(tr)){sig+=":"+std::to_string(m);if(m==5)continue;const int f=stripModuleFX(tr,m);sig+=":"+std::to_string(f)+":"+stripTitle(tr,m)+":"+std::to_string(stripOn(tr,f,m));if(f>=0&&apiFXNumParams)for(int p=0;p<apiFXNumParams(tr,f);++p)sig+=":"+std::to_string(apiFXNormalized(tr,f,p));}return;}
  if(fx<0){
    if(sub==5){const auto p=nativePanState(tr);sig+=":"+std::to_string(p.mode)+":"+std::to_string(p.first)+":"+std::to_string(p.second);}
    return;
@@ -8717,18 +8718,18 @@ static void masterFastMeters(){
     GetUpdateRect(window,nullptr,FALSE)||page!=meterPage||sub!=meterSub||processingPage!=meterModule||
     (!g_routeNotice.empty()&&(LONG)(g_routeNoticeUntil-GetTickCount())>0))return;
   auto* tr=page==0&&sub==0&&apiGetMasterTrack?apiGetMasterTrack(nullptr):selected();
-  if(!routeValid(tr)||tr!=masterMeterTrack)return;
+  if(!routeValid(tr)||(tr!=masterMeterTrack&&g_masterLiveGR.empty()))return;
   GPUPaintScope scope(2);PerfScope perf(PerfLive);++g_meterPerf.meterTicks[2];bool dirty=false;
   const auto& r=masterMeterRect;
-  dirty|=paintMeterBars(buffer,window,tr,r.left,r.top,r.right-r.left,r.bottom-r.top,rgb(12,16,19),masterMeterPixels,false,true,masterMeterInk,std::max(6,MulDiv(9,bh,480)));
+  if(tr==masterMeterTrack)dirty|=paintMeterBars(buffer,window,tr,r.left,r.top,r.right-r.left,r.bottom-r.top,rgb(12,16,19),masterMeterPixels,false,true,masterMeterInk,std::max(6,MulDiv(9,bh,480)));
   if(!g_masterLiveGR.empty()){
     const int saved=SaveDC(buffer);if(saved){
       SetMapMode(buffer,MM_ANISOTROPIC);SetWindowExtEx(buffer,800,480,nullptr);SetViewportExtEx(buffer,bw,bh,nullptr);
       for(auto& m:g_masterLiveGR){
-        if(m.tr!=tr||m.module!=processingPage)continue;
+        if(m.tr!=tr)continue;
         const int old=m.lastPixels,oldText=m.lastText;
         if(!paintLiveGR(buffer,m))continue;
-        if(old!=m.lastPixels)masterDirty(m.x,m.y+std::max(0,std::min(old,m.lastPixels)),m.w,std::abs(old-m.lastPixels));
+        if(old!=m.lastPixels)masterDirty(m.x,m.y,m.w,m.h);
         if(oldText!=m.lastText&&m.vertical)masterDirty(m.tx,m.ty,m.tw,m.th);
         dirty=true;
       }
@@ -8759,7 +8760,18 @@ static void paintGraphs(HDC dc){
   // Reuse the existing transfer curve and actual plug-in GR reader.
   // panel=-1 prevents the Master from touching either QCon meter list.
   const int mod=std::clamp(processingPage,0,4);
-  paintFocusStrip(dc,tr,-1,mod,12,113,673,280,base,ink,true);
+  const auto order=stripOrder(tr);int j=0;
+  for(int m:order){
+    if(m==5)continue;
+    const int x=8+j*157,w=155; ++j;
+    const int fx=stripModuleFX(tr,m);const bool on=stripOn(tr,fx,m);
+    const COLORREF accent=rackStripColor(m),face=shade(base,3);
+    rect(dc,x,111,w,282,face);consoleSlot(dc,x+2,113,w-4,23,on?accent:shade(base,-7),shade(base,-25),4);
+    label(dc,stripTitle(tr,m),x+4,113,w-8,23,11,ink,true,true);
+    paintStripBody(dc,tr,-1,-1,m,x+4,139,w-8,250,face,ink,true,false);
+    if(m==mod)consoleOutline(dc,x,111,w,282,mixColor(base,ink,.55),5);
+  }
+  return;
  }else{
   const int fx=surroundPanFX(tr);
   if(fx<0){
