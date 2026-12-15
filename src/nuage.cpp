@@ -855,13 +855,14 @@ static void discover(bool force=false){
  if(roots.empty()){report=protectedCount?"Control Room root missing; tagged tracks remain protected.":"No Control Room template found in this project.";}
  else{
    if(roots.size()!=1)issues.push_back("Multiple Control Room roots: "+std::to_string(roots.size()));
-   for(const auto& x:specs){int n=counts[x.role];if(n==0)issues.push_back(std::string("Missing role: ")+x.role);else if(n>1)issues.push_back(std::string("Duplicate role: ")+x.role);}
+   int recognized=0;
+   for(const auto& x:specs){auto found=counts.find(x.role);int n=found==counts.end()?0:found->second;if(n>0)++recognized;if(n==0)issues.push_back(std::string("Missing role: ")+x.role);else if(n>1)issues.push_back(std::string("Duplicate role: ")+x.role);}
    int tagged=0,failed=0;
    // Only tag a fully unambiguous template. Existing tags are never replaced.
    if(issues.empty()&&roots.size()==1){
      for(auto& x:proposed)if(readRole(x.first).empty()){std::string v=x.second;if(apiTrackString(x.first,roleKey,v.data(),true)&&readRole(x.first)==x.second)++tagged;else ++failed;}
    }
-   report="Control Room: "+std::to_string(protectedCount)+" protected tracks; "+std::to_string(counts.size())+"/"+std::to_string(roleCount)+" roles recognized.";
+   report="Control Room: "+std::to_string(protectedCount)+" protected tracks; "+std::to_string(recognized)+"/"+std::to_string(roleCount)+" roles recognized.";
    if(tagged)report+="\nNew persistent roles: "+std::to_string(tagged);
    if(failed)issues.push_back("Role writes failed: "+std::to_string(failed));
    if(issues.empty())report+="\nValidation passed. Audio and envelope settings unchanged.";
@@ -872,6 +873,26 @@ static void discover(bool force=false){
 static void showStatus(){discover(true);MessageBoxA(g_host?g_host->hwnd_main:nullptr,report.c_str(),"ReaNuage Native Control Room",MB_OK|MB_ICONINFORMATION);}
 }
 static bool isControlRoomTrack(MediaTrack* t){return CRNative::protectedTrack(t);}
+static bool g_surfaceSelectionBusy=false;
+// Native surface callbacks can propagate to selected tracks independently
+// of our Q-Link targets. Temporarily isolate selected CR tracks only during
+// these callbacks, then restore their selection without banking the surface.
+struct CRSelectionGuard {
+ std::vector<MediaTrack*> saved;ReaProject* project=nullptr;bool busy=false;
+ explicit CRSelectionGuard(MediaTrack* source){
+   if(!source||!apiGetVal||apiGetVal(source,"I_SELECTED")<.5||!apiSetTrackSelected||!apiGetSelectedTrack)return;
+   project=wheelProject();if(!project)return;
+   for(int i=0;;++i){auto* t=apiGetSelectedTrack(project,i);if(!t)break;if(isControlRoomTrack(t))saved.push_back(t);}
+   if(saved.empty())return;
+   busy=g_surfaceSelectionBusy;g_surfaceSelectionBusy=true;
+   for(auto* t:saved)apiSetTrackSelected(t,false);
+ }
+ ~CRSelectionGuard(){
+   if(saved.empty())return;
+   if(wheelProject()==project&&apiValidatePtr2)for(auto* t:saved)if(apiValidatePtr2(project,t,"MediaTrack*"))apiSetTrackSelected(t,true);
+   g_surfaceSelectionBusy=busy;
+ }
+};
 // One seek latch for the Master and all three MCU inputs. Use the same
 // native seek step as before, repeated on the main surface thread.
 static int g_seekDirection=0,g_seekPlayState=0;
@@ -1323,6 +1344,7 @@ static void qMixer(MediaTrack* t,const char* prop,double value,int kind){
  if(!t||isControlRoomTrack(t)||!apiGetVal)return;
  const double old=apiGetVal(t,prop);
  const auto targets=qTargets(t,prop);
+ CRSelectionGuard guard(t);
  if(kind==0&&apiVolumeChange)apiVolumeChange(t,value,false);
  else if(kind==1&&apiPanChange)apiPanChange(t,value,false);
  else if(kind==2&&apiMuteChange)apiMuteChange(t,(int)value);
@@ -1432,7 +1454,7 @@ static gaccel_register_t g_eqInstallAccel{};
 static bool g_eqInstallRegistered=false;
 static const char* (*apiResourcePath)()=nullptr;
 static int surroundPanFX(MediaTrack* tr);
-static bool g_surfaceSelectionBusy=false;
+
 static COLORREF themeColor(const char* key,COLORREF fallback);
 static COLORREF mixColor(COLORREF a,COLORREF b,double t);
 static COLORREF contrastInk(COLORREF c);
