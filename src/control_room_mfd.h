@@ -199,7 +199,7 @@ static void crNativeSourceModel(){
   else bottom(0,"MIX",linked?(CRSources::sum()?"SUM":"Exclusive"):"--");
   bottom(1,"External",linked&&CRSources::activeCount(true)>1?"Select one source":"Exclusive");
  }else if(page==3){
-  add(8,40,400,31,"Native Control Room");add(440,40,115,31,"MAIN","",200,sub==0);add(559,40,115,31,"SPEAKERS","",201,sub==1);add(678,40,115,31,"INSERT","",202,sub==2);
+  add(8,40,400,31,"Native Control Room");add(440,40,115,31,"MAIN","",200,sub==0);add(559,40,115,31,"SPEAKERS","",201,sub==1);add(678,40,115,31,"CLICK","",202,sub==2);
   if(sub==0){
     add(8,79,192,31,"PHONES");add(204,79,386,31,"CONTROL ROOM");add(594,79,198,31,"MONITOR");
     add(12,118,184,30,linked?CRSources::selectedName(1):"--");dest(1,12,152,184,37,2);
@@ -243,7 +243,7 @@ static void crNativeSourceModel(){
     key(8,358,375,30,solos?"CLEAR SOLO":"ALL CHANNELS",42,solos!=0,sm.valid());
     bottom(0,"Folddown",linked?CRLevels::foldName():"--");bottom(1,"Monitor",linked?CRMonitors::selectedName():"--");
     bottom(5,"Speaker solo",sm.valid()?(solos?"Active":"All channels"):"Unavailable");
-  }else add(8,83,784,100,"Native monitoring FX","Manage Main inserts in REAPER");
+  }else if(sub==2)clickModel();
  }else if(page==7){
   add(8,40,784,31,"Studio Outputs");
   for(int i=0;i<4;++i){
@@ -266,7 +266,7 @@ static void crNativeSourceModel(){
   bottom(0,"Microphone",mic?"OPEN":"Muted");
   bottom(1,"Talkback",CRTalk::held()?"Active":r.valid?"Momentary":"Unavailable");
  }
- if(page!=7)bottom(7,"Control Room",linked?"Native":"Validate native tracks");
+ if(page!=7&&!(page==3&&sub==2))bottom(7,"Control Room",linked?"Native":"Validate native tracks");
 }
 static void crModel(){
  if(CRNative::present()){crNativeSourceModel();return;}
