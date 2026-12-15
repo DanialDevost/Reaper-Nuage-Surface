@@ -9474,7 +9474,7 @@ static void paint(HDC dc,int w,int h){
 static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
  switch(msg){
  case WM_ERASEBKGND:return 1;
- case WM_TIMER:if(g_perfDisplay&&IsWindowVisible(hwnd)&&!IsIconic(hwnd)){
+ case WM_TIMER:serviceCRTalk(hwnd);if(g_perfDisplay&&IsWindowVisible(hwnd)&&!IsIconic(hwnd)){
    const DWORD now=GetTickCount();if(!lastModelRefresh||now-lastModelRefresh>=100){lastModelRefresh=now;refreshRackPalette();refresh();}
    masterFastMeters();
  }return 0;
@@ -9537,7 +9537,7 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
   if(beginPanJoystick(x,y)){pressedAction=0;SetCapture(hwnd);refresh(true);return 0;}
   pressedAction=0;pressedTrack=focusGuid(selected());pressedGridGUID.clear();
   for(auto it=cells.rbegin();it!=cells.rend();++it)if(it->action&&x>=it->x&&x<it->x+it->w&&y>=it->y&&y<it->y+it->h){pressedAction=it->action;break;}
-  if(pressedAction==CRBase+45){if(CRRemote::ready()){CRRemote::set("CR Talkback",1.);crTalkHeld=true;SetCapture(hwnd);refresh(true);}return 0;}
+  if(pressedAction==CRBase+45){SetCapture(hwnd);if(GetCapture()==hwnd&&startCRTalk())refresh(true);else{pressedAction=0;if(GetCapture()==hwnd)ReleaseCapture();refresh(true);}return 0;}
    if(page==1&&gridAction(pressedAction))pressedGridGUID=gridGUIDs[pressedAction-300];
   if(pressedAction==90){pressedAction=0;if(IsZoomed(hwnd))ShowWindow(hwnd,SW_RESTORE);GetCursorPos(&moveOrigin);GetWindowRect(hwnd,&moveBounds);moving=true;SetCapture(hwnd);return 0;}
   auto it=bindings.find(pressedAction);
@@ -9580,9 +9580,9 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
   if(IsZoomed(hwnd))ShowWindow(hwnd,SW_RESTORE);GetCursorPos(&moveOrigin);GetWindowRect(hwnd,&moveBounds);moving=true;SetCapture(hwnd);return 0;}
  case WM_RBUTTONUP:if(moving){moving=false;if(GetCapture()==hwnd)ReleaseCapture();save();}return 0;
  case WM_RBUTTONDBLCLK:case WM_NCRBUTTONDBLCLK:moving=false;if(GetCapture()==hwnd)ReleaseCapture();ShowWindow(hwnd,IsZoomed(hwnd)?SW_RESTORE:SW_MAXIMIZE);save();return 0;
- case WM_CAPTURECHANGED:endPanJoystick();releaseCRTalk();moving=editing=false;pressedAction=dragAction=0;return 0;
+ case WM_CANCELMODE:case WM_CAPTURECHANGED:endPanJoystick();releaseCRTalk();moving=editing=false;pressedAction=dragAction=0;return 0;
  case WM_CLOSE:endPanJoystick();releaseCRTalk();save();ShowWindow(hwnd,SW_MINIMIZE);return 0;
- case WM_DESTROY:KillTimer(hwnd,1);freeBuffer();return 0;
+ case WM_DESTROY:releaseCRTalk();CRTalk::release();KillTimer(hwnd,1);freeBuffer();return 0;
  }return DefWindowProc(hwnd,msg,wp,lp);
 }
 static void open(){
@@ -9602,7 +9602,7 @@ static void open(){
  ShowWindow(window,GetPrivateProfileIntA("Master","Maximized",0,ini.c_str())?SW_SHOWMAXIMIZED:SW_SHOWNORMAL);
  lastModelRefresh=0;refresh(true);SetTimer(window,1,16,nullptr);
 }
-static void close(){endPanJoystick();SoftKeys::close();releaseCRTalk();closePicker();if(window){save();DestroyWindow(window);window=nullptr;}cells.clear();bindings.clear();fingerprint.clear();moving=editing=false;pressedAction=0;}
+static void close(){endPanJoystick();SoftKeys::close();releaseCRTalk();CRTalk::release();closePicker();if(window){save();DestroyWindow(window);window=nullptr;}cells.clear();bindings.clear();fingerprint.clear();moving=editing=false;pressedAction=0;}
 }
 
 // REAPER's accelerator callback is called before its normal keyboard
