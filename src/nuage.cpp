@@ -472,6 +472,7 @@ using TrackFX_GetCount_t = int (*)(MediaTrack*);
 using TrackFX_GetNumParams_t = int (*)(MediaTrack*, int);
 using TrackFX_GetFXName_t = bool (*)(MediaTrack*,int,char*,int);
 using SetTrackSelected_t = void (*)(MediaTrack*,bool);
+using SetOnlyTrackSelected_t = void (*)(MediaTrack*);
 using TrackFX_GetParamName_t = bool (*)(MediaTrack*, int, int, char*, int);
 using TrackFX_GetParamNormalized_t = double (*)(MediaTrack*, int, int);
 using TrackFX_GetFormattedParamValue_t = bool (*)(MediaTrack*, int, int, char*, int);
@@ -509,6 +510,7 @@ static GetParentTrack_t apiGetParentTrack{};
 static GetTrackStateChunk_t apiGetTrackStateChunk{};
 static GetTrackUIPeak_t apiGetTrackUIPeak{};
 static GetMediaTrackInfo_Value_t apiGetVal{};
+static SetOnlyTrackSelected_t apiSetOnlySelected{};
 static bool (*apiTrackUIVolPan)(MediaTrack*,double*,double*)=nullptr;
 static bool (*apiTrackUIPan)(MediaTrack*,double*,double*,int*)=nullptr;
 static double (*apiSetTrackUIPan)(MediaTrack*,double,bool,bool,int)=nullptr;
@@ -641,7 +643,6 @@ using DB2SLIDER_t = double (*)(double);
 using SLIDER2DB_t = double (*)(double);
 using DB2VAL_t = double (*)(double);
 using VAL2DB_t = double (*)(double);
-using SetOnlyTrackSelected_t = void (*)(MediaTrack*);
 using CSurf_OnPanChange_t = double (*)(MediaTrack*,double,bool);
 using SetMediaTrackInfo_Value_t = bool (*)(MediaTrack*,const char*,double);
 using TrackFX_SetParamNormalized_t = bool (*)(MediaTrack*,int,int,double);
@@ -1190,24 +1191,51 @@ static bool wheelItemMode(WheelMode m){
   return m==WheelMode::Move||m==WheelMode::Volume||m==WheelMode::FadeIn||m==WheelMode::FadeOut||m==WheelMode::TrimHead||m==WheelMode::TrimTail;
 }
 // Vertical navigation follows the arrangement, not the mixer bank.
-static std::vector<MediaTrack*> wheelVisibleTracks(ReaProject* p){
+static bool wheelInsideCollapsedFolder(MediaTrack* tr){
+  if(!tr||!apiGetParentTrack||!apiGetVal)return false;
+  for(auto* parent=apiGetParentTrack(tr);parent;parent=apiGetParentTrack(parent))
+    if(apiGetVal(parent,"I_FOLDERCOMPACT")>0.5)return true;
+  return false;
+}
+static std::vector<MediaTrack*> wheelVisibleTracks(ReaProject* p,bool excludeCollapsed=false){
   std::vector<MediaTrack*> out;
   if(!p||!apiCountTracks||!apiGetTrack||!apiGetVal)return out;
   for(int i=0,n=apiCountTracks(p);i<n;++i){
     auto* tr=apiGetTrack(p,i);
-    if(tr&&apiGetVal(tr,"B_SHOWINTCP")>0.5&&apiGetVal(tr,"I_TCPH")>0.0)out.push_back(tr);
+    if(tr&&apiGetVal(tr,"B_SHOWINTCP")>0.5&&apiGetVal(tr,"I_TCPH")>0.0&&
+       (!excludeCollapsed||!wheelInsideCollapsedFolder(tr)))out.push_back(tr);
   }
   return out;
 }
+static MediaTrack* wheelSelectVerticalTarget(ReaProject* p,int steps){
+  if(!p||!steps||!apiCountTracks||!apiGetTrack||!apiGetVal)return nullptr;
+  const auto tracks=wheelVisibleTracks(p,true);
+  if(tracks.empty())return nullptr;
+  // Start at the appropriate edge of the current native selection, even if
+  // that track was hidden or its parent folder was collapsed after selection.
+  const int n=apiCountTracks(p),dir=steps>0?1:-1;
+  int anchor=dir>0?0:n+1;
+  for(int i=0;i<n;++i)if(auto* tr=apiGetTrack(p,i))
+    if(apiGetVal(tr,"I_SELECTED")>.5)anchor=dir>0?std::max(anchor,i+1):std::min(anchor,i+1);
+  int next=dir>0?(int)tracks.size():-1;
+  if(dir>0){
+    for(int i=0;i<(int)tracks.size();++i)if(apiGetVal(tracks[i],"IP_TRACKNUMBER")>anchor){next=i;break;}
+  }else{
+    for(int i=(int)tracks.size()-1;i>=0;--i)if(apiGetVal(tracks[i],"IP_TRACKNUMBER")<anchor){next=i;break;}
+  }
+  // Clamp at the visible boundaries; never land on an invisible child.
+  const int index=std::clamp(next+steps-dir,0,(int)tracks.size()-1);
+  return tracks[index];
+}
 static void wheelSelectVertical(int steps){
   auto* p=wheelProject();
-  if(!p||!steps||!stoppedForJog()||!apiJogCommand)return;
-  // Native next/previous track actions scroll the TCP to the selection.
-  // They do not move the edit cursor.
+  if(!p||!steps||!stoppedForJog()||!apiSetOnlySelected)return;
+  auto* target=wheelSelectVerticalTarget(p,steps);
+  if(!target)return;
   resetWheelSelectHits();
   {
     JogRefreshScope refresh;
-    for(int i=0;i<std::abs(steps);++i)apiJogCommand(steps>0?40285:40286,0);
+    apiSetOnlySelected(target);
     if(g_wheelRangeTool&&g_wheelRangeActive&&g_rangeProject==p&&apiTrackString&&apiValidatePtr2&&wheelTrackInfo){
       // Reassign the live razor rectangle to the newly selected ordinary
       // tracks, restoring any preexisting areas on tracks we leave.
@@ -1220,7 +1248,7 @@ static void wheelSelectVertical(int steps){
           it=g_rangeTracks.erase(it);
         }else ++it;
       }
-      for(auto* tr:wheelVisibleTracks(p)){
+      for(auto* tr:wheelVisibleTracks(p,true)){
         if(apiGetVal(tr,"I_SELECTED")<0.5||apiGetVal(tr,"I_FREEMODE")!=0)continue;
         if(std::any_of(g_rangeTracks.begin(),g_rangeTracks.end(),[&](const auto& e){return e.track==tr;}))continue;
         char guid[128]{};
@@ -1231,6 +1259,8 @@ static void wheelSelectVertical(int steps){
       if(apiJogCursor)updateWheelRange(apiJogCursor(p));
     }else if(!g_wheelRangeTool)selectWheelObjects();
   }
+  // Scroll the TCP to the selected track without moving the edit cursor.
+  if(apiJogCommand)apiJogCommand(40913,0);
   if(apiJogUpdateArrange)apiJogUpdateArrange();
 }
 static void wheelMoveVertical(ReaProject* p,const std::vector<MediaItem*>& items,int steps){
@@ -1335,7 +1365,6 @@ static DB2SLIDER_t apiDB2Slider{};
 static SLIDER2DB_t apiSlider2DB{};
 static DB2VAL_t apiDB2Val{};
 static VAL2DB_t apiVal2DB{};
-static SetOnlyTrackSelected_t apiSetOnlySelected{};
 
 
 // Q-Link is session-only and only follows explicit surface edits, never polling automation.
