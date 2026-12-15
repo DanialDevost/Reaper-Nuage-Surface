@@ -756,6 +756,122 @@ static const char* wheelEditName(WheelMode m){
     case WheelMode::Split:return "ReaNuage: Split items";default:return "ReaNuage: Wheel edit";}
 }
 static ReaProject* wheelProject(){return apiWheelProject?apiWheelProject(-1,nullptr,0):nullptr;}
+// Phase 1: native Control Room discovery only. Never change signal routing,
+// levels, mutes, FX, envelopes or native track visibility during discovery.
+namespace CRNative {
+static constexpr const char* roleKey="P_EXT:ReaNuage_CR_Role";
+struct RoleSpec{const char* name;const char* role;const char* parent;};
+static const RoleSpec specs[]={
+  {"Control Room","ROOT",""},
+  {"Sources","SOURCES","ROOT"},
+  {"Mix Sources","MIX_SOURCES","SOURCES"},
+  {"Mix Source 01","MIX_SOURCE_1","MIX_SOURCES"},
+  {"Mix Source 02","MIX_SOURCE_2","MIX_SOURCES"},
+  {"Mix Source 03","MIX_SOURCE_3","MIX_SOURCES"},
+  {"Mix Source 04","MIX_SOURCE_4","MIX_SOURCES"},
+  {"Mix Source 05","MIX_SOURCE_5","MIX_SOURCES"},
+  {"Mix Source 06","MIX_SOURCE_6","MIX_SOURCES"},
+  {"Mix Source 07","MIX_SOURCE_7","MIX_SOURCES"},
+  {"Mix Source 08","MIX_SOURCE_8","MIX_SOURCES"},
+  {"Cues","CUES","SOURCES"},
+  {"Cue 01","CUE_1","CUES"},
+  {"Cue 02","CUE_2","CUES"},
+  {"Cue 03","CUE_3","CUES"},
+  {"Cue 04","CUE_4","CUES"},
+  {"Ext Sources","EXT_SOURCES","SOURCES"},
+  {"Ext PC","EXT_PC","EXT_SOURCES"},
+  {"Aux","EXT_AUX","EXT_SOURCES"},
+  {"Talkback","TALKBACK","ROOT"},
+  {"Destinations","DESTINATIONS","ROOT"},
+  {"Main","MAIN","DESTINATIONS"},
+  {"Outputs","OUTPUTS","ROOT"},
+  {"Monitors","MONITORS","OUTPUTS"},
+  {"PMC 7.1.4","MONITOR_A","MONITORS"},
+  {"AR 7.1","MONITOR_B","MONITORS"},
+  {"NS10 2.0","MONITOR_C","MONITORS"},
+  {"YSM6 2.0","MONITOR_D","MONITORS"},
+  {"Phones","PHONES","OUTPUTS"},
+  {"Studio 01","STUDIO_1","OUTPUTS"},
+  {"Studio 02","STUDIO_2","OUTPUTS"},
+  {"Studio 03","STUDIO_3","OUTPUTS"},
+  {"Studio 04","STUDIO_4","OUTPUTS"}
+};
+static constexpr int roleCount=sizeof(specs)/sizeof(specs[0]);
+static std::string readRole(MediaTrack* t){char b[256]{};return t&&apiTrackString&&apiTrackString(t,roleKey,b,false)?b:"";}
+static std::string name(MediaTrack* t){char b[512]{};if(t&&apiGetTrackName&&apiGetTrackName(t,b,sizeof(b)))return b;return {};}
+static bool root(MediaTrack* t){
+ if(!t||!apiGetVal||apiGetVal(t,"I_FOLDERDEPTH")<=0)return false;
+ const auto tag=readRole(t);
+ return tag=="ROOT"||(_stricmp(name(t).c_str(),"Control Room")==0);
+}
+static bool protectedTrack(MediaTrack* t){
+ if(!t)return false;
+ // Protect recognized roots, their descendants and orphaned tagged tracks.
+ // An orphan is reported rather than silently exposed to mixing operations.
+ if(!readRole(t).empty())return true;
+ for(auto* p=t;p;p=apiGetParentTrack?apiGetParentTrack(p):nullptr)if(root(p))return true;
+ return false;
+}
+static std::vector<MediaTrack*> mixTracks(ReaProject* p=nullptr){
+ std::vector<MediaTrack*> out;if(!apiCountTracks||!apiGetTrack)return out;
+ for(int i=0,n=apiCountTracks(p);i<n;++i){auto* t=apiGetTrack(p,i);if(t&&!protectedTrack(t))out.push_back(t);}
+ return out;
+}
+static const RoleSpec* spec(const std::string& role){
+ for(const auto& x:specs)if(role==x.role)return &x;return nullptr;
+}
+static ReaProject* lastProject=nullptr;
+static int lastChange=-1;
+static std::string report="No Control Room scanned.";
+static bool scanning=false;
+static void discover(bool force=false){
+ auto* p=wheelProject();if(scanning||!p||!apiCountTracks||!apiGetTrack||!apiTrackString||!apiGetParentTrack)return;
+ const int change=apiProjectChangeCount?apiProjectChangeCount(p):-1;
+ if(!force&&p==lastProject&&change>=0&&change==lastChange)return;
+ scanning=true;lastProject=p;
+ std::vector<MediaTrack*> roots,all;
+ for(int i=0,n=apiCountTracks(p);i<n;++i){auto* t=apiGetTrack(p,i);if(t){all.push_back(t);if(root(t))roots.push_back(t);}}
+ std::map<MediaTrack*,std::string> proposed;
+ std::map<std::string,int> counts;
+ std::vector<std::string> issues;
+ int protectedCount=0;
+ for(auto* t:all){
+   if(!protectedTrack(t))continue;
+   ++protectedCount;
+   std::string tag=readRole(t),role=tag,parentRole;
+   auto* par=apiGetParentTrack(t);auto it=proposed.find(par);if(it!=proposed.end())parentRole=it->second;
+   if(root(t)){
+     if(!tag.empty()&&tag!="ROOT")issues.push_back("Conflicting root role: "+name(t));
+     role="ROOT";
+     if(!parentRole.empty())issues.push_back("Nested Control Room root: "+name(t));
+   }else if(role.empty()){
+     for(const auto& x:specs)if(parentRole==x.parent&&_stricmp(name(t).c_str(),x.name)==0){role=x.role;break;}
+   }
+   const auto* def=spec(role);
+   if(!def){issues.push_back("Unrecognized or orphaned Control Room track: "+name(t));continue;}
+   proposed[t]=role;++counts[role];
+   if(role!="ROOT"&&parentRole!=def->parent)issues.push_back("Incorrect parent for "+name(t)+" ("+role+")");
+ }
+ if(roots.empty()){report=protectedCount?"Control Room root missing; tagged tracks remain protected.":"No Control Room template found in this project.";}
+ else{
+   if(roots.size()!=1)issues.push_back("Multiple Control Room roots: "+std::to_string(roots.size()));
+   for(const auto& x:specs){int n=counts[x.role];if(n==0)issues.push_back(std::string("Missing role: ")+x.role);else if(n>1)issues.push_back(std::string("Duplicate role: ")+x.role);}
+   int tagged=0,failed=0;
+   // Only tag a fully unambiguous template. Existing tags are never replaced.
+   if(issues.empty()&&roots.size()==1){
+     for(auto& x:proposed)if(readRole(x.first).empty()){std::string v=x.second;if(apiTrackString(x.first,roleKey,v.data(),true)&&readRole(x.first)==x.second)++tagged;else ++failed;}
+   }
+   report="Control Room: "+std::to_string(protectedCount)+" protected tracks; "+std::to_string(counts.size())+"/"+std::to_string(roleCount)+" roles recognized.";
+   if(tagged)report+="\nNew persistent roles: "+std::to_string(tagged);
+   if(failed)issues.push_back("Role writes failed: "+std::to_string(failed));
+   if(issues.empty())report+="\nValidation passed. Audio and envelope settings unchanged.";
+   else for(const auto& issue:issues)report+="\n"+issue;
+ }
+ lastChange=apiProjectChangeCount?apiProjectChangeCount(p):-1;scanning=false;
+}
+static void showStatus(){discover(true);MessageBoxA(g_host?g_host->hwnd_main:nullptr,report.c_str(),"ReaNuage Native Control Room",MB_OK|MB_ICONINFORMATION);}
+}
+static bool isControlRoomTrack(MediaTrack* t){return CRNative::protectedTrack(t);}
 // One seek latch for the Master and all three MCU inputs. Use the same
 // native seek step as before, repeated on the main surface thread.
 static int g_seekDirection=0,g_seekPlayState=0;
@@ -1185,7 +1301,7 @@ static void qLinkAction(int i){
  redrawNuageRacks();
 }
 static bool qLinkActive(MediaTrack* t){
- return g_qLink&&!g_qSus&&t&&apiGetVal&&apiSetVal&&apiCountTracks&&apiGetTrack&&apiGetVal(t,"I_SELECTED")>.5;
+ return g_qLink&&!g_qSus&&t&&!isControlRoomTrack(t)&&apiGetVal&&apiSetVal&&apiCountTracks&&apiGetTrack&&apiGetVal(t,"I_SELECTED")>.5;
 }
 struct QTarget {MediaTrack* track;double before;};
 static std::vector<QTarget> qTargets(MediaTrack* t,const char* prop){
@@ -1193,7 +1309,7 @@ static std::vector<QTarget> qTargets(MediaTrack* t,const char* prop){
  if(!qLinkActive(t))return v;
  for(int i=0,n=apiCountTracks(nullptr);i<n;++i){
   auto* x=apiGetTrack(nullptr,i);
-  if(x&&x!=t&&apiGetVal(x,"I_SELECTED")>.5)v.push_back({x,apiGetVal(x,prop)});
+  if(x&&x!=t&&!isControlRoomTrack(x)&&apiGetVal(x,"I_SELECTED")>.5)v.push_back({x,apiGetVal(x,prop)});
  }
  return v;
 }
@@ -1204,7 +1320,7 @@ static std::vector<MediaTrack*> qStructuralTargets(MediaTrack* t){
   return tracks;
 }
 static void qMixer(MediaTrack* t,const char* prop,double value,int kind){
- if(!t||!apiGetVal)return;
+ if(!t||isControlRoomTrack(t)||!apiGetVal)return;
  const double old=apiGetVal(t,prop);
  const auto targets=qTargets(t,prop);
  if(kind==0&&apiVolumeChange)apiVolumeChange(t,value,false);
@@ -1228,7 +1344,7 @@ static void qMute(MediaTrack* t,int v){qMixer(t,"B_MUTE",v,2);}
 static void qSolo(MediaTrack* t,int v){qMixer(t,"I_SOLO",v,3);}
 static void qDiscrete(MediaTrack* t,const char* prop,double v){qMixer(t,prop,v,4);}
 static void qAuto(MediaTrack* t,int v){
- if(!apiSetAutoMode)return;
+ if(!t||isControlRoomTrack(t)||!apiSetAutoMode)return;
  auto targets=qTargets(t,"I_AUTOMODE");apiSetAutoMode(t,v);
  for(auto& x:targets)apiSetAutoMode(x.track,v);
 }
@@ -1431,7 +1547,7 @@ static std::vector<std::pair<TrackEnvelope*,int>> collect(){
  std::vector<std::pair<TrackEnvelope*,int>> result;
  if(!envCount||!envAt||!envString||!builtinEnv||!envInfo||!fxEnv)return result;
  for(int t=0;t<apiCountTracks(nullptr);++t){
-  MediaTrack* tr=apiGetTrack(nullptr,t);if(!tr)continue;
+  MediaTrack* tr=apiGetTrack(nullptr,t);if(!tr||isControlRoomTrack(tr))continue;
   std::map<TrackEnvelope*,int> categories;
   const char* keys[]={"<VOLENV","<VOLENV2","<VOLENV3","<MASTERVOLENV","<PANENV","<PANENV2","<WIDTHENV","<WIDTHENV2","<MUTEENV"};
   const int cats[]={0,0,0,0,1,1,1,1,2};
@@ -1486,7 +1602,7 @@ static int activeWriters(){
  int n=0;
  for(int t=-1;t<apiCountTracks(nullptr);++t){
   MediaTrack* tr=t<0?(apiGetMasterTrack?apiGetMasterTrack(nullptr):nullptr):apiGetTrack(nullptr,t);
-  if(!tr)continue;
+  if(!tr||isControlRoomTrack(tr))continue;
   for(int k=0;k<envCount(tr);++k){auto* e=envAt(tr,k);if(e&&(envUIState(e)&2))++n;}
  }
  return n;
@@ -1534,7 +1650,7 @@ static bool scanJoinChanges(bool baseline){
  bool changed=false;
  std::map<TrackEnvelope*,JoinEnvelopeSample> next;
  for(int t=-1;t<apiCountTracks(nullptr);++t){
-  auto* tr=t<0?(apiGetMasterTrack?apiGetMasterTrack(nullptr):nullptr):apiGetTrack(nullptr,t);if(!tr)continue;
+  auto* tr=t<0?(apiGetMasterTrack?apiGetMasterTrack(nullptr):nullptr):apiGetTrack(nullptr,t);if(!tr||isControlRoomTrack(tr))continue;
   const int global=currentMode(),mode=global<0?(apiGetAutoMode?apiGetAutoMode(tr):0):global;
   for(int k=0;k<envCount(tr);++k){
    auto* e=envAt(tr,k);if(!e)continue;
@@ -1670,9 +1786,9 @@ static bool trimSafe(){
  return apiPlayState&&apiPlayState()==0&&currentMode()!=6&&!previewSuspended&&!punchOnPlay;
 }
 static bool trimEnabled(bool all){
- return trimSwapCmd&&apiJogCommand&&trimSafe()&&
-   (all?(apiCountTracks&&apiGetTrack&&apiSetTrackSelected&&apiGetVal&&apiCountTracks(nullptr)>0):
-       (apiGetSelectedTrack&&apiGetSelectedTrack(nullptr,0)!=nullptr));
+ if(!trimSwapCmd||!apiJogCommand||!trimSafe()||!apiSetTrackSelected||!apiGetVal)return false;
+ for(auto* t:CRNative::mixTracks())if(all||apiGetVal(t,"I_SELECTED")>.5)return true;
+ return false;
 }
 // Native action is reversible. Do not fabricate a persistent trim flag.
 static void swapTrim(bool all){
@@ -1685,13 +1801,13 @@ static void swapTrim(bool all){
  if(currentMode()==-1&&apiGetAutoMode&&apiCountTracks&&apiGetTrack&&apiGetVal){
    for(int i=0;i<apiCountTracks(project);++i){
      auto* tr=apiGetTrack(project,i);
-     if(tr&&(all||apiGetVal(tr,"I_SELECTED")>.5)&&apiGetAutoMode(tr)==5){
+     if(tr&&!isControlRoomTrack(tr)&&(all||apiGetVal(tr,"I_SELECTED")>.5)&&apiGetAutoMode(tr)==5){
        fillStatus="Trim: leave track Latch Preview before swapping envelopes.";refreshAutoActions();return;
      }
    }
  }
  std::vector<std::pair<MediaTrack*,bool>> selection;
- if(all){
+ {
    if(apiGetMasterTrack)if(auto* t=apiGetMasterTrack(project))selection.emplace_back(t,apiGetVal(t,"I_SELECTED")>.5);
    for(int i=0;i<apiCountTracks(project);++i)if(auto* t=apiGetTrack(project,i))selection.emplace_back(t,apiGetVal(t,"I_SELECTED")>.5);
  }
@@ -1699,12 +1815,13 @@ static void swapTrim(bool all){
  const bool undo=apiUndoBegin&&apiUndoEnd;if(undo)apiUndoBegin(project);
  {
    JogRefreshScope noFlicker;
-   if(all)for(auto& p:selection){
+   for(auto& p:selection){
      const bool master=apiGetMasterTrack&&p.first==apiGetMasterTrack(project);
-     if(p.second==master)apiSetTrackSelected(p.first,!master);
+     const bool want=!master&&!isControlRoomTrack(p.first)&&(all||p.second);
+     if(p.second!=want)apiSetTrackSelected(p.first,want);
    }
    apiJogCommand(trimSwapCmd,0);
-   if(all)for(auto& p:selection)if((apiGetVal(p.first,"I_SELECTED")>.5)!=p.second)apiSetTrackSelected(p.first,p.second);
+   for(auto& p:selection)if((apiGetVal(p.first,"I_SELECTED")>.5)!=p.second)apiSetTrackSelected(p.first,p.second);
  }
  g_surfaceSelectionBusy=wasBusy;
  if(undo)apiUndoEnd(project,all?"ReaNuage: Swap volume and trim envelopes (all tracks)":"ReaNuage: Swap volume and trim envelopes (selected tracks)",-1);
@@ -1729,7 +1846,7 @@ static std::vector<MediaTrack*> opTracks(ReaProject* project,bool selectedOnly){
   std::vector<MediaTrack*> out;
   if(!project||!apiCountTracks||!apiGetTrack||!apiGetVal)return out;
   // Keep tempo and master/monitoring infrastructure out of these mixer operations.
-  for(int i=0;i<apiCountTracks(project);++i){auto* t=apiGetTrack(project,i);if(t&&(!selectedOnly||apiGetVal(t,"I_SELECTED")>.5))out.push_back(t);}
+  for(int i=0;i<apiCountTracks(project);++i){auto* t=apiGetTrack(project,i);if(t&&!isControlRoomTrack(t)&&(!selectedOnly||apiGetVal(t,"I_SELECTED")>.5))out.push_back(t);}
   return out;
 }
 static bool opSafe(ReaProject* p){
@@ -1842,14 +1959,13 @@ static void opSnapshot(ReaProject* p,int op){
 static void opNativeSelection(ReaProject* p,int cmd,bool selectedOnly){
   // Native actions own envelope/automation-item removal and trim baking.
   // Temporarily select only intended regular tracks, restoring selection.
-  auto tracks=opTracks(p,false);
   std::vector<std::pair<MediaTrack*,bool>> saved;
   if(apiGetMasterTrack)if(auto* t=apiGetMasterTrack(p))saved.emplace_back(t,apiGetVal(t,"I_SELECTED")>.5);
-  for(auto* t:tracks)saved.emplace_back(t,apiGetVal(t,"I_SELECTED")>.5);
+  for(int i=0,n=apiCountTracks(p);i<n;++i)if(auto* t=apiGetTrack(p,i))saved.emplace_back(t,apiGetVal(t,"I_SELECTED")>.5);
   const bool wasBusy=g_surfaceSelectionBusy;g_surfaceSelectionBusy=true;
   {JogRefreshScope scope;
     auto* master=apiGetMasterTrack?apiGetMasterTrack(p):nullptr;
-    for(auto& x:saved){bool want=x.first!=master&&(!selectedOnly||x.second);if(want!=x.second)apiSetTrackSelected(x.first,want);}
+    for(auto& x:saved){bool want=x.first!=master&&!isControlRoomTrack(x.first)&&(!selectedOnly||x.second);if(want!=x.second)apiSetTrackSelected(x.first,want);}
     apiJogCommand(cmd,0);
     for(auto& x:saved)if((apiGetVal(x.first,"I_SELECTED")>.5)!=x.second)apiSetTrackSelected(x.first,x.second);
   }
@@ -2124,6 +2240,7 @@ static void shutdown(){close();for(auto& a:actions)if(a.registered){g_host->Regi
 // Registered CVC actions share the surface's native mixer operations.
 struct ChannelViewAction {const char* id;const char* name;int op;int cmd=0;gaccel_register_t accel{};bool registered=false;int lastState=-2;};
 static ChannelViewAction g_channelViewActions[]={
+  {"REANUAGE_CR_VALIDATE","ReaNuage: Control Room - Validate native tracks",250},
   {"REANUAGE_CVC_TOGGLE_INSTRUMENT","ReaNuage: Channel View Control - Toggle Instrument Channels",160},
   {"REANUAGE_CVC_ISOLATE_INSTRUMENT","ReaNuage: Channel View Control - Show Only Instrument Channels",170},
   {"REANUAGE_CVC_TOGGLE_AUDIO","ReaNuage: Channel View Control - Toggle Audio Channels",161},
@@ -2429,7 +2546,7 @@ static bool channelNativeVisible(MediaTrack* tr){
 }
 static std::vector<std::pair<std::string,bool>> channelVisibilitySnapshot(){
  std::vector<std::pair<std::string,bool>> out;
- for(int i=0,n=apiCountTracks?apiCountTracks(nullptr):0;i<n;++i)if(auto* t=apiGetTrack(nullptr,i))out.emplace_back(channelViewGUID(t),channelNativeVisible(t));
+ for(auto* t:CRNative::mixTracks())out.emplace_back(channelViewGUID(t),channelNativeVisible(t));
  return out;
 }
 static void channelViewFeedback(){
@@ -2437,7 +2554,7 @@ static void channelViewFeedback(){
  if(project!=g_channelViewProject){g_channelViewProject=project;forgetChannelAgents();}
  if(g_channelAgent&&channelVisibilitySnapshot()!=g_agentVisibility){forgetChannelAgents();}
  unsigned any=0;bool all=true;
- for(int i=0,n=apiCountTracks?apiCountTracks(nullptr):0;i<n;++i)if(auto* t=apiGetTrack(nullptr,i)){
+ for(auto* t:CRNative::mixTracks()){
   if(channelNativeVisible(t))any|=channelType(t);else all=false;
  }
  g_channelTypes=any;g_channelAllVisible=all;
@@ -2454,11 +2571,17 @@ static int channelLinkCommand(){
  return 0;
 }
 static void channelLinkSelected(){
- if(!apiJogCommand||!apiCountTracks||!apiGetTrack||!apiGetVal)return;
- int selected=0;for(int i=0,n=apiCountTracks(nullptr);i<n;++i)if(auto* t=apiGetTrack(nullptr,i))if(apiGetVal(t,"I_SELECTED")>.5)++selected;
+ if(!apiJogCommand||!apiCountTracks||!apiGetTrack||!apiGetVal||!apiSetTrackSelected)return;
+ int selected=0;for(auto* t:CRNative::mixTracks())if(apiGetVal(t,"I_SELECTED")>.5)++selected;
  if(selected<1)return;
  int cmd=channelLinkCommand();
- if(cmd)apiJogCommand(cmd,0);
+ if(cmd){
+   std::vector<MediaTrack*> excluded;
+   for(int i=0,n=apiCountTracks(nullptr);i<n;++i){auto* t=apiGetTrack(nullptr,i);if(t&&isControlRoomTrack(t)&&apiGetVal(t,"I_SELECTED")>.5)excluded.push_back(t);}
+   const bool busy=g_surfaceSelectionBusy;g_surfaceSelectionBusy=true;
+   {JogRefreshScope guard;for(auto* t:excluded)apiSetTrackSelected(t,false);apiJogCommand(cmd,0);for(auto* t:excluded)apiSetTrackSelected(t,true);}
+   g_surfaceSelectionBusy=busy;
+ }
  else MessageBoxA(nullptr,"LINK requires the SWS/S&M action: Set selected tracks to first unused group (default flags).","ReaNuage",MB_OK|MB_ICONINFORMATION);
 }
 // EXPAND is a one-shot native mixer visibility edit. Evaluate group and
@@ -2519,9 +2642,7 @@ static int channelViewApply(int op){
   if(!moving||!channelViewPlayPos)return -1;
   l=channelViewPlayPos(nullptr);
  }
- const int count=apiCountTracks(nullptr);if(count<=0)return -1;
- std::vector<MediaTrack*> tracks;tracks.reserve(count);
- for(int i=0;i<count;++i){auto* t=apiGetTrack(nullptr,i);if(!t)return -1;tracks.push_back(t);}
+ auto tracks=CRNative::mixTracks();if(tracks.empty())return -1;
  auto before=channelVisibilitySnapshot();
  if(before.size()!=tracks.size())return -1;
  if(agent)for(const auto& entry:before)if(entry.first.empty())return -1;
@@ -2594,7 +2715,7 @@ static bool refreshMixerTracks(bool force=false){
   std::vector<MediaTrack*> collapsedFolders;
   for(int i=0;i<count;++i){
     MediaTrack* tr=apiGetTrack?apiGetTrack(nullptr,i):nullptr;
-    if(!tr||!apiGetVal||apiGetVal(tr,"B_SHOWINMIXER")<0.5)continue;
+    if(!tr||isControlRoomTrack(tr)||!apiGetVal||apiGetVal(tr,"B_SHOWINMIXER")<0.5)continue;
     const bool folder=apiGetVal(tr,"I_FOLDERDEPTH")>0.5;
     const bool inside=apiGetParentTrack&&apiGetParentTrack(tr)!=nullptr;
     bool foldedChild=false;
@@ -2632,17 +2753,22 @@ namespace MasterMFD {static int trackViewAction(int slot,bool save);}
 static void channelViewActionTimer(){
   static DWORD last=0;const DWORD now=GetTickCount();
   if(now-last<500)return;last=now;
+  CRNative::discover();
   // Surface map scanning already keeps native visibility feedback current.
   if(!g_surfaceControl||!g_perfMap||now-g_lastMixerMapScan>750)channelViewFeedback();
   else refreshChannelViewActionFeedback();
 }
 static void invokeChannelViewAction(int op){
+  if(op==250){CRNative::showStatus();return;}
   finishWheelUndo();
   const bool recall=op>=200&&op<208,save=op>=210&&op<218;
   if(recall||save){
     const int cmd=MasterMFD::trackViewAction(op-(save?210:200),save);
     if(!cmd||!apiJogCommand)return;
+    std::vector<std::pair<MediaTrack*,double>> vis;
+    auto* p=wheelProject();if(recall&&apiGetVal&&apiSetVal)for(int i=0,n=apiCountTracks(p);i<n;++i){auto* t=apiGetTrack(p,i);if(t&&isControlRoomTrack(t))vis.emplace_back(t,apiGetVal(t,"B_SHOWINMIXER"));}
     apiJogCommand(cmd,0);
+    if(recall&&wheelProject()==p&&apiValidatePtr2)for(auto& x:vis)if(apiValidatePtr2(p,x.first,"MediaTrack*")&&apiGetVal(x.first,"B_SHOWINMIXER")!=x.second)apiSetVal(x.first,"B_SHOWINMIXER",x.second);
     if(recall){
       forgetChannelAgents();
       if(g_surfaceControl)g_surfaceControl(g_surfaceControlContext,10000);
@@ -2672,8 +2798,8 @@ static std::string trackName(MediaTrack* t,int id){char name[256]{};
  if(t&&apiGetTrackName&&apiGetTrackName(t,name,sizeof(name))&&name[0])return name;
  return t?(isSurfaceMaster(t)?"MASTER":"Track "+std::to_string(id+1)):"";}
 static MediaTrack* focusedTrack(){
-  MediaTrack* selected=apiGetSelectedTrack?apiGetSelectedTrack(nullptr,0):nullptr;
-  return selected; // Never retain stale MediaTrack pointers across project changes
+  if(apiGetSelectedTrack)for(int i=0;;++i){auto* t=apiGetSelectedTrack(nullptr,i);if(!t)break;if(!isControlRoomTrack(t))return t;}
+  return nullptr;
 }
 static std::string focusGuid(MediaTrack* tr){
   char b[128]{};return tr&&apiTrackString&&apiTrackString(tr,"GUID",b,false)?std::string(b):std::string{};
@@ -2688,7 +2814,7 @@ struct SelectionIdentity {
 };
 static SelectionIdentity g_selectionAnchor,g_primarySelection,g_pendingSelectionBank;
 static void requestSelectionBank(MediaTrack* tr){if(g_bankFollowsSelection)g_pendingSelectionBank.set(tr);}
-static bool trackIsSelected(MediaTrack* t){return routeValid(t)&&!isSurfaceMaster(t)&&apiGetVal&&apiGetVal(t,"I_SELECTED")>.5;}
+static bool trackIsSelected(MediaTrack* t){return routeValid(t)&&!isSurfaceMaster(t)&&!isControlRoomTrack(t)&&apiGetVal&&apiGetVal(t,"I_SELECTED")>.5;}
 static int mixerSelectionIndex(MediaTrack* t){
   if(!routeValid(t))return -1;
   const auto it=std::find(g_mixerTracks.begin(),g_mixerTracks.end(),t);
@@ -2697,11 +2823,11 @@ static int mixerSelectionIndex(MediaTrack* t){
 static MediaTrack* unitFocusTrack(int unit){
   if(!unitFocused(unit))return nullptr;
   auto& f=g_unitFocus[unit];
-  if(!routeValid(f.track)||isSurfaceMaster(f.track)||(!f.guid.empty()&&focusGuid(f.track)!=f.guid))return nullptr;
+  if(!routeValid(f.track)||isSurfaceMaster(f.track)||isControlRoomTrack(f.track)||(!f.guid.empty()&&focusGuid(f.track)!=f.guid))return nullptr;
   return f.track;
 }
 static void setUnitFocusTrack(int unit,MediaTrack* tr){
-  if(unit<0||unit>1||!routeValid(tr)||isSurfaceMaster(tr))return;
+  if(unit<0||unit>1||!routeValid(tr)||isSurfaceMaster(tr)||isControlRoomTrack(tr))return;
   auto& f=g_unitFocus[unit];f.track=tr;f.guid=focusGuid(tr);
 }
 // One shared Channel Settings session follows the selected track's actual
@@ -2721,7 +2847,7 @@ static MediaTrack* channelSettingsSelection(){
   // only when the host did not supply a regular selected track.
   for(int i=0;i<16;++i){
     MediaTrack* t=trackAt(g_bank+i);
-    if(routeValid(t)&&apiGetVal&&apiGetVal(t,"I_SELECTED")>.5)return t;
+    if(trackIsSelected(t))return t;
   }
   return nullptr;
 }
@@ -4434,7 +4560,7 @@ static std::string vcaGroupName(int group){
 // One track at a time: remove only its own previous displayed follower
 // group, preserving unrelated memberships and all lead flags.
 static bool selectVCAGroupOne(MediaTrack* tr,int group){
-  if(!routeValid(tr)||isSurfaceMaster(tr)||!apiTrackString||group<0||group>64)return false;
+  if(!routeValid(tr)||isSurfaceMaster(tr)||isControlRoomTrack(tr)||!apiTrackString||group<0||group>64)return false;
   const int previous=vcaGroup(tr);
   auto oldFn=previous>32?apiGroupHigh:apiGroupLow;
   auto newFn=group>32?apiGroupHigh:apiGroupLow;
@@ -4452,7 +4578,7 @@ static bool selectVCAGroupOne(MediaTrack* tr,int group){
   return true;
 }
 static void selectVCAGroup(MediaTrack* tr,int group){
-  if(!routeValid(tr)||isSurfaceMaster(tr)||!apiTrackString||group<0||group>64)return;
+  if(!routeValid(tr)||isSurfaceMaster(tr)||isControlRoomTrack(tr)||!apiTrackString||group<0||group>64)return;
   // A group choice is a discrete absolute assignment, even in relative
   // Q-Link mode. Snapshot the project-wide selection before any edit.
   const auto peers=qStructuralTargets(tr);
@@ -4604,7 +4730,7 @@ static void installChannelEQSelected(){
   auto* project=wheelProject();if(!project)return;
   bool undo=false;int added=0,existing=0,legacy=0,incompatible=0,failed=0;
   for(int i=0,n=apiCountTracks(project);i<n;++i){
-    auto* tr=apiGetTrack(project,i);if(!routeValid(tr)||apiGetVal(tr,"I_SELECTED")<.5)continue;
+    auto* tr=apiGetTrack(project,i);if(!routeValid(tr)||isControlRoomTrack(tr)||apiGetVal(tr,"I_SELECTED")<.5)continue;
     int eq=scanStandaloneChannelEQ(tr),pre=scanStandaloneChannelPre(tr);
     bool old=channelStripFX(tr)>=0,conflict=false;
     for(int f=0,count=apiFXCount(tr);f<count;++f){
@@ -8810,7 +8936,7 @@ static void model(){
  }else if(page==1){
   add(5,47,68,28,"OVERVIEW","",27,overviewTracks);add(76,47,68,28,"TRACK","",28,!overviewTracks);
   const char* modeTabs[]={"Select","Mute","Solo","Tr Arming","Visibility"};for(int i=0;i<5;++i)add(150+i*83,47,80,28,modeTabs[i],"",200+i,sub==i);
-  const int count=apiCountTracks?apiCountTracks(nullptr):0;
+  const auto mixTracks=CRNative::mixTracks();const int count=(int)mixTracks.size();
   offset=std::clamp(offset,0,count>0?((count-1)/TrackGridSize)*TrackGridSize:0);
   gridGUIDs.fill("");
   const char* modeNames[]={"SELECT","MUTE","SOLO","REC","VISIBLE"};
@@ -8828,7 +8954,7 @@ static void model(){
    }
   }else for(int i=0;i<TrackGridSize;++i){
    const int idx=offset+i,x=6+(i%8)*99,y=82+(i/8)*78;
-   MediaTrack* t=idx<count&&apiGetTrack?apiGetTrack(nullptr,idx):nullptr;
+   MediaTrack* t=idx<count?mixTracks[idx]:nullptr;
    if(!routeValid(t)){
     add(x,y,96,75,"","",0,false,rgb(38,40,42));continue;
    }
@@ -9019,16 +9145,7 @@ static void invoke(int a){
   if(op>=60&&op<=62)qLinkAction(op==60?0:op==61?3:4);
   else if(op==16||op==17)upperPages=op==17;
   else if(op>=40&&op<44){
-    const bool saveView=isShiftHeld();const int cmd=trackViewAction(op-40,saveView);
-    if(cmd&&command){
-     command(cmd,0);
-     if(!saveView){
-      // Native visibility is authoritative on recall. Clear stale button feedback
-      // and rebuild the hardware map.
-      forgetChannelAgents();
-      if(g_surfaceControl)g_surfaceControl(g_surfaceControlContext,10000);
-     }
-    }
+    invokeChannelViewAction((isShiftHeld()?210:200)+op-40);
    }else if(g_surfaceControl)g_surfaceControl(g_surfaceControlContext,op);
  }
  else if(a==91){ShowWindow(window,IsZoomed(window)?SW_RESTORE:SW_MAXIMIZE);}
@@ -9047,11 +9164,11 @@ static void invoke(int a){
  else if(a==28)overviewTracks=false;
  else if(page==1&&overviewTracks&&a>=800&&a<812){int bank=(offset/(TrackGridSize*12))*12+a-800;offset=bank*TrackGridSize;overviewTracks=false;}
  else if(a==23)offset=std::max(0,offset-TrackGridSize*(overviewTracks?12:1));
- else if(a==24&&apiCountTracks&&offset+TrackGridSize*(overviewTracks?12:1)<apiCountTracks(nullptr))offset+=TrackGridSize*(overviewTracks?12:1);
+ else if(a==24&&offset+TrackGridSize*(overviewTracks?12:1)<(int)CRNative::mixTracks().size())offset+=TrackGridSize*(overviewTracks?12:1);
  else if((a==31||a==32)&&loop&&locate){double l=0,r=0;loop(nullptr,false,true,&l,&r,false);stationaryLocate(a==31?l:r);}
  else if(a==33&&command)command(40364,0);
  else if(a>=400&&a<400+MarkerBankSize&&marker&&locate){bool rg=false;double p=0,e=0;const char* n=nullptr;int i=0,c=0;if(marker(nullptr,offset+a-400,&rg,&p,&e,&n,&i,&c))stationaryLocate(p);}
- else if(page==1&&gridAction(a)&&apiGetTrack){MediaTrack* t=apiGetTrack(nullptr,offset+a-300);if(routeValid(t)&&apiGetVal&&!pressedGridGUID.empty()&&focusGuid(t)==pressedGridGUID){
+ else if(page==1&&gridAction(a)&&apiGetTrack){const auto tracks=CRNative::mixTracks();const int idx=offset+a-300;MediaTrack* t=idx>=0&&idx<(int)tracks.size()?tracks[idx]:nullptr;if(routeValid(t)&&apiGetVal&&!pressedGridGUID.empty()&&focusGuid(t)==pressedGridGUID){
   if(sub==0){
    if(selectionCtrl()&&apiSetTrackSelected)apiSetTrackSelected(t,!trackIsSelected(t));
    else if(apiSetOnlySelected)apiSetOnlySelected(t);
@@ -10279,8 +10396,7 @@ class ILP2Surface final:public IReaperControlSurface{
     if(ch==2&&n<8){
       if(down){deckPress[n]=GetTickCount();return;}
       bool save=GetTickCount()-deckPress[n]>=650;
-      int cmd=MasterMFD::trackViewAction(n,save);
-      if(cmd&&apiJogCommand){apiJogCommand(cmd,0);if(!save){forgetChannelAgents();bankBy(-g_bank);}}
+      invokeChannelViewAction((save?210:200)+n);
       return;
     }
     if(!down)return;
