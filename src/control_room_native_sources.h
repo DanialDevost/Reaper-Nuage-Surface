@@ -83,6 +83,13 @@ static bool chooseDestination(int d,int cat){
  for(int i=0;i<6;++i)if(i!=cat&&!setReceiveMute(t,r.index[i],true))return false;
  return setReceiveMute(t,r.index[cat],false);
 }
-static std::string mixName(int i){auto* t=mixTrack(i);return t?CRNative::name(t):"Mix "+std::to_string(i+1);}
+static std::string mixName(int i){
+ auto* t=mixTrack(i);
+ if(t&&apiSendCount&&apiGetSetSendInfo&&apiSendCount(t,-1)>0){
+   auto* src=static_cast<MediaTrack*>(apiGetSetSendInfo(t,-1,0,"P_SRCTRACK",nullptr));
+   if(src&&apiValidatePtr2&&apiValidatePtr2(wheelProject(),src,"MediaTrack*")){auto n=CRNative::name(src);if(!n.empty())return n;}
+ }
+ return t?CRNative::name(t):"Mix "+std::to_string(i+1);
+}
 static std::string extName(int i){auto* t=extTrack(i);return t?CRNative::name(t):"";}
 }
