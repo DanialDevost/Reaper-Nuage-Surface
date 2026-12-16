@@ -6,6 +6,8 @@ static void openStripMenu(int panel,int strip,int role){
   if(g_stripModels.empty()){routeNotice("Install Channel Strip.xml and reload maps");return;}
   RouteMenu m;m.open=true;m.focus=unitFocused(panel);m.panel=panel;m.strip=strip;m.slot=role;m.rack=RackStrip;m.track=tr;
   m.state=apiProjectChangeCount?apiProjectChangeCount(nullptr):-1;
+  m.stripProject=wheelProject();m.stripTrack.set(tr);
+  const int target=stripModuleFX(tr,role);if(target>=0)m.stripTargetGuid=stripGuid(tr,target);
   m.options.push_back({"No Module",-1,nullptr});
   auto current=stripModel(tr,role);
   for(int i=0;i<(int)g_stripModels.size();++i)if(g_stripModels[i].role==role){
@@ -23,7 +25,8 @@ static bool selectStripOne(MediaTrack* tr,int role,const std::string& id){
     const auto before=stripChildren(tr,c.container);
     int sameRole=0;for(int f:before){int m=stripModelIndex(tr,f);if(m>=0&&g_stripModels[m].role==role)++sameRole;}
     if(sameRole>(old>=0?1:0))return false;
-    if(apiPlayState&&apiPlayState()!=0){routeNotice("Stop playback before changing a container module");return false;}
+    // Native FX mutations run synchronously on the host/UI thread. Allow
+    // playback and recording; keep all identity and channel-routing checks.
     if(!wanted){
       if(!stripSaveOrder(tr,c.order))return false;
       if(old>=0&&!apiFXDelete(tr,old))return false;
@@ -102,12 +105,12 @@ static void selectStrip(MediaTrack* tr,int role,const std::string& id){
     qStructuralNotice("strip modules",done,skipped);
   }else routeNotice("Module selection blocked: check legacy strip, duplicate FX, installation or channel routing");
   if(apiUndoBegin&&apiUndoEnd)apiUndoEnd(nullptr,"ReaNuage select strip module",-1);
-  redrawNuageRacks();
+  clearGRCache();redrawNuageRacks();
 }
 
 static bool reorderStrip(MediaTrack* tr,int from,int to){
   if(!routeValid(tr)||from==to||from<0||from>5||to<0||to>5||!apiFXCopy||!apiUndoBegin||!apiUndoEnd||!apiTrackString)return false;
-  if(apiPlayState&&apiPlayState()!=0){routeNotice("Stop playback before reordering strip");return false;}
+  // REAPER's native FX move preserves the actual processor instance/GUID.
   g_stripCache.erase(tr);const auto c=stripResolved(tr);if(c.container<0){routeNotice("Create a ReaNuage Channel Strip container first");return false;}
   auto order=c.order;auto start=std::find(order.begin(),order.end(),from),end=std::find(order.begin(),order.end(),to);
   if(start==order.end()||end==order.end())return false;

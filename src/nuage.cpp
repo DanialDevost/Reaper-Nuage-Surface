@@ -3905,9 +3905,13 @@ static bool reaSurfaceWrite(MediaTrack* tr,int fx,int p,double v){
 }
 static int scanStandaloneChannelEQ(MediaTrack* tr){
   if(!tr||!apiFXCount)return -1;
-  for(int fx:stripAllFX(tr))if(surfaceReaEQ(tr,fx))return fx;
+  // Prefer the managed EQ inside the strip: its graph, controls and role
+  // must refer to the same processor even if a separate EQ exists upstream.
+  const auto children=stripChildren(tr,stripContainer(tr));
+  for(int fx:children)if(surfaceReaEQ(tr,fx))return fx;
+  for(int fx:children)if(channelEQCandidate(tr,fx)&&channelEQSignature(tr,fx)&&!channelPreSignature(tr,fx))return fx;
+  for(int fx=0,n=apiFXCount(tr);fx<n;++fx)if(surfaceReaEQ(tr,fx))return fx;
   int combined=-1;
-  for(int fx:stripChildren(tr,stripContainer(tr)))if(channelEQCandidate(tr,fx)&&channelEQSignature(tr,fx)&&!channelPreSignature(tr,fx))return fx;
   for(int fx=0,n=apiFXCount(tr);fx<n;++fx)if(channelEQCandidate(tr,fx)&&channelEQSignature(tr,fx)){
     if(!channelPreSignature(tr,fx))return fx;
     if(combined<0)combined=fx;
@@ -4738,6 +4742,7 @@ struct RouteOption{std::string name;int input=-1;MediaTrack* dest=nullptr;std::s
 struct RouteMenu{
   bool open=false;int panel=0,strip=0,slot=0,rack=RackRouting,selected=0,first=0,state=-1;bool focus=false;
   MediaTrack* track=nullptr;
+  ReaProject* stripProject=nullptr;SelectionIdentity stripTrack;std::string stripTargetGuid;
   std::vector<RouteOption> options;
 };
 static RouteMenu g_routeMenu;
@@ -4748,9 +4753,17 @@ static void routeNotice(const char* message){
 }
 static void closeRouteMenu(){g_routeMenu=RouteMenu{};redrawNuageRacks();}
 static bool routeMenuValid(){
-  return g_routeMenu.open&&routeValid(g_routeMenu.track)&&
-    (g_routeMenu.focus?unitFocusTrack(g_routeMenu.panel)==g_routeMenu.track:!unitFocused(g_routeMenu.panel)&&trackAt(g_bank+g_routeMenu.panel*8+g_routeMenu.strip)==g_routeMenu.track)&&
-    (!apiProjectChangeCount||apiProjectChangeCount(nullptr)==g_routeMenu.state);
+  const auto& m=g_routeMenu;
+  if(!m.open||!routeValid(m.track)||
+    !(m.focus?unitFocusTrack(m.panel)==m.track:!unitFocused(m.panel)&&trackAt(g_bank+m.panel*8+m.strip)==m.track))return false;
+  if(m.rack==RackStrip){
+    // Automation writes can increment the project state while the strip menu
+    // is open. Only invalidate this menu if the actual target changes.
+    if(m.stripProject!=wheelProject()||m.stripTrack.get()!=m.track)return false;
+    const int fx=stripModuleFX(m.track,m.slot);
+    return (fx>=0?stripGuid(m.track,fx):std::string{})==m.stripTargetGuid;
+  }
+  return !apiProjectChangeCount||apiProjectChangeCount(nullptr)==m.state;
 }
 static constexpr int PanOutputMenuRack=100;
 static void openPanOutputMenu(int panel,int strip){
@@ -10881,6 +10894,7 @@ public:
     OutputDebugStringA("[ReaNuage] MCU surface constructor\n");
     // Procedural ReaNuage drawing: no external artwork loaded.
     g_flip=false;g_primarySelection.set(nullptr);g_selectionAnchor.set(nullptr);g_pendingSelectionBank.set(nullptr);g_surfaceSelectionBusy=false;
+    g_stripCache.clear();clearGRCache();
     g_keyboardMods=KeyboardModifiers{};updateKeyboardModifiers();
     for(int i=0;i<3;++i)g_ctrlHeld[i]=false;
     readMidiSettings();startPerfLog();g_folderCollapse.clear();
@@ -10956,6 +10970,9 @@ public:
   const char* GetConfigString() override{return configString;}
   void SetTrackListChange() override{
     g_meterSamples.clear();g_folderCollapse.clear();g_lastMixerMapScan=0;
+    // Project reloads and track duplication may reuse handles and reset the
+    // state counter. Discard stale FX addresses on track-list changes.
+    g_stripCache.clear();clearGRCache();
     for(auto &u:units)for(int i=0;i<8;++i)u.lastFader[i]=-1;
   }
   void OnTrackSelection(MediaTrack* tr) override{

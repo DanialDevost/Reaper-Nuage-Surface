@@ -99,6 +99,9 @@ M.param=param
 function M.isEQ(t,f)
   local n=(config(t,f,'original_name') or ''):lower()
   local id=(config(t,f,'fx_ident') or ''):lower()
+  -- Match the native six-band ReaNuage EQ as well as older Channel EQ VST3s.
+  -- Do not classify an arbitrary ReaEQ elsewhere in the chain.
+  if config(t,f,'renamed_name')=='ReaNuage EQ' and n:find('reaeq',1,true) and (tonumber(config(t,f,'BANDTYPE5')) or -1)>=0 then return true end
   return (n=='vst3: channel eq (independent audio tools)' or n=='channel eq' or n=='channel eq (independent audio tools)' or id:find('channel eq.vst3',1,true)) and param(t,f,'EQ Enabled')~=nil and param(t,f,'Low Frequency')~=nil and param(t,f,'Pre Enabled')==nil
 end
 function M.isPre(t,f)
@@ -138,21 +141,46 @@ function M.resolve(t)
   if c==nil then return state end
   local children=M.children(t,c);if not children then state.error='Cannot resolve container children';return state end
   state.children=children
-  local actual,present={},{}
+  local actual,present,byrole,ordered={},{},{},{}
   for _,f in ipairs(children) do
     local role,m=M.classify(t,f)
-    if role==nil or present[role] then state.error='Unknown or duplicate strip child'
-    elseif role<5 and getext(t,rolekey(role))~='' and getext(t,rolekey(role))~=guidhex(t,f) then state.error='Unassigned mapped child'
+    if role==nil then state.error='Unknown or duplicate strip child'
     else
-      present[role]=true;actual[#actual+1]=role;state.slots[role]={fx=f,model=m,guid=guid(t,f)}
-      if tonumber(config(t,f,'parallel') or '0')>0 then state.error='Parallel child: serial editing blocked' end
+      local item={fx=f,model=m,guid=guid(t,f),role=role}
+      ordered[#ordered+1]=item
+      local list=byrole[role] or {};list[#list+1]=item;byrole[role]=list
+    end
+    if tonumber(config(t,f,'parallel') or '0')>0 then state.error='Parallel child: serial editing blocked' end
+  end
+  -- Unique children in a managed container are authoritative. A template
+  -- or duplicated track may contain regenerated FX GUIDs and stale P_EXT
+  -- assignments. Keep ambiguous/unknown children protected from edits.
+  for role,list in pairs(byrole) do
+    if #list==1 then state.slots[role]=list[1]
+    else
+      state.error='Unknown or duplicate strip child'
+      if role==5 then state.slots[role]=list[1]
+      else
+        local saved=getext(t,rolekey(role));local chosen,matches=nil,0
+        if saved~='' then for _,item in ipairs(list) do
+          if guidhex(t,item.fx)==saved then chosen=item;matches=matches+1 end
+        end end
+        if matches==1 then state.slots[role]=chosen end
+      end
+    end
+  end
+  for _,item in ipairs(ordered) do
+    local role=item.role
+    if state.slots[role]==item and not present[role] then
+      present[role]=true;actual[#actual+1]=role
     end
   end
   local j=1 for i,role in ipairs(order) do if present[role] then order[i]=actual[j];j=j+1 end end
   return state
 end
 local function transaction(t,desc,fn)
-  if r.GetPlayState()~=0 then return false,'Stop playback first' end
+  -- Move/replace is an explicit edit, including while transport is running.
+  -- Preserve the host undo block and validated rollback on failed mutations.
   local ok,chunk=r.GetTrackStateChunk(t,'',false);if not ok or chunk=='' then return false,'Track snapshot unavailable' end
   r.Undo_BeginBlock2(0);r.PreventUIRefresh(1)
   local ran,success,msg=pcall(fn)
@@ -249,6 +277,8 @@ function M.setup(t)
   end
   for i=2,#items do if items[i].fx~=items[i-1].fx+1 then return false,'Managed FX are not contiguous; no unrelated FX will be crossed' end end
   if #items>0 and pre and pre>=items[1].fx then return false,'PRE must precede the strip' end
+  -- Initial chain migration is different from editing an existing strip.
+  if r.GetPlayState()~=0 then return false,'Stop playback before creating a strip container' end
   return transaction(t,'ReaNuage create channel strip container',function()
     local pos=#items>0 and items[1].fx or (pre and pre+1 or 0)
     if not pre then
