@@ -7681,10 +7681,13 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
   const bool compactPan=!focused&&!pluginEditing&&compactStereoBank();
   const int overview=Y(5),nameDesign=mixNameY(compactPan),names=Y(nameDesign),meters=Y(nameDesign+NuageNameSectionH),encoder=Y(690);
   const COLORREF chassis=mixColor(base,rgb(10,12,14),.40);
-  const COLORREF encoderFace=mixColor(base,rgb(10,12,14),.57);
-  const COLORREF encoderWell=mixColor(encoderFace,rgb(5,7,9),.48);
+  // The strip tint continues through the encoders; only the value and
+  // switch instruments have their own recessed surfaces.
+  const auto stripFace=[&](int i){return shade(base,i%2?-7:0);};
+  const COLORREF focusFace=shade(base,-38);
+  const COLORREF encoderWell=mixColor(base,rgb(8,9,11),.78);
   const COLORREF encoderInk=contrastInk(encoderWell);
-  rect(dc,0,0,width,height,focused||pluginEditing?shade(base,-38):chassis);
+  rect(dc,0,0,width,height,focused||pluginEditing?focusFace:chassis);
   MediaTrack* focus=unitFocusTrack(panel);
   // Blank bank positions retain only the console chassis. Keep a separate
   // assignment mask so channel content/footer cannot draw over them.
@@ -7702,9 +7705,8 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
     if(!focused&&!pluginEditing&&tr){
     const bool selected=tr&&apiGetVal&&apiGetVal(tr,"I_SELECTED")>0.5;
     selectedBank[i]=selected;
-    // Full-width alternating columns; no dark vertical trench between
-    // neighboring rack cells. The encoder section alone has a hard seam.
-    rect(dc,x,overview,w,encoder-overview,shade(base,i%2?-7:0));
+    // One continuous alternating channel background, racks to encoders.
+    rect(dc,x,overview,w,height-overview,stripFace(i));
     if(selected)rect(dc,x+4,meters+3,w-8,encoder-meters-6,mixColor(base,header,.10));
     for(int r=0;r<RackCount;++r){
       if(!rackHeaderVisible(r))continue;
@@ -7929,7 +7931,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
       paintLiveMeter(dc,g_liveMeters[panel][i],panel,i);
     }
     } // Normal multi-channel rack, panner and meter layer.
-    rect(dc,x,encoder,w,height-encoder,encoderFace);
+    const COLORREF encoderFace=focused||pluginEditing?focusFace:stripFace(i);
     Param p{"","--",0.0};
     if(PluginEdit::active(panel))p=PluginEdit::read(panel,i);
     else if(focused)p=focusRead(focus,focusCell(focus,panel,i));
@@ -7951,11 +7953,10 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
         if(b.valid())p={std::string("F: ")+b.title,flipValue(b),flipNorm(b)};
         else p={"F: --","--",0.};
       }
-      // Recessed, flat display with separate title, value and level track.
-      // The accent never sits behind the value text, so every knobset is legible.
-      const int bx=x+7,bw=std::max(1,w-14),by=encoder+Y(24),bh=std::max(1,Y(22));
+      // The name is printed directly on the strip. Restore the full
+      // horizontal value bar with its readout overlaid on the color fill.
+      const int bx=x+7,bw=std::max(1,w-14),by=encoder+Y(24),bh=std::max(1,Y(26));
       const int ty=encoder+Y(6),th=std::max(1,Y(17));
-      rect(dc,bx,ty,bw,th,encoderFace);
       rect(dc,bx,by,bw,bh,encoderWell);
       const auto sw=PluginEdit::active(panel)?EncoderSwitch{"ON",PluginEdit::isToggle(panel,i),p.norm>=.5}:focused?focusSwitch(focus,focusCell(focus,panel,i),panel,i):encoderSwitch(tr,panel,i);
       const int swW=sw.available?std::min(bw,std::max(w/2,Y(42))):0;
@@ -7968,24 +7969,24 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
         rect(dc,sx,sy,swW,sh,sbg);
         label(dc,sw.label,sx+1,sy,std::max(1,swW-2),sh,font(10),contrastInk(sbg),true,true);
       }
-      const int barY=encoder+Y(47),barH=std::max(1,Y(3));
-      rect(dc,bx,barY,bw,barH,mixColor(encoderWell,accent,.30));
       const int shapeChoice=focused?focusShapeChoice(focus,panel,i):-1;
       if(shapeChoice>=0&&i>=2){const int pf=surroundPanFX(focus);p={"Z SHAPE",panShapeLabel(focus,pf,shapeChoice,panShapeSteps(focus,pf)),0.};}
       if(p.value!="--"){
         const int fill=(int)std::lround(bw*clamp01(p.norm));
         if(fill>0){
-          rect(dc,bx,barY,fill,barH,accent);
+          rect(dc,bx,by,std::clamp(fill,0,bw),bh,accent);
         }
       }
-      if(g_gpuPaintPanel>=0)g_gpu[g_gpuPaintPanel].addText(p.value,bx,by,bw,g_flip?bh/2:bh,font(g_flip?11:13),encoderInk,0,true);
-      else label(dc,p.value,bx,by,bw,g_flip?bh/2:bh,font(g_flip?11:13),encoderInk,true,true);
+      // Keep the value legible even where the text crosses bright fill.
+      const int valueH=g_flip?bh/2:bh,valueFont=font(g_flip?11:13);
+      label(dc,p.value,bx+1,by+1,bw,valueH,valueFont,rgb(5,7,9),true,true);
+      label(dc,p.value,bx,by,bw,valueH,valueFont,encoderInk,true,true);
       if(g_flip&&tr&&apiGetVal){
         const double vol=surfaceVolume(tr);char v[40]{};
         if(vol>0)std::snprintf(v,sizeof(v),"ENC VOL %+.1f dB",ampDB(vol));
         else std::snprintf(v,sizeof(v),"ENC VOL -inf");
-        if(g_gpuPaintPanel>=0)g_gpu[g_gpuPaintPanel].addText(v,bx,by+bh/2,bw,bh-bh/2,font(10),encoderInk);
-        else label(dc,v,bx,by+bh/2,bw,bh-bh/2,font(10),encoderInk,true);
+        label(dc,v,bx+1,by+bh/2+1,bw,bh-bh/2,font(10),rgb(5,7,9),true);
+        label(dc,v,bx,by+bh/2,bw,bh-bh/2,font(10),encoderInk,true);
       }
     }
     if(focused||pluginEditing)line(dc,x,encoder+Y(4),x,encoder+Y(65),shade(encoderFace,-14));
@@ -8085,16 +8086,14 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
   // F1..F8 when the upper eight pages are active.
   if(PluginEdit::active(panel)){
     const int fy=encoder+Y(65),fh=std::max(1,height-fy-1),fx=PluginEdit::resolve(panel);
-    rect(dc,0,fy,width,fh,chassis);
     const auto title=(fx>=0?insertName(PluginEdit::units[panel].track,fx):std::string("PLUG-IN"))+"   |   PAGE "+std::to_string(PluginEdit::current(panel)+1)+" / "+std::to_string(PluginEdit::count(panel))+"   |   CLICK TO EDIT MAP";
-    label(dc,title,0,fy,width,fh,font(10),contrastInk(chassis),true);
+    label(dc,title,0,fy,width,fh,font(10),contrastInk(focusFace),true);
   }else if(!focused&&assignedRight>0){
     const auto pages=activeKnobset(panel);
     if(pages.page&&pages.count>1){
       const int fy=encoder+Y(65),fh=std::max(1,height-fy-1);
       const std::string pageText="PAGE "+std::to_string(*pages.page+1)+" / "+std::to_string(pages.count);
-      rect(dc,0,fy,assignedRight,fh,chassis);
-      label(dc,pageText,0,fy,assignedRight,fh,font(9),contrastInk(chassis),true);
+      label(dc,pageText,0,fy,assignedRight,fh,font(9),contrastInk(base),true);
     }
   }
   if(!focused&&!pluginEditing){
@@ -8102,7 +8101,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
     // positions. No dummy titles, controls, or per-channel outlines.
     for(int i=0;i<8;++i)if(!assigned[i]){
       const int x=i*width/8,right=(i+1)*width/8,w=right-x;
-      rect(dc,x,overview,w,encoder-overview,shade(base,i%2?-7:0));
+      rect(dc,x,overview,w,height-overview,stripFace(i));
       for(int r=0;r<RackCount;++r){
         if(!rackHeaderVisible(r))continue;
         const int top=Y(rackHeaderTop(r)),hh=std::max(1,Y(rackHeaderTop(r)+18)-top);
@@ -8118,7 +8117,6 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
       }
       rect(dc,x+4,names+Y(6),w-8,std::max(1,meters-names-Y(12)),shade(base,-5));
       rect(dc,x+4,meters+Y(5),w-8,std::max(1,encoder-meters-Y(10)),shade(base,i%2?-5:4));
-      rect(dc,x,encoder,w,height-encoder,encoderFace);
     }
     // Thin separator ONLY through rack header bands and the track title.
     // Expanded rack bodies use alternating tint and uninterrupted rules.
@@ -8129,8 +8127,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
         line(dc,x,top,x,bottom,mixColor(header,base,.42));
       }
       line(dc,x,names+Y(6),x,meters-Y(6),shade(base,-10));
-      const int end=encoder+Y(65);
-      line(dc,x,encoder+Y(4),x,end,shade(encoderFace,-14));
+      // Alternating strip tints already separate the encoder cells.
     }
     // Dark breathing room and single matte rails, retaining exact physical
     // strip centers and matching the shared rack hit-test coordinates.
@@ -8139,7 +8136,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
     consoleSectionFrame(dc,width,overview,names-gap,base,header,7);
     consoleSectionFrame(dc,width,names+gap,meters-gap,base,header,5);
     consoleSectionFrame(dc,width,meters+gap,encoder-gap,base,header,7);
-    consoleSectionFrame(dc,width,encoder+gap,height,encoderFace,header,5);
+    consoleSectionFrame(dc,width,encoder+gap,height,base,header,5);
     for(int i=0;i<8;++i)if(selectedBank[i]){
       const int x=i*width/8,right=(i+1)*width/8;
       // Stay outside the live GR gutter (x+3) and volume readout.
