@@ -1439,6 +1439,7 @@ static void qAuto(MediaTrack* t,int v){
 
 static int g_midiPorts[8]{-1,-1,-1,-1,-1,-1,-1,-1}; // QCon 1, QCon 2, Artist Transport (in/out)
 static bool g_bankFollowsSelection=false;
+static bool g_autoFocusEQEditor=true; // Preserve the existing native ReaEQ behavior by default.
 static std::string midiSettingsPath(){
   char path[MAX_PATH]{};
   GetModuleFileNameA(g_dll,path,MAX_PATH);
@@ -1494,6 +1495,7 @@ static void reportPerf(bool force=false){
 static void readMidiSettings(){
   const std::string path=midiSettingsPath();
   g_bankFollowsSelection=GetPrivateProfileIntA("Navigation","BankFollowsSelection",0,path.c_str())!=0;
+  g_autoFocusEQEditor=GetPrivateProfileIntA("Display","AutoOpenEQFocusEditor",1,path.c_str())!=0;
   for(int i=0;i<8;++i){
     const std::string key="Port"+std::to_string(i);
     g_midiPorts[i]=GetPrivateProfileIntA("MIDI",key.c_str(),-1,path.c_str());
@@ -5610,6 +5612,12 @@ static RECT focusEQBounds(int width,int height){
  return RECT{cx,Y(275),cx+cw,Y(655)};
 }
 static void serviceFocusEQ(){
+ if(!g_autoFocusEQEditor){
+   // Close only editors opened by this focus session; restore a manually
+   // opened editor's original position instead of closing it.
+   for(int u=0;u<2;++u)if(focusEQWindow[u].track.track)closeFocusEQ(u);
+   return;
+ }
  if(!PluginEdit::floating||!apiFXShow||!apiFXGUID)return;
  for(int u=0;u<2;++u){
   auto& a=focusEQWindow[u];auto* t=unitFocusTrack(u);
@@ -6807,20 +6815,45 @@ static std::vector<StripVisualControl> stripVisualControls(MediaTrack* tr,int m,
   }
   return controls;
 }
-static void paintStripKnob(HDC dc,int cx,int cy,int r,double n,COLORREF base,COLORREF ink){
+// Parameter-family tint is independent of the module's enabled state
+// and the physical encoder assignment. Unknown parameters use neutral caps.
+static COLORREF stripKnobCap(const std::string& id,const std::string& label){
+  const std::string key=lowerParam(id+" "+label),name=lowerParam(label);
+  const auto has=[&](const char* s){return key.find(s)!=std::string::npos;};
+  if(has("freq")||has("hpf")||has("lpf")||has("filter")||has("cutoff")||has("bandwidth")||name=="q"||name=="lf"||name=="hf")return rgb(62,142,82);
+  if(has("attack")||has("range")||has("drive")||has("output")||has("ceiling"))return rgb(153,66,62);
+  if(has("threshold")||has("release")||has("input")||has("level")||has("hold"))return rgb(59,112,158);
+  return rgb(112,119,122);
+}
+static void paintStripKnob(HDC dc,int cx,int cy,int r,double n,COLORREF base,COLORREF cap){
   if(r<3)return;
-  if(g_gpuPaintPanel>=0){
-    auto& out=g_gpu[g_gpuPaintPanel];out.addEllipse(cx+.5f,cy+.5f,float(r),mixColor(base,ink,.15),mixColor(base,ink,.35),1.f);
-    const double a=(-135.+270.*clamp01(n))*3.141592653589793/180.;const int r0=std::max(1,r-6),r1=std::max(2,r-2);
-    out.addLine(float(cx+.5+std::sin(a)*r0),float(cy+.5-std::cos(a)*r0),float(cx+.5+std::sin(a)*r1),float(cy+.5-std::cos(a)*r1),ink,2.f);return;
+  // Shared geometry for GDI and Direct2D: a recessed shadow, raised rim,
+  // sloped shoulder and satin cap lit from above. Remain within the cell.
+  auto disc=[&](int x,int y,int radius,COLORREF fill){
+    if(radius<1)return;
+    if(g_gpuPaintPanel>=0){if(g_gpuRecording)g_gpu[g_gpuPaintPanel].addEllipse(x+.5f,y+.5f,float(radius),fill);return;}
+    auto pen=SelectObject(dc,GetStockObject(NULL_PEN));auto brush=SelectObject(dc,cachedBrush(fill));
+    Ellipse(dc,x-radius,y-radius,x+radius+1,y+radius+1);
+    SelectObject(dc,brush);SelectObject(dc,pen);
+  };
+  const COLORREF shadow=shade(base,-38),rim=rgb(174,184,187),rimDark=rgb(68,76,79);
+  disc(cx,cy+1,r,shadow);
+  if(r>=7){
+    disc(cx,cy,r-1,rim);
+    disc(cx,cy+1,r-2,rimDark);
+    disc(cx,cy,r-3,shade(cap,-30));
+    disc(cx,cy-1,r-4,cap);
+    if(r>=10)disc(cx,cy-2,r-5,mixColor(cap,rgb(235,239,242),.14));
+  }else{
+    disc(cx,cy,r-1,rim);
+    disc(cx,cy,r-2,cap);
   }
-  auto pen=SelectObject(dc,cachedPen(mixColor(base,ink,.35),1));
-  auto brush=SelectObject(dc,cachedBrush(mixColor(base,ink,.15)));
-  Ellipse(dc,cx-r,cy-r,cx+r+1,cy+r+1);
-  SelectObject(dc,brush);SelectObject(dc,pen);
   const double a=(-135.+270.*clamp01(n))*3.141592653589793/180.;
-  const int r0=std::max(1,r-6),r1=std::max(2,r-2);
-  line(dc,cx+(int)std::lround(std::sin(a)*r0),cy-(int)std::lround(std::cos(a)*r0),cx+(int)std::lround(std::sin(a)*r1),cy-(int)std::lround(std::cos(a)*r1),ink,2);
+  const int r0=std::max(1,r/4),r1=std::max(2,r-3);
+  const int x0=cx+(int)std::lround(std::sin(a)*r0),y0=cy-(int)std::lround(std::cos(a)*r0);
+  const int x1=cx+(int)std::lround(std::sin(a)*r1),y1=cy-(int)std::lround(std::cos(a)*r1);
+  line(dc,x0+1,y0+1,x1+1,y1+1,shade(cap,-42),2);
+  line(dc,x0,y0,x1,y1,rgb(242,246,248),r>=7?2:1);
 }
 // A Focus module card uses the same explicit geometry as Channel Settings.
 // No encoder-layer or encoder-order input is accepted here. Keep switches
@@ -6862,7 +6895,7 @@ static void paintFocusSettingsControls(HDC dc,MediaTrack* tr,int panel,int strip
       const int textH=std::max(1,std::min(fs+1,kh/3));
       const int radius=std::max(0,std::min({18,bw/2-3,(kh-2*textH-2)/2}));
       if(index>=0&&value.value!="--"&&radius>=3)
-        paintStripKnob(dc,bx+bw/2,by+radius+1,radius,value.norm,base,fg);
+        paintStripKnob(dc,bx+bw/2,by+radius+1,radius,value.norm,base,stripKnobCap(p->id,p->label));
       if(kh>=2*textH){
         label(dc,p->label,bx+1,by+kh-2*textH,bw-2,textH,fs,fg,true);
         label(dc,value.value,bx+1,by+kh-textH,bw-2,textH,fs,fg,true,true);
@@ -6889,15 +6922,8 @@ static void paintStripBody(HDC dc,MediaTrack* tr,int panel,int strip,int m,int x
   const COLORREF fg=mixColor(ink,contrastInk(base),.65),well=shade(base,-25);
   int top=y+2;
   const auto* settings=focus?stripModel(tr,m):nullptr;
-  if(focus&&panel>=0){
-    int gh=std::max(12,h/4);
-    if(settings){
-      int sr=0;for(int row=1;row<=settings->settings.rows;++row)sr+=focusSettingsSwitchRows(settings->settings,row);
-      const int need=settings->settings.rows*30+sr*12+16;
-      gh=std::max(12,std::min(gh,h-need));
-    }
-    paintStripResponse(dc,tr,m,x+2,top,w-4,gh,base,fg);top+=gh+3;
-  }
+  // Dynamics modules are instruments, not transfer-curve plots. Reserve
+  // their available height for the actual controls and live GR indicator.
   if(meterGR(tr,m)>=0){
     const int mh=std::clamp(h/35,3,6);
     const COLORREF grBg=themeColor("vu_gr_bgcol",well),grInk=themeColor("vu_gr_fgcol",rgb(208,45,49));
@@ -6936,7 +6962,7 @@ static void paintStripBody(HDC dc,MediaTrack* tr,int panel,int strip,int m,int x
     if(c.param<0||c.read.value=="--")continue;
     const int textH=std::max(6,std::min(fs+1,rowH/3)),radius=std::max(0,std::min({focus?18:13,bw/2-3,(rowH-2*textH-2)/2}));
     const int cy=by+radius+1;
-    if(radius>=3)paintStripKnob(dc,bx+bw/2,cy,radius,c.read.norm,base,fg);
+    if(radius>=3)paintStripKnob(dc,bx+bw/2,cy,radius,c.read.norm,base,stripKnobCap(c.id,c.read.title));
     label(dc,c.read.title,bx+1,by+rowH-2*textH,bw-2,textH,fs,fg,true);
     label(dc,c.read.value,bx+1,by+rowH-textH,bw-2,textH,fs,fg,true,true);
     hit(c,bx,by,bw,rowH);
@@ -7931,7 +7957,10 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
       paintLiveMeter(dc,g_liveMeters[panel][i],panel,i);
     }
     } // Normal multi-channel rack, panner and meter layer.
-    const COLORREF encoderFace=focused||pluginEditing?focusFace:stripFace(i);
+    // Focus and plug-in editing use the same physical encoder cells as
+    // Inline; do not replace their strip tints with the dark focus canvas.
+    const COLORREF encoderFace=stripFace(i);
+    if(focused||pluginEditing)rect(dc,x,encoder,w,height-encoder,encoderFace);
     Param p{"","--",0.0};
     if(PluginEdit::active(panel))p=PluginEdit::read(panel,i);
     else if(focused)p=focusRead(focus,focusCell(focus,panel,i));
@@ -7956,7 +7985,9 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
       // The name is printed directly on the strip. Restore the full
       // horizontal value bar with its readout overlaid on the color fill.
       const int bx=x+7,bw=std::max(1,w-14),by=encoder+Y(24),bh=std::max(1,Y(26));
-      const int ty=encoder+Y(6),th=std::max(1,Y(17));
+      // Small assignment-color LED at the top of each active encoder.
+      const int ty=encoder+Y(10),th=std::max(1,Y(13));
+      rect(dc,bx,encoder+Y(5),bw,std::max(1,Y(3)),accent);
       rect(dc,bx,by,bw,bh,encoderWell);
       const auto sw=PluginEdit::active(panel)?EncoderSwitch{"ON",PluginEdit::isToggle(panel,i),p.norm>=.5}:focused?focusSwitch(focus,focusCell(focus,panel,i),panel,i):encoderSwitch(tr,panel,i);
       const int swW=sw.available?std::min(bw,std::max(w/2,Y(42))):0;
@@ -7989,7 +8020,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
         label(dc,v,bx,by+bh/2,bw,bh-bh/2,font(10),encoderInk,true);
       }
     }
-    if(focused||pluginEditing)line(dc,x,encoder+Y(4),x,encoder+Y(65),shade(encoderFace,-14));
+    // Alternating strip tints separate all eight encoder cells in every mode.
   }
   if(focused&&!pluginEditing){
     // Nuage Channel Settings: constant selected-track overview, fixed
@@ -8003,7 +8034,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
     label(dc,std::string("Channel: ")+(focus?trackName(focus,0):"No channel selected"),contentX,Y(12),contentW,Y(34),font(22),contrastInk(shade(base,-38)),true,true);
     paintChannelOverview(dc,focus,panel,contentX,panelTop,contentW,Y(218),base,ink);
     const int focusEQFX=channelEQFX(focus);
-    const bool nativeEQFocus=(rack==RackEQ||rack==RackPre)&&surfaceReaEQ(focus,focusEQFX);
+    const bool nativeEQFocus=g_autoFocusEQEditor&&(rack==RackEQ||rack==RackPre)&&surfaceReaEQ(focus,focusEQFX);
     if(!nativeEQFocus)paintChannelMiniGraphs(dc,focus,panel,contentX,Y(274),contentW,Y(83),base,ink);
     const int mt=Y(75),mb=panelBottom-Y(28),mx=contentRight+Y(12),mr=std::min(width-Y(2),mx+Y(78)),scaleW=std::max(5,Y(10)),arrowW=std::max(4,Y(7));
     const int barsX=mx+scaleW+Y(2),barsW=std::max(1,mr-barsX-arrowW-Y(3));
@@ -8081,13 +8112,17 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
       }
     }
   }
-  if(focused||pluginEditing)line(dc,0,encoder,width,encoder,edge);
+  if(focused||pluginEditing){
+    const int gap=std::max(1,Y(3));
+    rect(dc,0,encoder-gap,width,2*gap,chassis);
+    consoleSectionFrame(dc,width,encoder+gap,height,base,header,5);
+  }
   // The small unused footer below the encoder values disambiguates
   // F1..F8 when the upper eight pages are active.
   if(PluginEdit::active(panel)){
     const int fy=encoder+Y(65),fh=std::max(1,height-fy-1),fx=PluginEdit::resolve(panel);
     const auto title=(fx>=0?insertName(PluginEdit::units[panel].track,fx):std::string("PLUG-IN"))+"   |   PAGE "+std::to_string(PluginEdit::current(panel)+1)+" / "+std::to_string(PluginEdit::count(panel))+"   |   CLICK TO EDIT MAP";
-    label(dc,title,0,fy,width,fh,font(10),contrastInk(focusFace),true);
+    label(dc,title,0,fy,width,fh,font(10),contrastInk(base),true);
   }else if(!focused&&assignedRight>0){
     const auto pages=activeKnobset(panel);
     if(pages.page&&pages.count>1){
@@ -9467,7 +9502,7 @@ static void paintGraphs(HDC dc){
   for(int i=0;i<5;++i){int xx=gx+3+(int)std::lround(nuageCurve::hzToX(hz[i])*(gw-7));label(dc,names[i],xx-25,370,50,19,11,muted,true);}
   if(fx>=0&&apiFXGetEnabled&&!apiFXGetEnabled(tr,fx))label(dc,"FX BYPASSED",gx+gw-130,139,130,22,12,muted,true,true);
  }else if(sub==2){
-  // Reuse the existing transfer curve and actual plug-in GR reader.
+  // Reuse the shared module controls and actual plug-in GR reader.
   // panel=-1 prevents the Master from touching either QCon meter list.
   const int mod=std::clamp(processingPage,0,4);
   const auto order=stripOrder(tr);int j=0;
@@ -11090,6 +11125,14 @@ static LRESULT CALLBACK midiConfigProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
     if(g_bankFollowsSelection)requestSelectionBank(channelSettingsSelection());
     return 0;
   }
+  if(msg==WM_COMMAND&&LOWORD(wp)==4109&&HIWORD(wp)==BN_CLICKED){
+    g_autoFocusEQEditor=SendMessageA(GetDlgItem(hwnd,4109),BM_GETCHECK,0,0)==BST_CHECKED;
+    const auto path=midiSettingsPath();
+    WritePrivateProfileStringA("Display","AutoOpenEQFocusEditor",g_autoFocusEQEditor?"1":"0",path.c_str());
+    serviceFocusEQ();
+    redrawNuageRacks();
+    return 0;
+  }
   if(msg==WM_COMMAND && HIWORD(wp)==CBN_SELCHANGE){
     const int which=LOWORD(wp)-4100;
     if(which>=0 && which<8){
@@ -11114,7 +11157,7 @@ static HWND showSurfaceConfig(const char*,HWND parent,const char*){
   }
   readMidiSettings();
   HWND panel=CreateWindowExA(0,"ReaNuageMIDIPorts","",
-                WS_CHILD|WS_VISIBLE,0,0,460,304,parent,nullptr,g_dll,nullptr);
+                WS_CHILD|WS_VISIBLE,0,0,460,328,parent,nullptr,g_dll,nullptr);
   if(!panel)return nullptr;
   const char* titles[8]={"QCon 1 MIDI Input","QCon 1 MIDI Output",
                            "QCon 2 MIDI Input","QCon 2 MIDI Output",
@@ -11146,8 +11189,11 @@ static HWND showSurfaceConfig(const char*,HWND parent,const char*){
   HWND follow=CreateWindowExA(0,"BUTTON","Bank follows track selection",WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_AUTOCHECKBOX,
       8,248,430,24,panel,(HMENU)(INT_PTR)4108,g_dll,nullptr);
   SendMessageA(follow,BM_SETCHECK,g_bankFollowsSelection?BST_CHECKED:BST_UNCHECKED,0);
+  HWND autoEQ=CreateWindowExA(0,"BUTTON","Open EQ plug-in editor in EQ / Pre Focus",WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_AUTOCHECKBOX,
+      8,272,430,24,panel,(HMENU)(INT_PTR)4109,g_dll,nullptr);
+  SendMessageA(autoEQ,BM_SETCHECK,g_autoFocusEQEditor?BST_CHECKED:BST_UNCHECKED,0);
   CreateWindowExA(0,"STATIC","Re-add this surface after changing MIDI ports.",
-      WS_CHILD|WS_VISIBLE,8,278,430,20,panel,nullptr,g_dll,nullptr);
+      WS_CHILD|WS_VISIBLE,8,302,430,20,panel,nullptr,g_dll,nullptr);
   return panel;
 }
 #include "soft_key_native_actions.h"
