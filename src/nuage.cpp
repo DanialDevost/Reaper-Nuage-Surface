@@ -7680,7 +7680,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
   const bool pluginEditing=PluginEdit::active(panel);
   const bool compactPan=!focused&&!pluginEditing&&compactStereoBank();
   const int overview=Y(5),nameDesign=mixNameY(compactPan),names=Y(nameDesign),meters=Y(nameDesign+NuageNameSectionH),encoder=Y(690);
-  const COLORREF chassis=mixColor(base,rgb(10,12,14),.40);
+  const COLORREF chassis=rgb(9,9,10); // Near-black space between mixer sections.
   // The strip tint continues through the encoders; only the value and
   // switch instruments have their own recessed surfaces.
   const auto stripFace=[&](int i){return shade(base,i%2?-7:0);};
