@@ -2329,7 +2329,9 @@ static void shutdown(){close();for(auto& a:actions)if(a.registered){g_host->Regi
 }
 // Registered CVC actions share the surface's native mixer operations.
 struct ChannelViewAction {const char* id;const char* name;int op;int cmd=0;gaccel_register_t accel{};bool registered=false;int lastState=-2;};
+namespace CRPanel {static void show();static void close();static bool open();}
 static ChannelViewAction g_channelViewActions[]={
+  {"REANUAGE_CR_PANEL","ReaNuage: Toggle Control Room / Main Meter",251},
   {"REANUAGE_CR_VALIDATE","ReaNuage: Control Room - Validate native tracks",250},
   {"REANUAGE_CVC_TOGGLE_INSTRUMENT","ReaNuage: Channel View Control - Toggle Instrument Channels",160},
   {"REANUAGE_CVC_ISOLATE_INSTRUMENT","ReaNuage: Channel View Control - Show Only Instrument Channels",170},
@@ -2374,6 +2376,7 @@ static bool g_channelViewActionTimer=false;
 static void invokeChannelViewAction(int op);
 static void channelViewActionTimer();
 static int channelViewActionState(int op){
+  if(op==251)return CRPanel::open()?1:0;
   if(op>=160&&op<166)return (g_channelTypes&(1u<<(op-160)))!=0;
   if(op>=76&&op<=78)return g_channelAgent==op-75;
   if(op==45)return g_channelAgent==4;
@@ -2849,6 +2852,7 @@ static void channelViewActionTimer(){
   else refreshChannelViewActionFeedback();
 }
 static void invokeChannelViewAction(int op){
+  if(op==251){CRPanel::show();refreshChannelViewActionFeedback();return;}
   if(op==250){CRNative::showStatus();return;}
   finishWheelUndo();
   const bool recall=op>=200&&op<208,save=op>=210&&op<218;
@@ -9797,6 +9801,7 @@ static void close(){endPanJoystick();SoftKeys::close();releaseCRTalk();CRTalk::r
 }
 
 #include "control_room_persistence.h"
+#include "control_room_panel.h"
 
 // REAPER's accelerator callback is called before its normal keyboard
 // dispatch. -667 routes to the main accelerator table even when a
@@ -9811,6 +9816,7 @@ static int surfaceKeyboardAccelerator(MSG* msg,accelerator_register_t*){
   }
   const HWND target=msg->hwnd;
   auto belongs=[&](HWND w){return w&&(target==w||IsChild(w,target));};
+  if(belongs(CRPanel::window))return -667;
   if(belongs(MasterMFD::SoftKeys::dialog))return -1;
   if(belongs(MasterMFD::window)){
     // The custom search picker must receive text and navigation normally,
@@ -11199,7 +11205,7 @@ static HWND showSurfaceConfig(const char*,HWND parent,const char*){
 #include "soft_key_native_actions.h"
 static reaper_csurf_reg_t g_registration={"REANUAGE","ReaNuage - Dual QCon + Artist Transport",createSurface,showSurfaceConfig};
 extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_HINSTANCE h,reaper_plugin_info_t* rec){
-  if(!rec){CRPersistence::shutdown();SoftKeyNative::close();AutomationPanel::shutdown();unregisterSurfaceKeyboard();unregisterStationaryAction();closeWindows();g_panStrip.reset();g_meterBackground.reset();g_blueKnob.reset();g_panGraphBackground.reset();g_panDot.reset();if(g_gdiplusToken){Gdiplus::GdiplusShutdown(g_gdiplusToken);g_gdiplusToken=0;}g_host=nullptr;return 0;}
+  if(!rec){CRPanel::close();CRPersistence::shutdown();SoftKeyNative::close();AutomationPanel::shutdown();unregisterSurfaceKeyboard();unregisterStationaryAction();closeWindows();g_panStrip.reset();g_meterBackground.reset();g_blueKnob.reset();g_panGraphBackground.reset();g_panDot.reset();if(g_gdiplusToken){Gdiplus::GdiplusShutdown(g_gdiplusToken);g_gdiplusToken=0;}g_host=nullptr;return 0;}
   if(rec->caller_version!=REAPER_PLUGIN_VERSION)return 0;
   g_dll=(HINSTANCE)h;g_host=rec;
   Gdiplus::GdiplusStartupInput gdiplusInput;
