@@ -3,7 +3,7 @@
 // created or cloned here. Included after MasterMFD so its talkback gate is shared.
 namespace CRPanel {
 static HWND window=nullptr;
-static bool closing=false,docked=false,meters=false,crMeter=false,meterControls=true,holdingTalk=false;
+static bool closing=false,docked=false,meters=false,loudness=false,shortTerm=false,meterControls=true,holdingTalk=false;
 static int expanded=0,scroll=0,contentHeight=0,dragDest=-1,dragY=0;
 static double dragNorm=0.;
 static ReaProject* dragProject=nullptr;
@@ -16,7 +16,7 @@ static void (*dockRemove)(HWND)=nullptr;
 static int (*dockChild)(HWND,bool*)=nullptr;
 static constexpr const char* ident="ReaNuage_ControlRoomPanel";
 static constexpr int header=34;
-enum Op { ViewCR=1,ViewMeter,SourceMaster,SourceCR,ResetPeaks,OpenSetup,MeterControls,
+enum Op { ViewCR=1,ViewMeter,PagePeak,PageLUFS,ResetPeaks,OpenSetup,MeterControls,LufsMomentary,LufsShortTerm,ResetLufs,
           Expand=20, Volume=100,Mute=110,Destination=120,Mix=160,External=170,
           Sum=180,Monitor=190,Fold=200,Speaker=210,SpeakerGroup=230,ClearSpeaker=235,
           Dim=240,Reference=241,SetReference=242,MuteAll=243,Talk=244,MicMute=245,
@@ -49,7 +49,7 @@ static void save(){
  if(!window)return;
  auto path=windowSettingsPath();
  auto set=[&](const char* key,int v){auto a=std::to_string(v);WritePrivateProfileStringA("ControlRoomPanel",key,a.c_str(),path.c_str());};
- set("Meter",meters);set("CRMeter",crMeter);set("MeterControls",meterControls);set("Expanded",expanded);
+ set("Meter",meters);set("Loudness",loudness);set("ShortTerm",shortTerm);set("MeterControls",meterControls);set("Expanded",expanded);
  bool floating=false;
  if(!dockChild||dockChild(window,&floating)<0){
   RECT r{};if(GetWindowRect(window,&r)){set("Left",r.left);set("Top",r.top);set("Width",r.right-r.left);set("Height",r.bottom-r.top);}
@@ -161,17 +161,70 @@ static void controls(HDC dc,int x,int& y,int w,bool good){
 }
 static ReaProject* meterProject=nullptr;static std::string meterGuid;
 static std::vector<double> heldPeaks;static bool clipped=false;
+static double lufsMax[2]={-120.,-120.};
 static void resetPeaks(){heldPeaks.clear();clipped=false;}
-static MediaTrack* meterTrack(){auto* p=wheelProject();if(!p)return nullptr;return crMeter?(CRNative::valid()?CRNative::roleTrack("MAIN"):nullptr):(apiGetMasterTrack?apiGetMasterTrack(p):nullptr);}
+static void resetLufs(){lufsMax[0]=lufsMax[1]=-120.;}
+static MediaTrack* meterTrack(){return CRNative::valid()?CRNative::roleTrack("MIX_SOURCES"):nullptr;}
+// I_VUMODE is a track display setting; temporarily borrow it only while the
+// Meter view is visible. All audio/routing settings remain untouched.
+struct ModeLease{ReaProject* project=nullptr;MediaTrack* track=nullptr;std::string guid;int original=0,applied=0,wanted=-1;};
+static ModeLease modeLease;
+static bool leaseAlive(){
+ if(!modeLease.track||!modeLease.project||!apiWheelProject||!apiValidatePtr2)return false;
+ for(int i=0;;++i){auto* p=apiWheelProject(i,nullptr,0);if(!p)return false;
+  if(p==modeLease.project)return apiValidatePtr2(p,modeLease.track,"MediaTrack*")&&focusGuid(modeLease.track)==modeLease.guid;}
+}
+static void restoreMeterMode(){
+ if(leaseAlive()&&apiGetVal&&apiSetVal&&(int)apiGetVal(modeLease.track,"I_VUMODE")==modeLease.applied&&modeLease.original!=modeLease.applied)
+  apiSetVal(modeLease.track,"I_VUMODE",modeLease.original);
+ modeLease=ModeLease{};
+}
+static bool syncMeterMode(){
+ auto* p=wheelProject();auto* t=meters&&visible()?meterTrack():nullptr;
+ const int wanted=loudness?(shortTerm?20:12):2;
+ if(!t||!p||!apiGetVal||!apiSetVal||!apiGetTrackUIPeak){restoreMeterMode();return false;}
+ const auto guid=focusGuid(t);if(guid.empty()){restoreMeterMode();return false;}
+ if(modeLease.project!=p||modeLease.track!=t||modeLease.guid!=guid||modeLease.wanted!=wanted){
+  restoreMeterMode();const int original=(int)apiGetVal(t,"I_VUMODE");
+  // Clear disabled bit and stereo-only loudness flag: measure the full bus.
+  const int applied=(original&~63)|wanted;
+  if(applied!=original&&!apiSetVal(t,"I_VUMODE",applied))return false;
+  modeLease={p,t,guid,original,applied,wanted};
+ }
+ return (int)apiGetVal(t,"I_VUMODE")==modeLease.applied;
+}
+static std::string lufsText(double db){
+ if(!std::isfinite(db)||db<=-119.)return "--";
+ char b[32]{};snprintf(b,sizeof(b),"%.1f LUFS",db);return b;
+}
+static void loudnessMeter(HDC dc,MediaTrack* t,bool active,int x,int& y,int w,int height){
+ button(dc,x,y,w/2-2,24,"Momentary",LufsMomentary,!shortTerm);button(dc,x+w/2,y,w-w/2,24,"Short-term",LufsShortTerm,shortTerm);y+=28;
+ const double db=active?peakDB(peak(t,1024)):-120.;
+ const int which=shortTerm?1:0;if(active)lufsMax[which]=std::max(lufsMax[which],db);
+ const int mh=std::max(140,height-28),gw=std::max(24,std::min(70,w/3)),gx=x+(w-gw)/2,gy=y;
+ consoleSlot(dc,gx,gy,gw,mh,rgb(12,15,18),edge(),2);
+ auto py=[&](double v){return gy+mh-2-(int)std::lround(std::clamp((v+60.)/60.,0.,1.)*(mh-4));};
+ if(active){int fill=gy+mh-2-py(db);if(fill>0)rect(dc,gx+3,py(db),gw-6,fill,topColor());
+  if(lufsMax[which]>-60.)rect(dc,gx+3,py(lufsMax[which]),gw-6,1,fg());}
+ for(int tick:{0,-6,-12,-18,-24,-30,-36,-48,-60}){int yy=py(tick);
+  label(dc,std::to_string(tick),x,yy-8,gx-x-7,16,11,fg(),true);line(dc,gx-5,yy,gx-1,yy,fg());}
+ y+=mh+5;
+ label(dc,std::string(shortTerm?"Short-term  ":"Momentary  ")+lufsText(db),x,y,w,24,13,fg(),true,true);y+=26;
+ label(dc,std::string("Maximum  ")+lufsText(lufsMax[which]),x,y,w,24,12,fg(),true);y+=26;
+ button(dc,x,y,w,24,"Reset loudness maximum",ResetLufs,false,active);y+=28;
+}
 static void meter(HDC dc,int x,int& y,int w,int height){
- button(dc,x,y,w/2-2,25,"Master",SourceMaster,!crMeter);button(dc,x+w/2,y,w-w/2,25,"CR Main",SourceCR,crMeter);y+=29;
+ button(dc,x,y,w/2-2,25,"Peak",PagePeak,!loudness);button(dc,x+w/2,y,w-w/2,25,"LUFS",PageLUFS,loudness);y+=29;
  button(dc,x,y,w,24,meterControls?"Hide room controls":"Show room controls",MeterControls,meterControls);y+=28;
  auto* t=meterTrack();const int n=nchan(t);auto p=wheelProject();const auto guid=focusGuid(t);
- if(p!=meterProject||guid!=meterGuid||(int)heldPeaks.size()!=n){meterProject=p;meterGuid=guid;heldPeaks.assign(n,-120.);clipped=false;}
- title(dc,x,y,w,t?(crMeter?"CR Main - ":"Master - ")+std::to_string(n)+" ch":"Meter source unavailable");y+=25;
+ if(p!=meterProject||guid!=meterGuid||(int)heldPeaks.size()!=n){meterProject=p;meterGuid=guid;heldPeaks.assign(n,-120.);clipped=false;resetLufs();}
+ const bool active=t&&modeLease.project==p&&modeLease.guid==guid&&modeLease.track==t&&modeLease.wanted==(loudness?(shortTerm?20:12):2)&&apiGetTrackUIPeak&&apiGetVal&&(int)apiGetVal(t,"I_VUMODE")==modeLease.applied;
+ title(dc,x,y,w,t?"Mix Sources - "+std::to_string(n)+" ch":"Mix Sources unavailable");y+=25;
+ if(t&&!active){label(dc,"Meter mode unavailable",x,y,w,21,11,fg(),true);y+=23;}
+ if(loudness){loudnessMeter(dc,t,active,x,y,w,height-26);return;}
  const int mh=std::max(170,height),gx=x+34,gw=std::max(1,w-44),gy=y;
  consoleSlot(dc,gx,gy,gw,mh,rgb(12,15,18),edge(),2);
- if(apiGetTrackUIPeak&&n>0){
+ if(active&&n>0){
   for(int c=0;c<n;++c){
    const int a=gx+2+c*(gw-4)/n,b=gx+2+(c+1)*(gw-4)/n;
    const double db=peakDB(peak(t,c));heldPeaks[c]=std::max(heldPeaks[c],db);clipped=clipped||db>=0.;if(b<=a)continue;
@@ -187,7 +240,7 @@ static void meter(HDC dc,int x,int& y,int w,int height){
  y+=mh+5;
  double max=-120.;for(auto v:heldPeaks)max=std::max(max,v);
  label(dc,"Peak max  "+dbText(max),x,y,w,24,13,clipped?clipColor():fg(),true,true);y+=26;
- button(dc,x,y,w,24,"Reset peak hold",ResetPeaks,clipped,t&&apiGetTrackUIPeak);y+=28;
+ button(dc,x,y,w,24,"Reset peak hold",ResetPeaks,clipped,active);y+=28;
 }
 static void draw(HDC dc,int w,int h){
  paintProject=wheelProject();rect(dc,0,0,w,h,base());hits.clear();const int x=6,ww=std::max(1,w-12);const bool good=ready();
@@ -221,12 +274,14 @@ static void releaseTalk(){if(!holdingTalk)return;holdingTalk=false;if(!MasterMFD
 static bool dragValid(){return dragDest>=0&&wheelProject()==dragProject&&ready()&&CRLevels::track(dragDest)&&focusGuid(CRLevels::track(dragDest))==dragGuid;}
 static void finishInput(){dragDest=-1;dragProject=nullptr;dragGuid.clear();releaseTalk();}
 static void invoke(int op){
- if(op==ViewCR||op==ViewMeter){meters=op==ViewMeter;scroll=0;save();}
- else if(op==SourceMaster||op==SourceCR){crMeter=op==SourceCR;resetPeaks();save();}
- else if(op==ResetPeaks)resetPeaks();
+ if(op==ViewCR||op==ViewMeter){meters=op==ViewMeter;scroll=0;syncMeterMode();save();}
+ else if(op==PagePeak||op==PageLUFS){loudness=op==PageLUFS;scroll=0;restoreMeterMode();syncMeterMode();save();}
+ else if(op==LufsMomentary||op==LufsShortTerm){shortTerm=op==LufsShortTerm;restoreMeterMode();syncMeterMode();save();}
+ else if(op==ResetPeaks){std::fill(heldPeaks.begin(),heldPeaks.end(),-120.);clipped=false;}
+ else if(op==ResetLufs)resetLufs();
  else if(op==MeterControls){meterControls=!meterControls;scroll=0;save();}
  else if(op==OpenSetup)CRNative::showStatus();
- else if(op>=Expand&&op<=Expand+10){int s=op-Expand;if(meters){meters=false;expanded=s;scroll=0;}else expanded=expanded==s?-1:s;save();}
+ else if(op>=Expand&&op<=Expand+10){int s=op-Expand;if(meters){meters=false;restoreMeterMode();expanded=s;scroll=0;}else expanded=expanded==s?-1:s;save();}
  else if(op==Click){changed(CRClick::toggle());return;}
  else if(op==ClickGain){changed(CRClick::configureLevel(-1));return;}
  else if(op>=ClickDest&&op<ClickDest+6){changed(CRClick::toggleSend(op-ClickDest));return;}
@@ -257,7 +312,7 @@ static void invoke(int op){
  if(window)InvalidateRect(window,nullptr,FALSE);
 }
 static void close(){
- if(!window||closing)return;closing=true;auto hwnd=window;finishInput();
+ if(!window||closing)return;closing=true;auto hwnd=window;finishInput();restoreMeterMode();
  if(GetCapture()==hwnd)ReleaseCapture();save();KillTimer(hwnd,1);
  if(docked&&dockRemove)dockRemove(hwnd);docked=false;
  if(IsWindow(hwnd))DestroyWindow(hwnd);window=nullptr;hits.clear();freeBuffer();closing=false;refreshChannelViewActionFeedback();
@@ -272,7 +327,7 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
    if(holdingTalk&&(GetCapture()!=hwnd||!visible()||!MasterMFD::CRTalk::held()))releaseTalk();
    MasterMFD::CRTalk::service();
    if(dragDest>=0&&!dragValid()){dragDest=-1;if(GetCapture()==hwnd)ReleaseCapture();}
-   if(visible())InvalidateRect(hwnd,nullptr,FALSE);
+   syncMeterMode();if(visible())InvalidateRect(hwnd,nullptr,FALSE);
   }return 0;
  case WM_PAINT:{PAINTSTRUCT ps{};HDC dc=BeginPaint(hwnd,&ps);RECT r{};GetClientRect(hwnd,&r);int w=r.right,h=r.bottom;
   if(w>0&&h>0){if(ensureBuffer(dc,w,h)){draw(buffer,w,h);BitBlt(dc,0,0,w,h,buffer,0,0,SRCCOPY);}else draw(dc,w,h);}
@@ -289,7 +344,7 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
  case WM_LBUTTONUP:finishInput();if(GetCapture()==hwnd)ReleaseCapture();InvalidateRect(hwnd,nullptr,FALSE);return 0;
  case WM_CANCELMODE:case WM_CAPTURECHANGED:finishInput();return 0;
  case WM_CLOSE:close();return 0;
- case WM_DESTROY:finishInput();KillTimer(hwnd,1);if(window==hwnd)window=nullptr;freeBuffer();return 0;
+ case WM_DESTROY:finishInput();restoreMeterMode();KillTimer(hwnd,1);if(window==hwnd)window=nullptr;freeBuffer();return 0;
  }
  return DefWindowProcA(hwnd,msg,wp,lp);
 }
@@ -301,7 +356,7 @@ static void show(){
  WNDCLASSA wc{};wc.lpfnWndProc=proc;wc.hInstance=g_dll;wc.lpszClassName="ReaNuageControlRoomPanel";wc.hCursor=LoadCursor(nullptr,IDC_ARROW);
  if(!RegisterClassA(&wc)&&GetLastError()!=ERROR_CLASS_ALREADY_EXISTS)return;
  auto path=windowSettingsPath();auto get=[&](const char* k,int fallback){return (int)GetPrivateProfileIntA("ControlRoomPanel",k,fallback,path.c_str());};
- meters=get("Meter",0)!=0;crMeter=get("CRMeter",0)!=0;meterControls=get("MeterControls",1)!=0;expanded=std::clamp(get("Expanded",-1),-1,10);scroll=0;resetPeaks();meterProject=nullptr;meterGuid.clear();status.clear();
+ meters=get("Meter",0)!=0;loudness=get("Loudness",0)!=0;shortTerm=get("ShortTerm",0)!=0;meterControls=get("MeterControls",1)!=0;expanded=std::clamp(get("Expanded",-1),-1,10);scroll=0;resetPeaks();resetLufs();meterProject=nullptr;meterGuid.clear();status.clear();
  int w=std::clamp(get("Width",330),235,1600),h=std::clamp(get("Height",840),240,1800),x=get("Left",100),y=get("Top",100);
  RECT r{(LONG)x,(LONG)y,(LONG)(x+w),(LONG)(y+h)};if(!MonitorFromRect(&r,MONITOR_DEFAULTTONULL)){x=CW_USEDEFAULT;y=CW_USEDEFAULT;}
  window=CreateWindowExA(WS_EX_TOOLWINDOW,wc.lpszClassName,"ReaNuage Control Room / Main Meter",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_THICKFRAME|WS_VSCROLL,x,y,w,h,g_host->hwnd_main,nullptr,g_dll,nullptr);
