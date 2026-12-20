@@ -3,7 +3,7 @@
 // created or cloned here. Included after MasterMFD so its talkback gate is shared.
 namespace CRPanel {
 static HWND window=nullptr;
-static bool closing=false,docked=false,meters=false,crMeter=false,holdingTalk=false;
+static bool closing=false,docked=false,meters=false,crMeter=false,meterControls=true,holdingTalk=false;
 static int expanded=0,scroll=0,contentHeight=0,dragDest=-1,dragY=0;
 static double dragNorm=0.;
 static ReaProject* dragProject=nullptr;
@@ -16,7 +16,7 @@ static void (*dockRemove)(HWND)=nullptr;
 static int (*dockChild)(HWND,bool*)=nullptr;
 static constexpr const char* ident="ReaNuage_ControlRoomPanel";
 static constexpr int header=34;
-enum Op { ViewCR=1,ViewMeter,SourceMaster,SourceCR,ResetPeaks,OpenSetup,
+enum Op { ViewCR=1,ViewMeter,SourceMaster,SourceCR,ResetPeaks,OpenSetup,MeterControls,
           Expand=20, Volume=100,Mute=110,Destination=120,Mix=160,External=170,
           Sum=180,Monitor=190,Fold=200,Speaker=210,SpeakerGroup=230,ClearSpeaker=235,
           Dim=240,Reference=241,SetReference=242,MuteAll=243,Talk=244,MicMute=245,
@@ -49,7 +49,7 @@ static void save(){
  if(!window)return;
  auto path=windowSettingsPath();
  auto set=[&](const char* key,int v){auto a=std::to_string(v);WritePrivateProfileStringA("ControlRoomPanel",key,a.c_str(),path.c_str());};
- set("Meter",meters);set("CRMeter",crMeter);set("Expanded",expanded);
+ set("Meter",meters);set("CRMeter",crMeter);set("MeterControls",meterControls);set("Expanded",expanded);
  bool floating=false;
  if(!dockChild||dockChild(window,&floating)<0){
   RECT r{};if(GetWindowRect(window,&r)){set("Left",r.left);set("Top",r.top);set("Width",r.right-r.left);set("Height",r.bottom-r.top);}
@@ -165,6 +165,7 @@ static void resetPeaks(){heldPeaks.clear();clipped=false;}
 static MediaTrack* meterTrack(){auto* p=wheelProject();if(!p)return nullptr;return crMeter?(CRNative::valid()?CRNative::roleTrack("MAIN"):nullptr):(apiGetMasterTrack?apiGetMasterTrack(p):nullptr);}
 static void meter(HDC dc,int x,int& y,int w,int height){
  button(dc,x,y,w/2-2,25,"Master",SourceMaster,!crMeter);button(dc,x+w/2,y,w-w/2,25,"CR Main",SourceCR,crMeter);y+=29;
+ button(dc,x,y,w,24,meterControls?"Hide room controls":"Show room controls",MeterControls,meterControls);y+=28;
  auto* t=meterTrack();const int n=nchan(t);auto p=wheelProject();const auto guid=focusGuid(t);
  if(p!=meterProject||guid!=meterGuid||(int)heldPeaks.size()!=n){meterProject=p;meterGuid=guid;heldPeaks.assign(n,-120.);clipped=false;}
  title(dc,x,y,w,t?(crMeter?"CR Main - ":"Master - ")+std::to_string(n)+" ch":"Meter source unavailable");y+=25;
@@ -192,11 +193,12 @@ static void draw(HDC dc,int w,int h){
  paintProject=wheelProject();rect(dc,0,0,w,h,base());hits.clear();const int x=6,ww=std::max(1,w-12);const bool good=ready();
  const int saved=SaveDC(dc);IntersectClipRect(dc,0,header,w,h);
  int y=header+5-scroll;
- if(meters)meter(dc,x,y,ww,std::clamp(h-320,210,560));
+ if(meters)meter(dc,x,y,ww,std::max(170,h-(meterControls?480:190)));
  else{
   if(!good){label(dc,"Native Control Room not ready",x,y,ww,24,12,fg(),true);y+=26;button(dc,x,y,ww,25,"Validate tracks",OpenSetup);y+=29;}
   controls(dc,x,y,ww,good);
  }
+ if(!meters||meterControls){
  destination(dc,x,y,ww,1,good);destination(dc,x,y,ww,0,good);
  title(dc,x,y,ww,good?"Monitor: "+CRMonitors::selectedName():"Monitor: --");y+=24;
  std::vector<bool> monOn,monEnabled;for(int i=0;i<4;++i){monOn.push_back(good&&CRMonitors::on(i));monEnabled.push_back(good&&CRMonitors::available(i));}
@@ -206,6 +208,7 @@ static void draw(HDC dc,int w,int h){
  const bool tb=good&&(MasterMFD::CRTalk::canStart()||holdingTalk);
  button(dc,x,y,ww,30,"Talkback (hold)",Talk,holdingTalk,tb,rgb(176,84,55));y+=34;
  if(good&&MasterMFD::CRTalk::open()&&!holdingTalk){button(dc,x,y,ww,25,"Mute microphone",MicMute,true,true,rgb(153,66,62));y+=29;}
+ }
  if(!status.empty()&&GetTickCount64()<statusUntil){label(dc,status,x,y,ww,24,11,fg(),true);y+=26;}
  contentHeight=y+scroll;RestoreDC(dc,saved);
  rect(dc,0,0,w,header,shade(base(),-16));button(dc,x,4,ww/2-2,26,"Control Room",ViewCR,!meters);button(dc,x+ww/2,4,ww-ww/2,26,"Meter",ViewMeter,meters);
@@ -221,6 +224,7 @@ static void invoke(int op){
  if(op==ViewCR||op==ViewMeter){meters=op==ViewMeter;scroll=0;save();}
  else if(op==SourceMaster||op==SourceCR){crMeter=op==SourceCR;resetPeaks();save();}
  else if(op==ResetPeaks)resetPeaks();
+ else if(op==MeterControls){meterControls=!meterControls;scroll=0;save();}
  else if(op==OpenSetup)CRNative::showStatus();
  else if(op>=Expand&&op<=Expand+10){int s=op-Expand;if(meters){meters=false;expanded=s;scroll=0;}else expanded=expanded==s?-1:s;save();}
  else if(op==Click){changed(CRClick::toggle());return;}
@@ -297,7 +301,7 @@ static void show(){
  WNDCLASSA wc{};wc.lpfnWndProc=proc;wc.hInstance=g_dll;wc.lpszClassName="ReaNuageControlRoomPanel";wc.hCursor=LoadCursor(nullptr,IDC_ARROW);
  if(!RegisterClassA(&wc)&&GetLastError()!=ERROR_CLASS_ALREADY_EXISTS)return;
  auto path=windowSettingsPath();auto get=[&](const char* k,int fallback){return (int)GetPrivateProfileIntA("ControlRoomPanel",k,fallback,path.c_str());};
- meters=get("Meter",0)!=0;crMeter=get("CRMeter",0)!=0;expanded=std::clamp(get("Expanded",-1),-1,10);scroll=0;resetPeaks();meterProject=nullptr;meterGuid.clear();status.clear();
+ meters=get("Meter",0)!=0;crMeter=get("CRMeter",0)!=0;meterControls=get("MeterControls",1)!=0;expanded=std::clamp(get("Expanded",-1),-1,10);scroll=0;resetPeaks();meterProject=nullptr;meterGuid.clear();status.clear();
  int w=std::clamp(get("Width",330),235,1600),h=std::clamp(get("Height",840),240,1800),x=get("Left",100),y=get("Top",100);
  RECT r{(LONG)x,(LONG)y,(LONG)(x+w),(LONG)(y+h)};if(!MonitorFromRect(&r,MONITOR_DEFAULTTONULL)){x=CW_USEDEFAULT;y=CW_USEDEFAULT;}
  window=CreateWindowExA(WS_EX_TOOLWINDOW,wc.lpszClassName,"ReaNuage Control Room / Main Meter",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_THICKFRAME|WS_VSCROLL,x,y,w,h,g_host->hwnd_main,nullptr,g_dll,nullptr);
