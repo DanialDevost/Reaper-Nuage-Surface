@@ -8649,7 +8649,8 @@ static double (*itemValue)(MediaItem*,const char*)=nullptr;
 static HDC buffer=nullptr;static HBITMAP bitmap=nullptr;static HGDIOBJ oldBitmap=nullptr;
 static int bw=0,bh=0;
 static bool meterOnlyPaint=false;static DWORD lastModelRefresh=0;
-static MediaTrack* masterMeterTrack=nullptr;static RECT masterMeterRect{};static MeterPixels masterMeterPixels{};static COLORREF masterMeterInk=0;
+struct MasterPeakMeter {MediaTrack* track=nullptr;RECT rect{};MeterPixels pixels{};COLORREF ink=0;};
+static MasterPeakMeter masterMeters[2];
 static int meterPage=-1,meterSub=-1,meterModule=-1;
 struct Cell {int x,y,w,h;std::string name,value;int action;bool on;COLORREF color;};
 static std::vector<Cell> cells;
@@ -9347,6 +9348,10 @@ static void model(){
 // parameter bank. A change on a QCon or plug-in GUI must refresh the MFD
 // even when its corresponding parameter is not in the bottom eight cells.
 static void graphSignature(std::string& sig){
+ if(page==3&&sub==0&&CRNative::present()){
+   for(int d=0;d<2;++d){auto it=bindings.find(600+d);if(it!=bindings.end()&&routeValid(it->second.track))sig+="|crmeter:"+it->second.trackGuid+":"+std::to_string(channelCount(it->second.track));}
+ }
+
  if(page==0&&(graphPage()||sub==0)){MediaTrack* t=selected();if(routeValid(t))sig+="|meter:"+focusGuid(t)+":"+std::to_string(channelCount(t));}
  if(!graphPage())return;
  RenderCacheScope cache;
@@ -9419,8 +9424,8 @@ static void invoke(int a){
  else if(page==2&&a>=AutomationBase&&a<AutomationBase+AutomationPanel::count)AutomationPanel::execute(a-AutomationBase);
  else if(page==4&&a>=2100&&a<2100+ExtraCount)toggleExtraTransport(a-2100);
  else if((page==4||(page==3&&sub==2))&&a==2140){if(!CRClick::configureLevel(-1))routeNotice("Check CLICK track configuration");}
- else if((page==4||(page==3&&sub==2))&&a>=2141&&a<2147){if(!CRClick::toggleSend(a-2141))routeNotice("Check CLICK post-fader send");}
- else if((page==4||(page==3&&sub==2))&&a>=2151&&a<2157){if(!CRClick::configureLevel(a-2151))routeNotice("Check CLICK post-fader send or level");}
+ else if((page==4||(page==3&&(sub==0||sub==2)))&&a>=2141&&a<2147){if(!CRClick::toggleSend(a-2141))routeNotice("Check CLICK post-fader send");}
+ else if((page==4||(page==3&&(sub==0||sub==2)))&&a>=2151&&a<2157){if(!CRClick::configureLevel(a-2151))routeNotice("Check CLICK post-fader send or level");}
  else if(page==10&&faderAction(a)){
   const int op=a-FaderBase;
   if(op>=60&&op<=62)qLinkAction(op==60?0:op==61?3:4);
@@ -9472,21 +9477,22 @@ static void invoke(int a){
  }
  redrawNuageRacks();refresh(true);
 }
-static void freeBuffer(){g_gpu[2].reset();g_gpuActive[2]=false;if(buffer&&oldBitmap)SelectObject(buffer,oldBitmap);if(bitmap)DeleteObject(bitmap);if(buffer)DeleteDC(buffer);buffer=nullptr;bitmap=nullptr;oldBitmap=nullptr;bw=bh=0;meterOnlyPaint=false;masterMeterTrack=nullptr;masterMeterPixels={};g_masterLiveGR.clear();}
+static void freeBuffer(){g_gpu[2].reset();g_gpuActive[2]=false;if(buffer&&oldBitmap)SelectObject(buffer,oldBitmap);if(bitmap)DeleteObject(bitmap);if(buffer)DeleteDC(buffer);buffer=nullptr;bitmap=nullptr;oldBitmap=nullptr;bw=bh=0;meterOnlyPaint=false;for(auto& m:masterMeters)m={};g_masterLiveGR.clear();}
 static void save(){if(!window)return;WINDOWPLACEMENT wp{};wp.length=sizeof(wp);if(!GetWindowPlacement(window,&wp))return;auto ini=windowSettingsPath();auto set=[&](const char* key,int v){auto str=std::to_string(v);WritePrivateProfileStringA("Master",key,str.c_str(),ini.c_str());};set("Left",wp.rcNormalPosition.left);set("Top",wp.rcNormalPosition.top);set("Right",wp.rcNormalPosition.right);set("Bottom",wp.rcNormalPosition.bottom);set("Maximized",IsZoomed(window)?1:0);}
-static void masterMeter(HDC dc,MediaTrack* tr,int x,int y,int w,int h){
+static void masterMeter(HDC dc,MediaTrack* tr,int x,int y,int w,int h,int slot=0,bool caption=true){
+  auto& m=masterMeters[slot];
   const COLORREF bg=rgb(12,16,19);rect(dc,x,y,w,h,bg);if(!routeValid(tr))return;
-  POINT corners[2]={{x+3,y+7},{x+w-3,y+h-24}};
+  POINT corners[2]={{x+3,y+7},{x+w-3,y+h-(caption?24:4)}};
   if(!LPtoDP(dc,corners,2))return;
-  masterMeterTrack=tr;masterMeterRect={corners[0].x,corners[0].y,corners[1].x,corners[1].y};
-  masterMeterInk=themeColor("col_vudbscale",rgb(166,169,170));
+  m.track=tr;m.rect={corners[0].x,corners[0].y,corners[1].x,corners[1].y};
+  m.ink=themeColor("col_vudbscale",rgb(166,169,170));
   const int saved=SaveDC(dc);if(saved){
     SetMapMode(dc,MM_TEXT);SetWindowOrgEx(dc,0,0,nullptr);SetViewportOrgEx(dc,0,0,nullptr);
-    const auto& r=masterMeterRect;
-    paintMeterBars(dc,nullptr,tr,r.left,r.top,r.right-r.left,r.bottom-r.top,bg,masterMeterPixels,true,true,masterMeterInk,std::max(6,MulDiv(9,bh,480)));
+    const auto& r=m.rect;
+    paintMeterBars(dc,nullptr,tr,r.left,r.top,r.right-r.left,r.bottom-r.top,bg,m.pixels,true,true,m.ink,std::max(6,MulDiv(9,bh,480)));
     RestoreDC(dc,saved);
   }
-  label(dc,isSurfaceMaster(tr)?"MASTER LEVEL":"LEVEL",x,y+h-21,w,20,11,rgb(189,194,198),true,true);
+  if(caption)label(dc,isSurfaceMaster(tr)?"MASTER LEVEL":"LEVEL",x,y+h-21,w,20,11,rgb(189,194,198),true,true);
 }
 // Master meter-only drawing uses device pixels for peak bars and the
 // existing logical coordinates for its GR graph. Never repaint the UI
@@ -9501,10 +9507,16 @@ static void masterFastMeters(){
     GetUpdateRect(window,nullptr,FALSE)||page!=meterPage||sub!=meterSub||processingPage!=meterModule||
     (!g_routeNotice.empty()&&(LONG)(g_routeNoticeUntil-GetTickCount())>0))return;
   auto* tr=selected();
-  if(!routeValid(tr)||(tr!=masterMeterTrack&&g_masterLiveGR.empty()))return;
+  const bool cr=page==3&&sub==0;
+  if(!cr&&(!routeValid(tr)||(tr!=masterMeters[0].track&&g_masterLiveGR.empty())))return;
   GPUPaintScope scope(2);PerfScope perf(PerfLive);++g_meterPerf.meterTicks[2];bool dirty=false;
-  const auto& r=masterMeterRect;
-  if(tr==masterMeterTrack)dirty|=paintMeterBars(buffer,window,tr,r.left,r.top,r.right-r.left,r.bottom-r.top,rgb(12,16,19),masterMeterPixels,false,true,masterMeterInk,std::max(6,MulDiv(9,bh,480)));
+  for(int i=0;i<2;++i){
+    auto& m=masterMeters[i];const auto binding=bindings.find(i==0?601:600);
+    auto* expected=cr?(binding!=bindings.end()&&binding->second.kind==BCRNative?binding->second.track:nullptr):tr;
+    if(!m.track||m.track!=expected||!routeValid(m.track))continue;
+    const auto& r=m.rect;
+    dirty|=paintMeterBars(buffer,window,m.track,r.left,r.top,r.right-r.left,r.bottom-r.top,rgb(12,16,19),m.pixels,false,true,m.ink,std::max(6,MulDiv(9,bh,480)));
+  }
   if(!g_masterLiveGR.empty()){
     const int saved=SaveDC(buffer);if(saved){
       SetMapMode(buffer,MM_ANISOTROPIC);SetWindowExtEx(buffer,800,480,nullptr);SetViewportExtEx(buffer,bw,bh,nullptr);
@@ -9522,6 +9534,16 @@ static void masterFastMeters(){
   meterOnlyPaint=dirty;
 }
 static void paintGraphs(HDC dc){
+ if(page==3&&sub==0&&CRNative::present()){
+   rect(dc,8,78,212,314,rgb(70,73,76));nuageFrame(dc,8,78,212,314,rgb(21,23,25));
+   rect(dc,224,78,384,314,rgb(70,73,76));nuageFrame(dc,224,78,384,314,rgb(21,23,25));
+   rect(dc,612,78,180,314,rgb(55,59,63));nuageFrame(dc,612,78,180,314,rgb(21,23,25));
+   const bool ready=CRSources::ready()&&CRLevels::ready();
+   masterMeter(dc,ready?CRLevels::track(1):nullptr,82,148,132,162,0,false);
+   masterMeter(dc,ready?CRLevels::track(0):nullptr,230,148,246,162,1,false);
+   return;
+ }
+
  if(page==0&&sub==0){rect(dc,5,110,790,283,rgb(5,5,5));line(dc,312,111,312,392,rgb(82,82,82),2);line(dc,612,142,612,392,rgb(82,82,82),2);masterMeter(dc,selected(),635,181,143,174);return;}
  if(!graphPage())return;
  RenderCacheScope cache;
@@ -9599,10 +9621,11 @@ static void masterKey(HDC dc,const Cell& c,bool enabled,bool tab=false){
   label(dc,c.name,c.x+3,c.y,c.w-6,c.h,tab?11:12,fg,true,true);
 }
 static void paint(HDC dc,int w,int h){
- g_masterLiveGR.clear();masterMeterTrack=nullptr;meterPage=page;meterSub=sub;meterModule=processingPage;
+ g_masterLiveGR.clear();for(auto& m:masterMeters)m.track=nullptr;meterPage=page;meterSub=sub;meterModule=processingPage;
  if(g_gpuPaintPanel==2){g_gpu[2].clearCurves();g_gpu[2].setSceneScale(w/800.f,h/480.f);}
  const int saved=SaveDC(dc);SetMapMode(dc,MM_ANISOTROPIC);SetWindowExtEx(dc,800,480,nullptr);SetViewportExtEx(dc,w,h,nullptr);
  rect(dc,0,0,800,480,rgb(0,0,0));rect(dc,5,36,790,358,rgb(91,91,91));line(dc,5,36,795,36,rgb(149,149,149));rect(dc,3,397,794,83,rgb(46,47,46));line(dc,4,397,796,397,rgb(160,160,160),2);
+ const bool crOverview=page==3&&sub==0&&CRNative::present();
  paintGraphs(dc);paintMarkerOverview(dc);
  if(page==10&&sub==1){rect(dc,5,77,790,403,rgb(47,49,51));rect(dc,205,79,390,397,rgb(88,90,92));rect(dc,211,83,378,23,rgb(22,24,26));line(dc,218,247,582,247,rgb(27,29,30),2);}
   if(page==2){
@@ -9659,6 +9682,21 @@ static void paint(HDC dc,int w,int h){
      label(dc,c.name,c.x+57,c.y,c.w-60,c.h,13,rgb(240,240,240),false,true);continue;
    }
    if(page==0&&c.action==29302){rect(dc,c.x,c.y,c.w,c.h,rgb(14,14,14));label(dc,c.name,c.x+5,c.y,c.w-10,c.h,12,rgb(230,230,230),false,true);continue;}
+   if(crOverview&&c.y>=79&&c.y<397){
+     if(c.y==82){label(dc,c.name,c.x+4,c.y,c.w-8,c.h,12,rgb(225,229,231),false,true);continue;}
+     if(c.action>=CRBase+140&&c.action<=CRBase+143){
+       rect(dc,c.x,c.y,c.w,c.h,rgb(21,24,27));nuageFrame(dc,c.x,c.y,c.w,c.h,rgb(12,14,16));
+       label(dc,c.name,c.x+5,c.y+2,c.w-26,15,10,rgb(155,166,172),false,true);
+       label(dc,c.value,c.x+5,c.y+16,c.w-26,c.h-17,12,rgb(232,235,236),false,true);
+       label(dc,"v",c.x+c.w-22,c.y,19,c.h,13,rgb(176,187,194),true,true);continue;
+     }
+     if(c.action>=600&&c.action<602){
+       rect(dc,c.x,c.y,c.w,c.h,rgb(14,17,19));rect(dc,c.x+1,c.y+1,3,c.h-2,c.color);
+       label(dc,c.name,c.x+8,c.y,c.w/2-8,c.h,11,rgb(190,198,203),false,true);
+       label(dc,c.value,c.x+c.w/2,c.y,c.w/2-5,c.h,17,rgb(240,243,244),true,true);continue;
+     }
+     if(c.value.empty()){masterKey(dc,c,c.action!=0);continue;}
+   }
    if(c.y<35){masterKey(dc,c,c.action!=0,true);continue;}
    if(c.y<110&&c.action&&c.value.empty()){masterKey(dc,c,true,true);continue;}
    if(c.y>=110&&c.y<397&&c.action&&c.value.empty()&&!pickerAction(c.action)){
@@ -9730,9 +9768,9 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
        if(!fast){GPUPaintScope scope(2,true);paint(buffer,w,h);}
        bool presented=false;
        {PerfScope perf(PerfBlit);presented=g_gpu[2].setRamp(meterRamp(),g_rackTintRevision,meterDimRamp())&&g_gpu[2].present([&](NuageGPU::Renderer& out){
-         if(masterMeterTrack&&masterMeterPixels.channels>0){
-           const auto& r=masterMeterRect;
-           gpuPeakBars(out,masterMeterPixels,r.left,r.top,r.right-r.left,r.bottom-r.top,rgb(12,16,19),masterMeterInk,std::max(6,MulDiv(9,bh,480)),true);
+         for(const auto& m:masterMeters)if(m.track&&m.pixels.channels>0){
+           const auto& r=m.rect;
+           gpuPeakBars(out,m.pixels,r.left,r.top,r.right-r.left,r.bottom-r.top,rgb(12,16,19),m.ink,std::max(6,MulDiv(9,bh,480)),true);
          }
          out.liveScale(bw/800.f,bh/480.f);for(const auto& meter:g_masterLiveGR)gpuModuleGR(out,meter);out.liveScale(1.f,1.f);
        });}

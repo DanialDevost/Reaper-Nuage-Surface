@@ -112,6 +112,24 @@ static void crInvoke(int a){
   else if(op==208)ok=CRSources::toggleSum();
   else if(op>=210&&op<216)ok=CRSources::chooseExternal(op-210);
   else if(op>=220&&op<256)ok=CRSources::chooseDestination((op-220)/6,(op-220)%6);
+  else if(op>=140&&op<=143){
+    auto* project=wheelProject();HMENU menu=CreatePopupMenu();if(!menu)return;
+    const int d=op==140?1:0, count=op<=141?6:4;
+    for(int i=0;i<count;++i){
+      std::string name;bool available=false,active=false;
+      if(op<=141){
+        name=CRSources::categoryNames[i];active=CRSources::selected(d)==i;
+        available=CRSources::receives(d).valid&&(i==0?(CRSources::sum()||CRSources::activeCount(false)<=1):i==1?CRSources::activeCount(true)<=1:true);
+      }else if(op==142){name=std::string(1,char('A'+i))+"  "+CRMonitors::name(i);active=CRMonitors::on(i);available=CRMonitors::available(i);}
+      else{name=CRLevels::foldAvailable(i)?CRLevels::title(i):"Unused";active=CRLevels::foldOn(i);available=CRLevels::foldAvailable(i);}
+      AppendMenuA(menu,MF_STRING|(active?MF_CHECKED:0)|(available?MF_ENABLED:MF_GRAYED),i+1,name.c_str());
+    }
+    POINT pt{};GetCursorPos(&pt);const int pick=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY,pt.x,pt.y,0,window,nullptr);DestroyMenu(menu);
+    if(pick<1||pick>count||wheelProject()!=project||!CRSources::ready())return;
+    if(op<=141)ok=CRSources::chooseDestination(d,pick-1);
+    else if(op==142)ok=CRMonitors::choose(pick-1);
+    else ok=CRLevels::chooseFold(pick-1);
+  }
   else if(op>=110&&op<116)ok=CRLevels::toggleMute(op-110);
   else if(op==4)ok=CRLevels::toggleDim();
   else if(op==5){if(isAltHeld())CRLevels::configureReference();else CRLevels::toggleReference();ok=true;}
@@ -201,20 +219,26 @@ static void crNativeSourceModel(){
  }else if(page==3){
   add(8,40,400,31,"Native Control Room");add(440,40,115,31,"MAIN","",200,sub==0);add(559,40,115,31,"SPEAKERS","",201,sub==1);add(678,40,115,31,"CLICK","",202,sub==2);
   if(sub==0){
-    add(8,79,192,31,"PHONES");add(204,79,386,31,"CONTROL ROOM");add(594,79,198,31,"MONITOR");
-    add(12,118,184,30,linked?CRSources::selectedName(1):"--");dest(1,12,152,184,37,2);
-    add(208,118,378,30,linked?CRSources::selectedName(0):"--");dest(0,208,152,378,37,3);
-    vol(1,12,266,184,73,1);key(12,343,90,41,"MUTE",111,CRLevels::muted(1));key(105,343,91,41,"TB",120,CRTalk::enabled(0),CRTalk::available()&&!CRTalk::open());
-    vol(0,208,231,255,104,3);
-    key(467,231,119,33,"REF  "+CRLevels::referenceText(),5,CRLevels::referenceOn());
-    key(467,267,119,33,"DIM",4,CRLevels::dimOn(),CRLevels::dimFX()>=0&&CRLevels::fxReady(CRLevels::dimFX()));
-    key(467,303,119,33,"MUTE",110,CRLevels::muted(0));
-    key(208,343,255,41,"MUTE ALL",6,CRLevels::allMuted());key(467,343,119,41,"TALKBACK",45,CRTalk::held(),CRTalk::canStart()||CRTalk::held());
-    add(599,118,189,31,"Monitor",linked?CRMonitors::selectedName():"--");
-    for(int i=0;i<4;++i)key(599+(i%2)*95,153+(i/2)*35,92,32,std::string(1,char('A'+i))+" "+CRMonitors::name(i),20+i,CRMonitors::on(i),CRMonitors::available(i));
-    add(599,225,189,30,"Folddown",linked?CRLevels::foldName():"--");
-    for(int i=0;i<4;++i)key(599+(i%2)*95,258+(i/2)*35,92,32,CRLevels::foldAvailable(i)?CRLevels::title(i):"Unused",24+i,CRLevels::foldOn(i),CRLevels::foldAvailable(i));
-    const auto sm=CRSpeakers::resolve();key(599,343,189,41,"CLEAR SOLO",42,CRSpeakers::mask(sm)!=0,sm.valid());
+    // Meter-centric overview. Full routing matrices remain on MON SOURCE.
+    add(12,82,204,24,"PHONES");add(228,82,376,24,"CONTROL ROOM");add(616,82,172,24,"MONITOR / SOLO");
+    add(14,111,200,32,"Source",linked?CRSources::selectedName(1):"--",linked?CRBase+140:0);
+    add(230,111,372,32,"Source",linked?CRSources::selectedName(0):"--",linked?CRBase+141:0);
+    const auto phoneClick=CRClick::route(1),mainClick=CRClick::route(0);
+    add(14,149,64,34,"CLICK","",phoneClick.valid()?2142:0,CRClick::sendOn(phoneClick),rgb(47,119,191));
+    add(14,187,64,31,CRClick::sendLevel(phoneClick),"",phoneClick.valid()?2152:0);
+    vol(1,14,315,200,37,1);
+    vol(0,230,315,246,37,3);
+    key(14,357,98,31,"MUTE",111,CRLevels::muted(1));key(116,357,98,31,"TB",120,CRTalk::enabled(0),CRTalk::available()&&!CRTalk::open());
+    add(482,149,120,30,"CLICK","",mainClick.valid()?2141:0,CRClick::sendOn(mainClick),rgb(47,119,191));
+    add(482,183,120,25,CRClick::sendLevel(mainClick),"",mainClick.valid()?2151:0);
+    key(482,212,120,30,"REF "+CRLevels::referenceText(),5,CRLevels::referenceOn());
+    key(482,246,120,29,"DIM",4,CRLevels::dimOn(),CRLevels::dimFX()>=0&&CRLevels::fxReady(CRLevels::dimFX()));
+    key(482,279,120,29,"MUTE",110,CRLevels::muted(0));
+    key(230,357,182,31,"MUTE ALL",6,CRLevels::allMuted());key(418,357,184,31,"TALKBACK",45,CRTalk::held(),CRTalk::canStart()||CRTalk::held());
+    add(618,111,168,52,"Monitor",linked?CRMonitors::selectedName():"--",linked?CRBase+142:0);
+    add(618,169,168,52,"Folddown",linked?CRLevels::foldName():"--",linked?CRBase+143:0);
+    add(618,230,168,36,"SPEAKER CONTROL","",201);
+    const auto sm=CRSpeakers::resolve();key(618,274,168,40,"CLEAR SOLO",42,CRSpeakers::mask(sm)!=0,sm.valid());
     bottom(5,"Monitor",linked?CRMonitors::selectedName():"--");bottom(6,"Folddown",linked?CRLevels::foldName():"--");
   }else if(sub==1){
     add(8,79,185,31,"FOLDDOWNS");
