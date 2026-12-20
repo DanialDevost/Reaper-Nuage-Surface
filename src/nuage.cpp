@@ -19,7 +19,6 @@
 #include <vector>
 #include <map>
 #include "reaper_plugin.h"
-#include "theme_art.h"
 
 static reaper_plugin_info_t* g_host = nullptr;
 static HINSTANCE g_dll = nullptr;
@@ -4205,25 +4204,20 @@ static void slotText(HDC dc,const std::string& value,int x,int y,int w,int h,int
   DrawTextA(dc,value.c_str(),-1,&r,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX|(right?DT_RIGHT:DT_LEFT));
   SelectObject(dc,old);
 }
-static void paintSlotFill(HDC dc,const Param& p,int x,int y,int w,int h,bool bipolar,bool on,COLORREF accent,bool sendAsset=false){
+static void paintSlotFill(HDC dc,const Param& p,int x,int y,int w,int h,bool bipolar,bool on,COLORREF accent){
   if(w<2||h<2)return;
   const COLORREF base=themeColor("col_main_bg2",rgb(52,57,63)),bg=shade(base,-20);
-  const char* emptyAsset=sendAsset?"mcp_sendlist_empty.png":"mcp_fxlist_empty.png";
-  const char* activeAsset=sendAsset?(on?"mcp_sendlist_norm.png":"mcp_sendlist_mute.png"):(on?"mcp_fxlist_norm.png":"mcp_fxlist_byp.png");
-  rect(dc,x,y,w,h,bg);
-  const bool themed=ThemeArt::draw(dc,emptyAsset,x,y,w,h);
-  if(!themed)consoleSlot(dc,x,y,w,h,bg,shade(base,-31));
+  consoleSlot(dc,x,y,w,h,bg,shade(base,-31));
   if(p.value!="--"){
     const int pos=std::clamp((int)std::lround(clamp01(p.norm)*(w-2)),0,w-2),origin=bipolar?(w-2)/2:0;
     const COLORREF fill=mixColor(bg,accent,on?.82:.10);
-    const int fx=x+1+std::min(pos,origin),fw=std::abs(pos-origin);
-    if(fw>0){const int saved=SaveDC(dc);bool drawn=false;if(saved){IntersectClipRect(dc,fx,y+1,fx+fw,y+h-1);drawn=ThemeArt::draw(dc,activeAsset,x,y,w,h,fill);RestoreDC(dc,saved);}if(!drawn)rect(dc,fx,y+1,fw,h-2,fill);}
+    rect(dc,x+1+std::min(pos,origin),y+1,std::abs(pos-origin),h-2,fill);
     if(bipolar)line(dc,x+1+origin,y+1,x+1+origin,y+h-1,shade(bg,45));
   }
-  if(!themed)consoleOutline(dc,x,y,w,h,shade(base,-9),3);
+  consoleOutline(dc,x,y,w,h,shade(base,-9),3);
 }
-static void paintEQSlider(HDC dc,const Param& p,int x,int y,int w,int h,bool bipolar,bool on,int fontSize,COLORREF accent=rgb(35,140,35),const std::string& name="",bool sendAsset=false){
-  paintSlotFill(dc,p,x,y,w,h,bipolar,on,accent,sendAsset);
+static void paintEQSlider(HDC dc,const Param& p,int x,int y,int w,int h,bool bipolar,bool on,int fontSize,COLORREF accent=rgb(35,140,35),const std::string& name=""){
+  paintSlotFill(dc,p,x,y,w,h,bipolar,on,accent);
   const COLORREF base=themeColor("col_main_bg2",rgb(52,57,63)),bg=shade(base,-20);
   const COLORREF inkBase=mixColor(themeColor("col_main_text2",contrastInk(bg)),contrastInk(bg),.84);
   const COLORREF ink=on?inkBase:mixColor(inkBase,bg,.20);
@@ -4993,16 +4987,15 @@ struct MeterGradient {
   HDC dc=nullptr;HBITMAP bitmap=nullptr;HGDIOBJ old=nullptr;
   ~MeterGradient(){if(dc&&old)SelectObject(dc,old);if(bitmap)DeleteObject(bitmap);if(dc)DeleteDC(dc);}
 };
-static std::map<std::tuple<int,int,COLORREF,bool>,std::unique_ptr<MeterGradient>> g_meterGradients;
+static std::map<std::pair<int,int>,std::unique_ptr<MeterGradient>> g_meterGradients;
 // Refresh at UI cadence, not for each bar or each changed pixel.
 static void refreshRackPalette(){
   static ULONGLONG checked=0;const auto now=GetTickCount64();
   if(checked&&now-checked<200)return;checked=now;
   auto next=g_rackTint;
   for(int i=0;i<TintCount;++i)next[i]=themeColor(rackTintSpecs[i].key,rackTintSpecs[i].fallback);
-  const bool artChanged=ThemeArt::refresh();
-  if(next==g_rackTint&&!artChanged)return;
-  bool meterChanged=artChanged;for(int i=TintMeterTop;i<TintCount;++i)meterChanged|=next[i]!=g_rackTint[i];
+  if(next==g_rackTint)return;
+  bool meterChanged=false;for(int i=TintMeterTop;i<TintCount;++i)meterChanged|=next[i]!=g_rackTint[i];
   g_rackTint=next;++g_rackTintRevision;
   if(meterChanged)g_meterGradients.clear();
   for(int i=0;i<2;++i){g_livePaintPending[i]=false;if(g_windows[i])InvalidateRect(g_windows[i],nullptr,FALSE);}
@@ -5023,8 +5016,8 @@ static const std::array<DWORD,256>& meterRamp(){
   }
   return ramp;
 }
-static HDC meterGradient(HDC dc,int w,int h,COLORREF bg,bool lit){
-  const auto key=std::make_tuple(w,h,bg,lit);
+static HDC meterGradient(HDC dc,int w,int h){
+  const auto key=std::make_pair(w,h);
   auto it=g_meterGradients.find(key);
   if(it!=g_meterGradients.end())return it->second->dc;
   // Bounded cache: window resizing cannot accumulate unlimited bitmaps.
@@ -5040,20 +5033,18 @@ static HDC meterGradient(HDC dc,int w,int h,COLORREF bg,bool lit){
   auto* pixels=static_cast<DWORD*>(bits);const auto& ramp=meterRamp();
   for(int y=0;y<h;++y){
     const int k=h>1?y*255/(h-1):0;
-    const DWORD fallback=lit?ramp[k]:(DWORD(GetRValue(bg))<<16)|(DWORD(GetGValue(bg))<<8)|DWORD(GetBValue(bg));
-    for(int x=0;x<w;++x){uint32_t value=fallback;ThemeArt::meterPixel(x,y,w,h,lit,fallback,value);pixels[(size_t)y*w+x]=value;}
+    std::fill_n(pixels+(size_t)y*w,w,ramp[k]);
   }
   g->old=SelectObject(g->dc,g->bitmap);
   if(!g->old||g->old==HGDI_ERROR){g->old=nullptr;return nullptr;}
   const auto out=g->dc;g_meterGradients.emplace(key,std::move(g));return out;
 }
-static bool paintMeterSlice(HDC dc,int x,int bottom,int w,int fullH,int low,int high,COLORREF bg=RGB(0,0,0),bool lit=true){
+static bool paintMeterSlice(HDC dc,int x,int bottom,int w,int fullH,int low,int high){
   if(w<=0||fullH<=0)return false;
   low=std::clamp(low,0,fullH);high=std::clamp(high,0,fullH);
   if(high<=low)return true;
-  if(HDC gradient=meterGradient(dc,w,fullH,bg,lit))
+  if(HDC gradient=meterGradient(dc,w,fullH))
     return BitBlt(dc,x,bottom-high,w,high-low,gradient,0,fullH-high,SRCCOPY)!=0;
-  if(!lit){rect(dc,x,bottom-high,w,high-low,bg);return true;}
   // Resource exhaustion fallback retains the original clipped gradient path.
   BITMAPINFO info{};info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
   info.bmiHeader.biWidth=1;info.bmiHeader.biHeight=-256;
@@ -5097,10 +5088,9 @@ static bool paintMeterBars(HDC dc,HWND hwnd,MediaTrack* tr,int left,int top,int 
     const int h=(int)std::lround(height*(1.-nuageMeterDepth(ampDB(peak))));
     signal|=h>0;
     const int old=state.height[c];
-    if(reset)paintMeterSlice(dc,bx,bottom,barW,height,0,height,bg,false);
     if(h==old)continue;
-    if(h>old){if(!paintMeterSlice(dc,bx,bottom,barW,height,old,h,bg,true))continue;}
-    else paintMeterSlice(dc,bx,bottom,barW,height,h,old,bg,false);
+    if(h>old){if(!paintMeterSlice(dc,bx,bottom,barW,height,old,h))continue;}
+    else rect(dc,bx,bottom-old,barW,old-h,bg);
     state.height[c]=h;
     if(!reset)changedSlices[changedCount++]={bx,bottom-std::max(h,old),bx+barW,bottom-std::min(h,old)};
     dirtyTop=std::min(dirtyTop,bottom-std::max(h,old));
@@ -5303,20 +5293,18 @@ static void paintChannelOverview(HDC dc,MediaTrack* tr,int panel,int x,int y,int
       }else if(rack==RackSends&&row<8){
         const int send=nuageRouteSend(tr,row);const bool exists=auxSendValid(tr,send),pre=exists&&auxValue(tr,send,"I_SENDMODE",0)!=0;
         on=exists&&auxValue(tr,send,"B_MUTE",0)<.5;accent=rackSendColor(false,pre);
-        paintEQSlider(dc,sendRead(tr,row,false),left+3,sy,cw-6,sh,false,on,font,accent,exists?auxDestinationName(tr,send):"No Bus",true);continue;
+        paintEQSlider(dc,sendRead(tr,row,false),left+3,sy,cw-6,sh,false,on,font,accent,exists?auxDestinationName(tr,send):"No Bus");continue;
       }else if(rack==RackCues&&row<8){
         const int logical=16+row/2,send=nuageRouteSend(tr,logical);const bool exists=auxSendValid(tr,send),pre=exists&&auxValue(tr,send,"I_SENDMODE",0)!=0;
         on=exists&&auxValue(tr,send,"B_MUTE",0)<.5;accent=rackSendColor(true,pre);
         if(row%2==0)v=std::to_string(row/2+1)+"  "+(exists?auxDestinationName(tr,send):"No Bus");
-        else if(exists){paintEQSlider(dc,sendRead(tr,logical,false),left+3,sy,cw-6,sh,false,on,font,accent,"",true);continue;}
+        else if(exists){paintEQSlider(dc,sendRead(tr,logical,false),left+3,sy,cw-6,sh,false,on,font,accent);continue;}
       }else if(rack==RackVCA&&row<4){
         const int group=vcaGroup(tr);v=row==0?vcaGroupName(group):vcaLabels[row-1];on=row==0?group>0:vcaOn(tr,row-1,group);accent=rackTint(TintVCA);
       }
       const COLORREF bg=on?shade(accent,-66):shade(base,-20);
       rect(dc,left+3,sy,cw-6,sh,bg);
-      const char* art=rack==RackInserts?(v.size()>3?(on?"mcp_fxlist_norm.png":"mcp_fxlist_byp.png"):"mcp_fxlist_empty.png"):on?"mcp_fxlist_norm.png":"mcp_fxlist_empty.png";
-      ThemeArt::draw(dc,art,left+3,sy,cw-6,sh,rack==RackInserts?CLR_INVALID:on?bg:CLR_INVALID);
-      if(on&&rack!=RackInserts)rect(dc,left+3,sy,2,sh,accent);
+      if(on)rect(dc,left+3,sy,2,sh,accent);
       label(dc,v,left+7,sy,cw-12,sh,font,rack==RackInserts?themeColor(on?"mcp_fx_normal":"mcp_fx_bypassed",contrastInk(bg)):contrastInk(bg));
     }
     if(rack==selected)nuageFrame(dc,left+1,y+1,cw-2,h-2,shade(head,38));
@@ -5427,7 +5415,6 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
       if(!expanded)continue;
       const int start=designTop+20+(r==RackEQ?NuageEQGraphH:0);
       rect(dc,x+1,Y(designTop+20),w-2,Y(designTop+20+rackContentHeight(r))-Y(designTop+20),shade(base,i%2?-19:-12));
-      if(r==RackInserts||r==RackSends||r==RackCues)ThemeArt::draw(dc,r==RackInserts?"mcp_fxlist_bg.png":"mcp_sendlist_bg.png",x+1,Y(designTop+20),w-2,Y(designTop+20+rackContentHeight(r))-Y(designTop+20));
       if(r==RackEQ)paintNuageEQGraph(dc,tr,channelStripFX(tr),x+4,Y(designTop+20),w-8,Y(NuageEQGraphH-3));
       for(int slot=0;slot<rackSlots(r);++slot){
         const int pitch=rackRowHeight(r,slot),rowTop=start+rackRowTop(r,slot);
@@ -5454,9 +5441,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
           const bool current=g_routingMode&&g_routingPage==slot;
           const bool exists=!value.empty()&&value!="No Bus";
           if(exists||current){
-            const COLORREF slotColor=exists?mixColor(recess,bg,.75):recess;
-            if(!ThemeArt::draw(dc,exists?"mcp_fxlist_norm.png":"mcp_fxlist_empty.png",x+5,sy+1,w-10,std::max(1,sh-2),exists?slotColor:CLR_INVALID))consoleSlot(dc,x+5,sy+1,w-10,std::max(1,sh-2),slotColor,current?mixColor(header,ink,.5):shade(base,-15));
-            else if(current)consoleOutline(dc,x+5,sy+1,w-10,std::max(1,sh-2),mixColor(header,ink,.5),3);
+            consoleSlot(dc,x+5,sy+1,w-10,std::max(1,sh-2),exists?mixColor(recess,bg,.75):recess,current?mixColor(header,ink,.5):shade(base,-15));
             const COLORREF slotInk=contrastInk(exists?mixColor(recess,bg,.75):recess);
             label(dc,value,x+10,sy,w-32,sh,font(11),slotInk);
             if(current)label(dc,"v",right-19,sy,12,sh,font(10),slotInk,true);
@@ -5492,7 +5477,6 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
           const int group=vcaGroup(tr);const bool active=slot>0&&vcaOn(tr,slot-1,group);
           const COLORREF accent=rackTint(TintVCA),color=slot==0&&group>0?mixColor(recess,accent,.65):active?accent:recess;
           rect(dc,x+4,sy,w-8,sh,color);
-          ThemeArt::draw(dc,active||slot==0&&group>0?"mcp_fxlist_norm.png":"mcp_fxlist_empty.png",x+4,sy,w-8,sh,color);
           const std::string value=slot==0?vcaGroupName(group):vcaLabels[slot-1];
           label(dc,value,x+8,sy,w-30,sh,font(10),contrastInk(color),false,true);
           label(dc,slot==0?"v":active?"ON":"OFF",right-28,sy,24,sh,font(10),contrastInk(color),true,true);
@@ -5503,20 +5487,17 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
           const COLORREF accent=rackTint(TintInsert),color=on?accent:recess;
           const bool current=g_insertMode&&!focused&&g_insertPage==logical;
           const COLORREF slotBg=fx>=0?mixColor(recess,accent,on?.66:.20):shade(base,-22);
-          const bool themedInsert=ThemeArt::draw(dc,fx<0?"mcp_fxlist_empty.png":on?"mcp_fxlist_norm.png":"mcp_fxlist_byp.png",x+5,sy+1,w-10,std::max(1,sh-2));
-          if(!themedInsert)consoleSlot(dc,x+5,sy+1,w-10,std::max(1,sh-2),slotBg,current?mixColor(header,ink,.55):shade(base,-35));
-          else if(current)consoleOutline(dc,x+5,sy+1,w-10,std::max(1,sh-2),mixColor(header,ink,.55),3);
-          const COLORREF insertInk=themedInsert?themeColor(on?"mcp_fx_normal":"mcp_fx_bypassed",contrastInk(slotBg)):contrastInk(slotBg);
+          consoleSlot(dc,x+5,sy+1,w-10,std::max(1,sh-2),slotBg,current?mixColor(header,ink,.55):shade(base,-35));
           if(fx>=0){
-            if(current){label(dc,on?"IN":"OFF",x+5,sy,19,sh,font(9),insertInk,true);label(dc,"E",right-23,sy,18,sh,font(10),insertInk,true);}
-            label(dc,insertName(tr,fx),x+(current?26:9),sy,std::max(1,w-(current?52:18)),sh,font(10),insertInk);
-          }else if(current)label(dc,"v",right-23,sy,18,sh,font(10),insertInk,true);
+            if(current){label(dc,on?"IN":"OFF",x+5,sy,19,sh,font(9),contrastInk(slotBg),true);label(dc,"E",right-23,sy,18,sh,font(10),contrastInk(slotBg),true);}
+            label(dc,insertName(tr,fx),x+(current?26:9),sy,std::max(1,w-(current?52:18)),sh,font(10),contrastInk(slotBg));
+          }else if(current)label(dc,"v",right-23,sy,18,sh,font(10),contrastInk(slotBg),true);
         }else if(r==RackStrip){
           const int fx=channelStripFX(tr);const auto& spec=stripSpecs[slot];const bool on=stripOn(tr,fx,slot);
           const int hh=std::min(sh,std::max(1,Y(18)));
           const COLORREF accent=rackStripColor(slot);
           const COLORREF moduleBg=on?mixColor(recess,accent,.86):mixColor(base,header,.30);
-          if(!ThemeArt::draw(dc,on?"mcp_fxlist_norm.png":"mcp_fxlist_byp.png",x+5,sy+1,w-10,std::max(1,hh-2),moduleBg))consoleSlot(dc,x+5,sy+1,w-10,std::max(1,hh-2),moduleBg,mixColor(moduleBg,ink,.35),7);
+          consoleSlot(dc,x+5,sy+1,w-10,std::max(1,hh-2),moduleBg,mixColor(moduleBg,ink,.35),7);
           label(dc,spec.title,x+10,sy,w/2-9,hh,font(10),contrastInk(moduleBg),false,true);
           if(spec.meter&&on&&apiFXNormalized&&preParam(tr,fx,spec.meter)>=0){
             const int mw=std::max(1,w/2-9),mx=right-5-mw,mh=std::max(1,hh-4);
@@ -5551,21 +5532,21 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
           const int rowH=cue?std::max(1,Y(rowTop+19)-sy):sh;
           const COLORREF slotInk=mixColor(ink,contrastInk(recess),.84);
           if(exists){
-            paintSlotFill(dc,p,x+4,sy+1,w-8,std::max(1,rowH-2),pan,on,accent,true);
+            paintSlotFill(dc,p,x+4,sy+1,w-8,std::max(1,rowH-2),pan,on,accent);
             const COLORREF fg=on?slotInk:mixColor(slotInk,recess,.27);
             slotText(dc,on?"ON":"OFF",row.muteX,sy,cw,rowH,font(8),fg);
             slotText(dc,pre?"P":"F",row.preX+1,sy,cw-2,rowH,font(10),fg);
             slotText(dc,auxDestinationName(tr,send),row.nameX+2,sy,row.nameW-2,rowH,font(10),fg);
             slotText(dc,p.value,row.levelX,sy,row.levelW-2,rowH,font(10),fg,true);
           }else{
-            if(!ThemeArt::draw(dc,"mcp_sendlist_empty.png",x+4,sy+1,w-8,std::max(1,rowH-2)))consoleSlot(dc,x+4,sy+1,w-8,std::max(1,rowH-2),shade(base,-22),shade(base,-35));
+            consoleSlot(dc,x+4,sy+1,w-8,std::max(1,rowH-2),shade(base,-22),shade(base,-35));
             if(cue)slotText(dc,"Cue "+std::to_string(slot+1),x+9,sy,w-18,rowH,font(10),mixColor(slotInk,recess,.35));
           }
           if(cue){
             const int py=sy+rowH,ph=std::max(1,sh-rowH);
             if(exists){
               auto pp=sendRead(tr,logical,true);if(std::abs(pp.norm-.5)<.0001)pp.value="C";
-              paintEQSlider(dc,pp,x+4,py,w-8,ph,true,on,font(10),accent,"",true);
+              paintEQSlider(dc,pp,x+4,py,w-8,ph,true,on,font(10),accent);
             }else{
               consoleSlot(dc,x+4,py,w-8,ph,shade(base,-22),shade(base,-35));
               slotText(dc,"C",x+9,py,w-18,ph,font(10),mixColor(slotInk,recess,.35),true);
@@ -8254,7 +8235,7 @@ public:
     }
     if(transportInput){delete transportInput;transportInput=nullptr;}
     delete transportOutput;transportOutput=nullptr;
-    closeWindows();ThemeArt::clear();g_meterGradients.clear();g_panStrip.reset();g_meterBackground.reset();g_blueKnob.reset();g_yellowKnob.reset();g_filterKnob.reset();g_auxKnob.reset();g_panGraphBackground.reset();g_eqGraphBackground.reset();g_panDot.reset();
+    closeWindows();g_panStrip.reset();g_meterBackground.reset();g_blueKnob.reset();g_yellowKnob.reset();g_filterKnob.reset();g_auxKnob.reset();g_panGraphBackground.reset();g_eqGraphBackground.reset();g_panDot.reset();
   }
   const char* GetTypeString() override{return "REANUAGE";}
   const char* GetDescString() override{return "ReaNuage + dual QCon MCU + Artist Transport";}
@@ -8432,7 +8413,7 @@ static HWND showSurfaceConfig(const char*,HWND parent,const char*){
 #include "soft_key_native_actions.h"
 static reaper_csurf_reg_t g_registration={"REANUAGE","ReaNuage - Dual QCon + Artist Transport",createSurface,showSurfaceConfig};
 extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_HINSTANCE h,reaper_plugin_info_t* rec){
-  if(!rec){SoftKeyNative::close();AutomationPanel::shutdown();unregisterSurfaceKeyboard();unregisterStationaryAction();closeWindows();ThemeArt::clear();g_meterGradients.clear();g_panStrip.reset();g_meterBackground.reset();g_blueKnob.reset();g_panGraphBackground.reset();g_panDot.reset();if(g_gdiplusToken){Gdiplus::GdiplusShutdown(g_gdiplusToken);g_gdiplusToken=0;}g_host=nullptr;return 0;}
+  if(!rec){SoftKeyNative::close();AutomationPanel::shutdown();unregisterSurfaceKeyboard();unregisterStationaryAction();closeWindows();g_panStrip.reset();g_meterBackground.reset();g_blueKnob.reset();g_panGraphBackground.reset();g_panDot.reset();if(g_gdiplusToken){Gdiplus::GdiplusShutdown(g_gdiplusToken);g_gdiplusToken=0;}g_host=nullptr;return 0;}
   if(rec->caller_version!=REAPER_PLUGIN_VERSION)return 0;
   g_dll=(HINSTANCE)h;g_host=rec;
   Gdiplus::GdiplusStartupInput gdiplusInput;
@@ -8451,7 +8432,6 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
   apiUndoEnd=(void(*)(ReaProject*,const char*,int))load("Undo_EndBlock2");
   apiProjectChangeCount=(int(*)(ReaProject*))load("GetProjectStateChangeCount");
   apiThemeColor=(GetThemeColor_t)load("GetThemeColor");
-  ThemeArt::activeTheme=(decltype(ThemeArt::activeTheme))load("GetLastColorThemeFile");
   apiGetMasterTrack=(GetMasterTrack_t)load("GetMasterTrack");
   apiMasterVisibility=(GetMasterTrackVisibility_t)load("GetMasterTrackVisibility");
   apiSendCount=(GetTrackNumSends_t)load("GetTrackNumSends");
