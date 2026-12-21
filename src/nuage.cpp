@@ -272,11 +272,17 @@ static constexpr int NuageRackTop=10;
 static constexpr int NuageMixNameY=370;
 static constexpr int NuageStereoMixNameY=433;
 static constexpr int NuageNameSectionH=30;
+static constexpr int NuageSurroundPanSize=72,NuageStereoPanSize=25;
+static constexpr int NuageRackUnfoldMS=170;
+static int g_mixerSplitOffset=0; // Shared design-coordinate preference for both banks.
+static int g_mixSplitY[2]{},g_mixMeterY[2]{};
+static DWORD g_rackUnfoldStart=0;
+static bool g_rackUnfoldFinished[2]{true,true};
 static constexpr int NuageEQGraphH=60;
 static constexpr int NuageEQFieldH=17;
 static constexpr int NuageEQBandH=4*NuageEQFieldH;
 static_assert(NuageRackTop+20+NuageEQGraphH+4*NuageEQBandH<=NuageMixNameY-5,"Expanded EQ must fit above meter section");
-static_assert(NuageStereoMixNameY-NuageMixNameY==88-25,"Stereo layout must preserve meter height");
+static_assert(NuageSurroundPanSize<88,"Keep the surround plot compact");
 // Use identical design coordinates for painting and mouse hit-testing.
 static int stripRowHeight(int slot){return 20+(g_stripMode&&slot==g_stripPage?130:0);}
 static int rackRowTop(int rack,int slot){
@@ -286,11 +292,33 @@ static int rackRowHeight(int rack,int slot){return rack==RackStrip?stripRowHeigh
 static int rackContentHeight(int rack){return rackRowTop(rack,rackSlots(rack))+(rack==RackEQ?NuageEQGraphH:0);}
 // Expanded EQ occupies the existing upper zone, never the meter/pan zone.
 static bool rackHeaderVisible(int rack){if(g_openRack==RackEQ)return rack==RackEQ;if(g_openRack==RackStrip&&g_stripMode)return rack<=RackStrip;return true;}
-static int rackHeaderTop(int rack){
-  if(g_openRack==RackEQ&&rack==RackEQ)return NuageRackTop;
-  return NuageRackTop+rack*20+(g_openRack>=0&&g_openRack<rack?rackContentHeight(g_openRack):0);
+static double rackUnfoldFraction(DWORD now=GetTickCount()){
+  if(!g_rackUnfoldStart||g_openRack<0)return 1.;
+  const double t=std::clamp(double(DWORD(now-g_rackUnfoldStart))/NuageRackUnfoldMS,0.,1.);
+  const double remaining=1.-t;return 1.-remaining*remaining*remaining;
 }
-static int mixNameY(bool compactStereo){return compactStereo?NuageStereoMixNameY:NuageMixNameY;}
+static int rackRevealHeight(int rack,double fraction){
+  return (int)std::lround(rackContentHeight(rack)*fraction);
+}
+static int rackHeaderTop(int rack,double fraction=1.){
+  if(g_openRack==RackEQ&&rack==RackEQ)return NuageRackTop;
+  return NuageRackTop+rack*20+(g_openRack>=0&&g_openRack<rack?rackRevealHeight(g_openRack,fraction):0);
+}
+static int defaultMixNameY(bool compactStereo){return compactStereo?NuageStereoMixNameY:NuageMixNameY;}
+static int minMixNameY(){
+  int bottom=NuageRackTop;
+  for(int r=0;r<RackCount;++r)if(rackHeaderVisible(r))
+    bottom=std::max(bottom,rackHeaderTop(r)+(g_openRack==r?20+rackContentHeight(r):18));
+  return std::max(180,bottom+6);
+}
+static int maxMixNameY(bool compactStereo){
+  // Keep at least 80 design pixels for the actual peak meters, even at
+  // maximum rack height. The encoder area and nameplate height stay fixed.
+  return 690-25-NuageNameSectionH-30-(compactStereo?NuageStereoPanSize:NuageSurroundPanSize)-12-80;
+}
+static int mixNameY(bool compactStereo){
+  return std::clamp(defaultMixNameY(compactStereo)+g_mixerSplitOffset,minMixNameY(),maxMixNameY(compactStereo));
+}
 static int rackHit(int y,int height){
   if(height<1)return -1;
   auto Y=[height](int p){return (int)std::lround(p*height/768.0);};
@@ -302,7 +330,13 @@ static int rackHit(int y,int height){
   return -1;
 }
 static void redrawNuageRacks(){for(HWND w:g_windows)if(w)InvalidateRect(w,nullptr,FALSE);}
-static void openNuageRack(int rack){g_openRack=rack;redrawNuageRacks();}
+static void openNuageRack(int rack){
+  if(g_openRack!=rack){
+    g_rackUnfoldStart=rack>=0?GetTickCount():0;
+    for(bool& done:g_rackUnfoldFinished)done=rack<0;
+  }
+  g_openRack=rack;redrawNuageRacks();
+}
 static int g_panPage = 0;          // Nuage surround pages 1..8 plus immersive elevation
 static bool g_panMode = true;     // The initial MCU encoder assignment
 static bool g_eqMode = false;     // MCU EQ assignment, also owns filters graph
@@ -1497,6 +1531,7 @@ static void readMidiSettings(){
   const std::string path=midiSettingsPath();
   g_bankFollowsSelection=GetPrivateProfileIntA("Navigation","BankFollowsSelection",0,path.c_str())!=0;
   g_autoFocusEQEditor=GetPrivateProfileIntA("Display","AutoOpenEQFocusEditor",1,path.c_str())!=0;
+  g_mixerSplitOffset=std::clamp((int)GetPrivateProfileIntA("Display","MixerSplitOffset",0,path.c_str()),-260,90);
   for(int i=0;i<8;++i){
     const std::string key="Port"+std::to_string(i);
     g_midiPorts[i]=GetPrivateProfileIntA("MIDI",key.c_str(),-1,path.c_str());
@@ -7035,7 +7070,7 @@ static void paintFocusDynamicsKnobs(HDC dc,MediaTrack* tr,int panel,int x,int y,
 // The Nuage treatment is purely a foreground scale overlay.
 static double nuageMeterDepth(double db){return 1.0-clamp01((db+60.0)/63.0);}
 static void paintNuageMeterScale(HDC dc,int x,int top,int w,int h,int font,COLORREF bg,COLORREF ink,
-                                 int dirtyTop,int dirtyBottom,int dirtyLeft,int dirtyRight){
+                                 int dirtyTop,int dirtyBottom,int dirtyLeft,int dirtyRight,bool mutedScale){
   if(w<2||h<1||dirtyBottom<=dirtyTop||dirtyRight<=dirtyLeft)return;
   const int saved=SaveDC(dc);if(!saved)return;
   const int clipped=IntersectClipRect(dc,std::max(x,dirtyLeft),std::max(top,dirtyTop),
@@ -7045,8 +7080,8 @@ static void paintNuageMeterScale(HDC dc,int x,int top,int w,int h,int font,COLOR
   const int fs=std::max(5,std::min({font,w-2,std::max(5,h/15)}));
   // Preserve theme tint, but enforce readable contrast on dark meter wells.
   const double lum=.2126*GetRValue(ink)+.7152*GetGValue(ink)+.0722*GetBValue(ink);
-  const COLORREF number=lum<190.?mixColor(ink,RGB(255,255,255),(190.-lum)/(255.-lum)):ink;
-  const COLORREF tick=mixColor(bg,number,.73);
+  const COLORREF number=mutedScale?rgb(115,115,117):(lum<190.?mixColor(ink,RGB(255,255,255),(190.-lum)/(255.-lum)):ink);
+  const COLORREF tick=mutedScale?rgb(90,90,92):mixColor(bg,number,.73);
   const COLORREF shadow=RGB(12,12,12);
   const int halfGap=std::min((w-2)/2,std::max(3,fs*3/4));
   for(int db=0;db>=-60;db-=6){
@@ -7192,7 +7227,7 @@ static void meterDirty(HWND hwnd,int x,int y,int w,int h){
   InvalidateRect(hwnd,&r,FALSE);
 }
 static bool paintMeterBars(HDC dc,HWND hwnd,MediaTrack* tr,int left,int top,int width,int height,
-                           COLORREF bg,MeterPixels& state,bool full,bool focus,COLORREF scaleInk,int scaleFont){
+                           COLORREF bg,MeterPixels& state,bool full,bool focus,COLORREF scaleInk,int scaleFont,bool mutedScale=false){
   if(width<=0||height<=0)return false;
   const auto now=GetTickCount64();
   const int play=apiPlayState?apiPlayState():0;
@@ -7239,7 +7274,7 @@ static bool paintMeterBars(HDC dc,HWND hwnd,MediaTrack* tr,int left,int top,int 
   // The bars are drawn first. Reapply the same scale only to the changed
   // rectangle so partial 60 Hz blits cannot erase its lines or numbers.
   if(reset){
-    paintNuageMeterScale(dc,left,top,width,height,scaleFont,bg,scaleInk,top,bottom,left,left+width);
+    paintNuageMeterScale(dc,left,top,width,height,scaleFont,bg,scaleInk,top,bottom,left,left+width,mutedScale);
     meterDirty(hwnd,left,top,width,height);return true;
   }
   if(dirtyBottom>dirtyTop){
@@ -7258,7 +7293,7 @@ static bool paintMeterBars(HDC dc,HWND hwnd,MediaTrack* tr,int left,int top,int 
         if(saved){
           const int clip=ExtSelectClipRgn(dc,region,RGN_AND);
           if(clip!=ERROR){
-            paintNuageMeterScale(dc,left,top,width,height,scaleFont,bg,scaleInk,dirtyTop,dirtyBottom,dirtyLeft,dirtyRight);
+            paintNuageMeterScale(dc,left,top,width,height,scaleFont,bg,scaleInk,dirtyTop,dirtyBottom,dirtyLeft,dirtyRight,mutedScale);
             overlaid=true;
           }
           RestoreDC(dc,saved);
@@ -7268,7 +7303,7 @@ static bool paintMeterBars(HDC dc,HWND hwnd,MediaTrack* tr,int left,int top,int 
     }
     if(!overlaid)for(int i=0;i<changedCount;++i){
       const auto& r=changedSlices[i];
-      paintNuageMeterScale(dc,left,top,width,height,scaleFont,bg,scaleInk,r.top,r.bottom,r.left,r.right);
+      paintNuageMeterScale(dc,left,top,width,height,scaleFont,bg,scaleInk,r.top,r.bottom,r.left,r.right,mutedScale);
     }
     meterDirty(hwnd,dirtyLeft,dirtyTop,dirtyRight-dirtyLeft,dirtyBottom-dirtyTop);return true;
   }
@@ -7365,12 +7400,12 @@ static bool paintFocusSides(HDC dc,HWND hwnd,FocusMeter& m,bool full){
 static void paintLiveMeter(HDC dc,LiveMeterLayout& l,int panel,int strip){
   if(!routeValid(l.tr)||l.bottom<=l.top)return;
   const int left=l.x+l.scaleW,width=l.right-l.faderW-left;
-  paintMeterBars(dc,nullptr,l.tr,left,l.top,width,l.bottom-l.top,l.bg,l.pixels,true,false,l.ink,std::max(8,(int)std::lround(10*l.height/768.)));
+  paintMeterBars(dc,nullptr,l.tr,left,l.top,width,l.bottom-l.top,l.bg,l.pixels,true,false,l.ink,std::max(8,(int)std::lround(10*l.height/768.)),true);
   paintMeterFader(dc,nullptr,l,panel,strip,true);
 }
 // GPU drawing consumes only the pixel state already sampled on the UI thread.
 static void gpuPeakBars(NuageGPU::Renderer& out,const MeterPixels& state,int left,int top,int width,int height,
-                        COLORREF bg,COLORREF ink,int font,bool focus){
+                        COLORREF bg,COLORREF ink,int font,bool focus,bool mutedScale=false){
   if(state.channels<1||width<1||height<1)return;
   const int ch=std::min(state.channels,width);
   const int gap=focus?(width>=ch*3?1:0):(width>=ch*4?2:width>=ch*2?1:0);
@@ -7385,8 +7420,8 @@ static void gpuPeakBars(NuageGPU::Renderer& out,const MeterPixels& state,int lef
     const int l=left+1,r=left+width-1,mid=left+width/2;
     const int fs=std::max(5,std::min({font,width-2,std::max(5,height/15)}));
     const double lum=.2126*GetRValue(ink)+.7152*GetGValue(ink)+.0722*GetBValue(ink);
-    const COLORREF number=lum<190.?mixColor(ink,RGB(255,255,255),(190.-lum)/(255.-lum)):ink;
-    const COLORREF tick=mixColor(bg,number,.73);
+    const COLORREF number=mutedScale?rgb(115,115,117):(lum<190.?mixColor(ink,RGB(255,255,255),(190.-lum)/(255.-lum)):ink);
+    const COLORREF tick=mutedScale?rgb(90,90,92):mixColor(bg,number,.73);
     const int halfGap=std::min((width-2)/2,std::max(3,fs*3/4));
     for(int db=0;db>=-60;db-=6){
       const int y=std::clamp(top+(int)std::lround(height*nuageMeterDepth(db)),top,bottom-1);
@@ -7436,7 +7471,7 @@ static void gpuPanelMeters(NuageGPU::Renderer& out,int panel){
   for(const auto& meter:g_liveGR[panel])gpuModuleGR(out,meter);
   const auto& m=g_focusMeter[panel];
   if(m.track&&m.pixels.channels>0){
-    gpuPeakBars(out,m.pixels,m.x,m.y,m.w,m.h,m.bg,m.ink,m.font,true);
+    gpuPeakBars(out,m.pixels,m.x,m.y,m.w,m.h,m.bg,m.ink,m.font,true,true);
     gpuCompressorGR(out,m.side,m.x,m.y,m.h,m.grW,m.grInk,m.grBg);
     gpuArrow(out,m.side,m.x+m.w,m.y,m.h,m.arrowW,m.bg,m.ink);
     return;
@@ -7444,7 +7479,7 @@ static void gpuPanelMeters(NuageGPU::Renderer& out,int panel){
   for(const auto& l:g_liveMeters[panel]){
     if(!l.tr||l.pixels.channels<1||l.bottom<=l.top)continue;
     const int left=l.x+l.scaleW,width=l.right-l.faderW-left,h=l.bottom-l.top;
-    gpuPeakBars(out,l.pixels,left,l.top,width,h,l.bg,l.ink,std::max(8,(int)std::lround(10*l.height/768.)),false);
+    gpuPeakBars(out,l.pixels,left,l.top,width,h,l.bg,l.ink,std::max(8,(int)std::lround(10*l.height/768.)),false,true);
     gpuCompressorGR(out,l.side,left,l.top,h,l.scaleW-3,l.grInk,l.grBg);
     gpuArrow(out,l.side,left+width,l.top,h,l.faderW-3,l.bg,l.ink);
     auto Y=[&](int v){return (int)std::lround(v*l.height/768.);};
@@ -7456,7 +7491,7 @@ static void gpuPanelMeters(NuageGPU::Renderer& out,int panel){
 static void paintFocusMeterLive(HDC dc,int panel){
   auto& m=g_focusMeter[panel];
   if(!m.track||m.track!=unitFocusTrack(panel)||!routeValid(m.track)||m.w<1||m.h<1)return;
-  paintMeterBars(dc,nullptr,m.track,m.x,m.y,m.w,m.h,m.bg,m.pixels,true,true,m.ink,m.font);
+  paintMeterBars(dc,nullptr,m.track,m.x,m.y,m.w,m.h,m.bg,m.pixels,true,true,m.ink,m.font,true);
   paintFocusSides(dc,nullptr,m,true);
 }
 // Fast ticks modify the persistent bitmap directly, then request only
@@ -7467,14 +7502,14 @@ static bool updateLivePanel(HWND hwnd,int panel,bool controls){
   if(unitFocused(panel)){
     auto& m=g_focusMeter[panel];
     if(m.track&&m.track==unitFocusTrack(panel)&&routeValid(m.track)){
-      dirty|=paintMeterBars(dc,hwnd,m.track,m.x,m.y,m.w,m.h,m.bg,m.pixels,false,true,m.ink,m.font);
+      dirty|=paintMeterBars(dc,hwnd,m.track,m.x,m.y,m.w,m.h,m.bg,m.pixels,false,true,m.ink,m.font,true);
       dirty|=paintChannelGR(dc,hwnd,m.track,m.x,m.y,m.h,m.grW,m.grInk,m.grBg,m.side,false);
     }
   }else for(int i=0;i<8;++i){
     auto& l=g_liveMeters[panel][i];
     if(!l.tr||l.tr!=trackAt(g_bank+panel*8+i)||!routeValid(l.tr))continue;
     const int left=l.x+l.scaleW,width=l.right-l.faderW-left;
-    dirty|=paintMeterBars(dc,hwnd,l.tr,left,l.top,width,l.bottom-l.top,l.bg,l.pixels,false,false,l.ink,std::max(8,(int)std::lround(10*l.height/768.)));
+    dirty|=paintMeterBars(dc,hwnd,l.tr,left,l.top,width,l.bottom-l.top,l.bg,l.pixels,false,false,l.ink,std::max(8,(int)std::lround(10*l.height/768.)),true);
     dirty|=paintChannelGR(dc,hwnd,l.tr,left,l.top,l.bottom-l.top,l.scaleW-3,l.grInk,l.grBg,l.side,false);
   }
   // Volume arrow/labels remain on the slow control cadence. GR and
@@ -7737,6 +7772,10 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
   const bool pluginEditing=PluginEdit::active(panel);
   const bool compactPan=!focused&&!pluginEditing&&compactStereoBank();
   const int overview=Y(5),nameDesign=mixNameY(compactPan),names=Y(nameDesign),meters=Y(nameDesign+NuageNameSectionH),encoder=Y(690);
+  g_mixSplitY[panel]=names;g_mixMeterY[panel]=meters;
+  if(g_routeMenu.open)g_rackUnfoldStart=0; // Menus require final, stable hit geometry.
+  const double unfold=g_perfDisplay?rackUnfoldFraction():1.;
+  g_rackUnfoldFinished[panel]=unfold>=1.||focused||pluginEditing;
   const COLORREF chassis=rgb(9,9,10); // Near-black space between mixer sections.
   // The strip tint continues through the encoders; only the value and
   // switch instruments have their own recessed surfaces.
@@ -7764,10 +7803,11 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
     selectedBank[i]=selected;
     // One continuous alternating channel background, racks to encoders.
     rect(dc,x,overview,w,height-overview,stripFace(i));
-    if(selected)rect(dc,x+4,meters+3,w-8,encoder-meters-6,mixColor(base,header,.10));
+    const COLORREF rackFace=selected?shade(stripFace(i),13):stripFace(i);
+    if(selected)rect(dc,x,overview,w,names-overview,rackFace);
     for(int r=0;r<RackCount;++r){
       if(!rackHeaderVisible(r))continue;
-      const int designTop=rackHeaderTop(r),top=Y(designTop);
+      const int designTop=rackHeaderTop(r,unfold),top=Y(designTop);
       const bool expanded=g_openRack==r;
       const int hh=std::max(1,Y(designTop+18)-top);
       consoleRackHeader(dc,x,top,w,hh,header,expanded);
@@ -7781,7 +7821,9 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
       label(dc,rn,x+7+lamp+5,top,w-7-lamp-9,hh,font(10),hi,false,true);
       if(!expanded)continue;
       const int start=designTop+20+(r==RackEQ?NuageEQGraphH:0);
-      rect(dc,x,Y(designTop+20),w,Y(designTop+20+rackContentHeight(r))-Y(designTop+20),shade(base,i%2?-19:-12));
+      const int fullBottom=Y(designTop+20+rackContentHeight(r)),revealedBottom=Y(designTop+20+rackRevealHeight(r,unfold));
+      const size_t firstGR=g_liveGR[panel].size();
+      rect(dc,x,Y(designTop+20),w,fullBottom-Y(designTop+20),shade(rackFace,-12));
       if(r==RackInserts||r==RackSends||r==RackCues)themeArt(dc,r==RackInserts?"mcp_fxlist_bg.png":"mcp_sendlist_bg.png",x,Y(designTop+20),w,Y(designTop+20+rackContentHeight(r))-Y(designTop+20));
       if(r==RackEQ)paintNuageEQGraph(dc,tr,channelEQFX(tr),x+4,Y(designTop+20),w-8,Y(NuageEQGraphH-3));
       const auto order=r==RackStrip?stripOrder(tr):std::array<int,6>{{0,1,5,2,3,4}};int nextRow=start;
@@ -7924,20 +7966,25 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
           label(dc,"Not implemented",x+8,sy,w-16,sh,font(10),contrastInk(recess),true);
         }
       }
+      if(revealedBottom<fullBottom){
+        // Draw the full-sized rack, then reveal only its unfolded portion.
+        // Later headers are painted at the corresponding animated positions.
+        rect(dc,x,revealedBottom,w,fullBottom-revealedBottom,rackFace);
+        auto& gr=g_liveGR[panel];
+        gr.erase(std::remove_if(gr.begin()+firstGR,gr.end(),[&](const LiveGR& meter){return meter.y+meter.h>revealedBottom;}),gr.end());
+      }
     }
     const int native=tr&&apiGetTrackColor?apiGetTrackColor(tr):0;
     const COLORREF trackCol=native?(COLORREF)(native&0xffffff):shade(base,25);
     const int nameH=std::max(1,meters-names-Y(12));
-    // Selection replaces the nameplate face, not the track's identity color.
-    const COLORREF nameFace=selected?rgb(235,235,235):trackCol;
-    const int nameY=names+Y(6),underline=selected?std::max(2,Y(4)):0;
-    rect(dc,x+1,nameY,w-2,nameH,nameFace);
-    if(selected)rect(dc,x+1,nameY+nameH-underline,w-2,underline,trackCol);
-    if(tr)label(dc,trackName(tr,index),x+6,nameY,w-12,std::max(1,nameH-underline),font(12),contrastInk(nameFace),false,true);
+    // Keep the track's identity color regardless of selection.
+    const int nameY=names+Y(6);
+    rect(dc,x+1,nameY,w-2,nameH,trackCol);
+    if(tr)label(dc,trackName(tr,index),x+6,nameY,w-12,nameH,font(12),contrastInk(trackCol),false,true);
     const int linkY=meters+Y(7),linkH=std::max(8,Y(16));
     paintMixerLink(dc,tr,x+4,linkY,w-8,linkH,base,ink,font(10));
-    const int graphSide=std::max(10,std::min(w-14,Y(88))),gx=x+(w-graphSide)/2,gy=meters+Y(30);
-    const int mTop=gy+(compactPan?Y(25):graphSide)+Y(12),mBottom=encoder-Y(25),mH=std::max(1,mBottom-mTop);
+    const int graphSide=std::max(10,std::min(w-14,Y(NuageSurroundPanSize))),gx=x+(w-graphSide)/2,gy=meters+Y(30);
+    const int mTop=gy+(compactPan?Y(NuageStereoPanSize):graphSide)+Y(12),mBottom=encoder-Y(25),mH=std::max(1,mBottom-mTop);
     // Shared, theme-tinted dark palette for the pan and meter wells.
     const int meterMax=std::max({1,(int)GetRValue(recess),(int)GetGValue(recess),(int)GetBValue(recess)});
     const double meterTint=std::min(1.0,42.0/meterMax);
@@ -8177,14 +8224,14 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
       rect(dc,x,overview,w,height-overview,stripFace(i));
       for(int r=0;r<RackCount;++r){
         if(!rackHeaderVisible(r))continue;
-        const int top=Y(rackHeaderTop(r)),hh=std::max(1,Y(rackHeaderTop(r)+18)-top);
+        const int rt=rackHeaderTop(r,unfold),top=Y(rt),hh=std::max(1,Y(rt+18)-top);
         consoleRackHeader(dc,x,top,w,hh,header,g_openRack==r);
         if(g_openRack==r){
-          const int sy=Y(rackHeaderTop(r)+20);
-          rect(dc,x,sy,w,Y(rackHeaderTop(r)+20+rackContentHeight(r))-sy,shade(base,i%2?-19:-12));
+          const int sy=Y(rt+20),revealBottom=Y(rt+20+rackRevealHeight(r,unfold));
+          rect(dc,x,sy,w,revealBottom-sy,shade(stripFace(i),-12));
           for(int j=0;j<rackSlots(r);++j){
-            const int yy=Y(rackHeaderTop(r)+20+(r==RackEQ?NuageEQGraphH:0)+rackRowTop(r,j)+rackRowHeight(r,j)-2)+(r==RackEQ?1:0);
-            line(dc,x,yy,right,yy,mixColor(base,header,.17));
+            const int yy=Y(rt+20+(r==RackEQ?NuageEQGraphH:0)+rackRowTop(r,j)+rackRowHeight(r,j)-2)+(r==RackEQ?1:0);
+            if(yy<revealBottom)line(dc,x,yy,right,yy,mixColor(base,header,.17));
           }
         }
       }
@@ -8196,7 +8243,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
     for(int i=1;i<8;++i){
       const int x=i*width/8;
       for(int r=0;r<RackCount;++r)if(rackHeaderVisible(r)){
-        const int top=Y(rackHeaderTop(r)),bottom=Y(rackHeaderTop(r)+18);
+        const int rt=rackHeaderTop(r,unfold),top=Y(rt),bottom=Y(rt+18);
         line(dc,x,top,x,bottom,mixColor(header,base,.42));
       }
       line(dc,x,names+Y(6),x,meters-Y(6),shade(base,-10));
@@ -8249,6 +8296,41 @@ static void endILP2Drag(HWND hwnd){
 static void toggleILP2Maximize(HWND hwnd){
   ShowWindow(hwnd,IsZoomed(hwnd)?SW_RESTORE:SW_MAXIMIZE);
 }
+// The nameplate rides with the meter/pan section. Both adjoining dark
+// gaps accept the shared vertical splitter without changing strip widths.
+struct MixerSplitDrag {HWND hwnd=nullptr;int grabOffset=0;};
+static MixerSplitDrag g_mixerSplitDrag;
+static bool mixerSplitHit(HWND hwnd,int y){
+  const int panel=(int)GetWindowLongPtr(hwnd,GWLP_USERDATA);
+  if(panel<0||panel>=2||unitFocused(panel)||PluginEdit::active(panel)||g_routeMenu.open||g_mixSplitY[panel]<=0)return false;
+  RECT b{};GetClientRect(hwnd,&b);
+  const int hit=std::max(4,(int)std::lround(4*b.bottom/768.));
+  return std::abs(y-g_mixSplitY[panel])<=hit||std::abs(y-g_mixMeterY[panel])<=hit;
+}
+static bool beginMixerSplit(HWND hwnd,int y){
+  if(!mixerSplitHit(hwnd,y))return false;
+  const int panel=(int)GetWindowLongPtr(hwnd,GWLP_USERDATA);
+  g_mixerSplitDrag={hwnd,y-g_mixSplitY[panel]};
+  SetCapture(hwnd);SetCursor(LoadCursor(nullptr,IDC_SIZENS));return true;
+}
+static void finishMixerSplit(HWND hwnd){
+  if(g_mixerSplitDrag.hwnd!=hwnd)return;
+  g_mixerSplitDrag={};
+  const auto path=midiSettingsPath();
+  const auto value=std::to_string(g_mixerSplitOffset);
+  WritePrivateProfileStringA("Display","MixerSplitOffset",value.c_str(),path.c_str());
+  if(GetCapture()==hwnd)ReleaseCapture();
+  redrawNuageRacks();
+}
+static void updateMixerSplit(HWND hwnd,int y){
+  if(g_mixerSplitDrag.hwnd!=hwnd)return;
+  RECT b{};GetClientRect(hwnd,&b);if(b.bottom<1)return;
+  const bool compact=compactStereoBank();
+  const int preferred=(int)std::lround((y-g_mixerSplitDrag.grabOffset)*768./b.bottom);
+  const int offset=std::clamp(preferred,minMixNameY(),maxMixNameY(compact))-defaultMixNameY(compact);
+  if(offset!=g_mixerSplitOffset){g_mixerSplitOffset=offset;redrawNuageRacks();}
+  SetCursor(LoadCursor(nullptr,IDC_SIZENS));
+}
 // Explicit invalidations remain immediate. Project-state notifications
 // are coalesced; safety paint covers automation and unreported changes.
 struct PanelRefreshState {
@@ -8265,6 +8347,11 @@ static LRESULT CALLBACK winProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
       const int panel=(int)GetWindowLongPtr(hwnd,GWLP_USERDATA);
       if(panel<0||panel>1)return 0;
       const DWORD now=GetTickCount();
+      // Full paints only during the brief unfolding; each visible bank
+      // gets a final frame before normal meter-only ticks resume.
+      if(!unitFocused(panel)&&!PluginEdit::active(panel)&&!g_rackUnfoldFinished[panel]){
+        g_livePaintPending[panel]=false;InvalidateRect(hwnd,nullptr,FALSE);return 0;
+      }
       refreshRackPalette();
       const bool menu=g_routeMenu.open&&g_routeMenu.panel==panel;
       auto& refresh=g_panelRefresh[panel];
@@ -8323,6 +8410,12 @@ static LRESULT CALLBACK winProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
       if(bottom)return HTBOTTOM;
       return HTCLIENT;
     }
+    case WM_SETCURSOR:{
+      if(g_mixerSplitDrag.hwnd==hwnd){SetCursor(LoadCursor(nullptr,IDC_SIZENS));return TRUE;}
+      if(LOWORD(lp)==HTCLIENT){POINT pt{};GetCursorPos(&pt);ScreenToClient(hwnd,&pt);
+        if(mixerSplitHit(hwnd,pt.y)){SetCursor(LoadCursor(nullptr,IDC_SIZENS));return TRUE;}}
+      break;
+    }
     case WM_RBUTTONDOWN:
     case WM_NCRBUTTONDOWN:{
       const int panel=(int)GetWindowLongPtr(hwnd,GWLP_USERDATA);
@@ -8335,6 +8428,10 @@ static LRESULT CALLBACK winProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
       return 0;
     }
     case WM_MOUSEMOVE:{
+      if(g_mixerSplitDrag.hwnd==hwnd){
+        if(!(wp&MK_LBUTTON))finishMixerSplit(hwnd);else updateMixerSplit(hwnd,(short)HIWORD(lp));
+        return 0;
+      }
       if(g_stripOrderDrag.hwnd==hwnd){if(!(wp&MK_LBUTTON))finishStripOrderDrag(hwnd,0,0,true);else if(std::abs((short)LOWORD(lp)-g_stripOrderDrag.x)>5||std::abs((short)HIWORD(lp)-g_stripOrderDrag.y)>5)g_stripOrderDrag.move=true;return 0;}
       if(g_eqDrag.hwnd==hwnd){
         if(!(wp&MK_LBUTTON))finishEQDrag();
@@ -8359,11 +8456,13 @@ static LRESULT CALLBACK winProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
     case WM_RBUTTONUP:
     case WM_NCRBUTTONUP:
     case WM_CAPTURECHANGED:
+      if(g_mixerSplitDrag.hwnd==hwnd){finishMixerSplit(hwnd);return 0;}
       if(g_stripOrderDrag.hwnd==hwnd)finishStripOrderDrag(hwnd,0,0,true);
       if(g_eqDrag.hwnd==hwnd)finishEQDrag(false);
       endILP2Drag(hwnd);
       return 0;
     case WM_LBUTTONUP:
+      if(g_mixerSplitDrag.hwnd==hwnd){finishMixerSplit(hwnd);return 0;}
       if(g_stripOrderDrag.hwnd==hwnd){finishStripOrderDrag(hwnd,(short)LOWORD(lp),(short)HIWORD(lp),false);return 0;}
       if(g_eqDrag.hwnd==hwnd){finishEQDrag();return 0;}
       break;
@@ -8373,6 +8472,10 @@ static LRESULT CALLBACK winProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
       const int px=(short)LOWORD(lp),py=(short)HIWORD(lp);
       if(PluginEdit::active(panel)&&py>=(int)std::lround(755*b.bottom/768.0)){PluginEdit::editor(panel);return 0;}
       if(routeMenuClick(panel,px,py,(int)b.right,(int)b.bottom))return 0;
+      if(beginMixerSplit(hwnd,py))return 0;
+      // Rack controls use final coordinates; suppress presses on
+      // partially unfolded rows during the brief opening animation.
+      if(panel>=0&&panel<2&&!unitFocused(panel)&&!PluginEdit::active(panel)&&!g_rackUnfoldFinished[panel])return 0;
       if(startStripOrderDrag(hwnd,panel,px,py))return 0;
       if(unitFocused(panel)){if(!PluginEdit::active(panel))beginStripBody(hwnd,panel,px,py,true);return 0;}
       if(panel>=0&&panel<2&&b.right>0&&px>=0&&px<b.right){
@@ -8396,6 +8499,7 @@ static LRESULT CALLBACK winProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
     case WM_LBUTTONDBLCLK:{
       RECT b{};GetClientRect(hwnd,&b);
       const int panel=(int)GetWindowLongPtr(hwnd,GWLP_USERDATA);
+      if(mixerSplitHit(hwnd,(short)HIWORD(lp)))return 0;
       if((short)HIWORD(lp)>=std::lround(b.bottom*(unitFocused(panel)?690.0:double(mixNameY(compactStereoBank())))/768.0))
         toggleILP2Maximize(hwnd);
       return 0;
@@ -8466,8 +8570,8 @@ static LRESULT CALLBACK winProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
       return 0;}
     case WM_KEYUP:case WM_SYSKEYDOWN:case WM_SYSKEYUP:
     case WM_CHAR:case WM_SYSCHAR:return 0;
-    case WM_CLOSE:if(g_eqDrag.hwnd==hwnd)finishEQDrag();closeRouteMenu();ShowWindow(hwnd,SW_HIDE);return 0;
-    case WM_DESTROY:KillTimer(hwnd,1);releaseFrameBuffer((int)GetWindowLongPtr(hwnd,GWLP_USERDATA));return 0;
+    case WM_CLOSE:finishMixerSplit(hwnd);if(g_eqDrag.hwnd==hwnd)finishEQDrag();closeRouteMenu();ShowWindow(hwnd,SW_HIDE);return 0;
+    case WM_DESTROY:finishMixerSplit(hwnd);KillTimer(hwnd,1);releaseFrameBuffer((int)GetWindowLongPtr(hwnd,GWLP_USERDATA));return 0;
   }
   return DefWindowProc(hwnd,msg,wp,lp);
 }
