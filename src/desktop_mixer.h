@@ -57,8 +57,9 @@ static ReaProject* dragProject=nullptr;
 static COLORREF base,ink,edge,face,accent,metal,soft,scaleInk;
 static constexpr COLORREF dark=RGB(18,22,26),active=RGB(60,145,144);
 static constexpr int capH=30;
-static ThemeArt::Raster capArt;
-static int capArtW=0;
+struct CapSkin { ThemeArt::Raster pixels; int w=0,h=0; };
+static std::map<std::string,CapSkin> capSkins;
+static std::string stripArtLayout;
 struct RackGR {Channel channel;int role,x,y,w;};
 static std::vector<RackGR> liveGR;
 struct ParamTarget {int fx=-1,param=-1,logical=-1;bool send=false,pan=false;const StripXML::Parameter* profile=nullptr;};
@@ -176,7 +177,10 @@ static void gradient(int x,int y,int w,int h,COLORREF top,COLORREF bottom,int ba
    box(x,y+a,w,b-a,mixColor(top,bottom,n==1?0.:double(j)/(n-1)));
  }
 }
+static bool art(const char* name,int x,int y,int w,int h,COLORREF tint=CLR_INVALID,int clipL=-1000000000,int clipR=-1000000000);
 static void metalFace(int x,int y,int w,int h,COLORREF color,bool raised=true){
+ // Use the active theme's real button face, with tint for a custom active state.
+ if(w>=4&&h>=4&&art("@button_face",x,y,w,h,(color==metal||color==face)?CLR_INVALID:color))return;
  if(w<4||h<4){box(x,y,w,h,color);return;}
  box(x,y,w,h,shade(color,-32));
  gradient(x+1,y+1,w-2,h-2,shade(color,raised?21:5),shade(color,raised?-12:-9));
@@ -197,20 +201,22 @@ static void led(int x,int y,COLORREF tint,bool on){
  renderer.addEllipse(float(x),float(y),2.6f,on?tint:shade(face,-20));
  if(on)renderer.addEllipse(float(x)-.7f,float(y)-.7f,.8f,shade(tint,42));
 }
-static bool art(const char* name,int x,int y,int w,int h,COLORREF tint=CLR_INVALID,int clipL=-1000000000,int clipR=-1000000000){
+static bool art(const char* name,int x,int y,int w,int h,COLORREF tint,int clipL,int clipR){
  if(!name||w<1||h<1)return false;
  const int l=clipL==-1000000000?x:std::max(x,clipL),r=clipR==-1000000000?x+w:std::min(x+w,clipR);
  if(r<=l)return false;
- auto pixels=ThemeArt::raster(name,w,h,tint);
+ auto k=ThemeArt::resolve(stripArtLayout,name);
+ auto pixels=ThemeArt::raster(k.c_str(),w,h,tint);
  return pixels&&renderer.addBitmap(pixels,x,y,w,h,NuageGPU::bounds(l,y,r-l,h));
 }
-static const char* buttonArt(Op op,bool on){
+static const char* buttonArt(Op op,bool on,int state){
  switch(op){
   case Mute:return on?"mcp_mute_on.png":"mcp_mute_off.png";
   case Solo:return on?"mcp_solo_on.png":"mcp_solo_off.png";
-  case Arm:return on?"mcp_recarm_on.png":"mcp_recarm_off.png";
-  case Monitor:return on?"mcp_monitor_on.png":"mcp_monitor_off.png";
-  case FXChain:return on?"mcp_fx_norm.png":"mcp_fx_empty.png";
+  case Arm:return state==2?"mcp_recarm_auto.png":on?"mcp_recarm_on.png":"mcp_recarm_off.png";
+  case Monitor:return state==2?"mcp_monitor_auto.png":on?"mcp_monitor_on.png":"mcp_monitor_off.png";
+  case FXChain:return !on?"mcp_fx_empty.png":state==0?"mcp_fx_dis.png":"mcp_fx_norm.png";
+  case Mode:{static const char* a[]={"mcp_env.png","mcp_env_read.png","mcp_env_touch.png","mcp_env_write.png","mcp_env_latch.png","mcp_env_preview.png"};return a[std::clamp(state,0,5)];}
   default:return nullptr;
  }
 }
@@ -219,7 +225,7 @@ static void button(const std::string& text,Op op,int idx,int slot,int x,int y,in
  const bool toolbarButton=op==RackMenu||op==ToggleQ||op==LayoutMenu||op==WidthMinus||op==WidthPlus;
  const COLORREF unlit=toolbarButton?metal:face;
  const COLORREF color=on?mixColor(unlit,lit,.64):unlit;
- const char* asset=buttonArt(op,on);
+ const char* asset=buttonArt(op,on,slot);
  // Theme buttons contain their native glyphs; don't paint a second label.
  if(asset){
    box(x,y,w,h,base);
@@ -434,7 +440,8 @@ static void drawSelector(){
 }
 static void refreshScene(){
  renderer.clearCurves();hits.clear();liveGR.clear();refreshLayout();
- capArtW=DesktopMixerLayout::strip(layout.channelWidth,2).capW;capArt=ThemeArt::raster("mcp_volthumb.png",capArtW,capH);
+ capSkins.clear();stripArtLayout.clear();
+ const auto defaultArtLayout=ThemeArt::defaultMCPLayout();
  base=themeColor("col_mixerbg",RGB(40,47,54));
  // Keep the slate-metal identity but derive it from the user's active theme.
  ink=contrastInk(base);
@@ -478,6 +485,9 @@ static void refreshScene(){
  box(cx,layout.faderTop(),cw,layout.height-layout.faderTop(),base);
  for(int i=layout.first();i<layout.end();++i){
    Channel& c=channels[i];if(!valid(c,project))continue;auto* t=c.tr;
+   char layoutName[1024]{};apiTrackString(t,"P_MCP_LAYOUT",layoutName,false);
+   stripArtLayout=layoutName[0]?layoutName:defaultArtLayout;
+
    const int x=layout.x(i),w=layout.channelWidth,fy=layout.faderTop(),h=layout.height;
    bool selected=apiGetVal(t,"I_SELECTED")>.5;
    const COLORREF rackPanel=selected?mixColor(base,accent,.10):base;
@@ -536,10 +546,12 @@ static void refreshScene(){
      auto panControl=[&](int qx,int qw,double pos,Op op,const char* name){
        inset(qx,py,qw,ph,dark);
        const int mid=qx+qw/2,by=py+11;
-       box(qx+6,by,qw-12,2,shade(dark,54));
+       if(!art("mcp_panbg.png",qx+4,py+3,qw-8,16))box(qx+6,by,qw-12,2,shade(dark,54));
        box(mid,by-3,1,9,shade(dark,95));
        const int marker=qx+6+(int)((pos+1.)*.5*std::max(0,qw-13));
-       box(marker-1,by-4,3,10,shade(accent,32));
+       auto key=ThemeArt::resolve(stripArtLayout,"mcp_panthumb.png");
+       const auto* im=ThemeArt::get(key.c_str());
+       if(!im||!art("mcp_panthumb.png",marker-im->w/2,by-im->h/2,im->w,im->h))box(marker-1,by-4,3,10,shade(accent,32));
        char val[20]{};
        if(std::abs(pos)<.005)std::snprintf(val,sizeof(val),"%sC",name);
        else std::snprintf(val,sizeof(val),"%s%c %.0f",name,pos<0?'L':'R',std::abs(pos)*100);
@@ -560,6 +572,14 @@ static void refreshScene(){
    // and constrain the dark meter well to the actual peak lanes.
    const int rt=layout.faderRailTop(),rb=layout.faderRailBottom(),count=channelCount(t);
    const auto g=DesktopMixerLayout::strip(w,count);
+   const auto capKey=ThemeArt::resolve(stripArtLayout,"mcp_volthumb.png");
+   if(auto* im=ThemeArt::get(capKey.c_str())){
+     // Keep the actual visible image's proportions and natural size. Only
+     // shrink if a narrow strip cannot accommodate it.
+     double factor=std::min({1.,double(std::max(1,g.capW))/im->w,double(capH)/im->h});
+     int aw=std::max(1,int(std::lround(im->w*factor))),ah=std::max(1,int(std::lround(im->h*factor)));
+     capSkins[c.guid]={ThemeArt::raster(capKey.c_str(),aw,ah),aw,ah};
+   }
    const int rail=x+g.rail,span=rb-rt;
    inset(rail-3,rt-2,7,span+5,shade(dark,-3));
    box(rail,rt,1,span+1,shade(base,-8));
@@ -597,11 +617,11 @@ static void refreshScene(){
    inset(valX,valY,valW,20,shade(base,-18));
    int autoMode=apiGetAutoMode?apiGetAutoMode(t):0;
    static const char* modes[]={"Trim","Read","Touch","Write","Latch","Preview"};
-   button(modes[std::clamp(autoMode,0,5)],Mode,i,0,x+7+valW,valY,w-12-valW,20,autoMode>0,RGB(87,150,112));
+   button(modes[std::clamp(autoMode,0,5)],Mode,i,autoMode,x+7+valW,valY,w-12-valW,20,autoMode>0,RGB(87,150,112));
    const int cell=(w-12)/3;
-   button("R",Arm,i,0,x+4,h-51,cell,22,apiGetVal(t,"I_RECARM")>.5,RGB(196,69,64));
-   button("Mon",Monitor,i,0,x+6+cell,h-51,cell,22,apiGetVal(t,"I_RECMON")>.5,RGB(73,147,190));
-   button("FX",FXChain,i,0,x+8+2*cell,h-51,cell,22,apiFXCount&&apiFXCount(t)>0);
+   button("R",Arm,i,apiGetVal(t,"B_AUTO_RECARM")>.5?2:0,x+4,h-51,cell,22,apiGetVal(t,"I_RECARM")>.5,RGB(196,69,64));
+   button("Mon",Monitor,i,(int)apiGetVal(t,"I_RECMON"),x+6+cell,h-51,cell,22,apiGetVal(t,"I_RECMON")>.5,RGB(73,147,190));
+   button("FX",FXChain,i,(int)apiGetVal(t,"I_FXEN"),x+8+2*cell,h-51,cell,22,apiFXCount&&apiFXCount(t)>0);
    const int nativeColor=apiGetTrackColor?apiGetTrackColor(t):0;
    const bool custom=(nativeColor&0x1000000)!=0;
    const COLORREF trackColor=custom?COLORREF(nativeColor&0xFFFFFF):mixColor(base,ink,.26);
@@ -615,6 +635,7 @@ static void refreshScene(){
    label(trackName(t,c.number-1),x+numW+9,h-22,w-numW-14,17,11,contrastInk(nameFill),true,1);
    hit(Select,i,0,x+3,h-27,w-6,24);
  }
+ stripArtLayout.clear();
  // Continue the rack bands through unoccupied columns so sections read
  // as whole-console rows, without inventing tracks or hit targets.
  const int start=std::max(cx,layout.x((int)channels.size()));
@@ -668,7 +689,8 @@ static void drawLive(NuageGPU::Renderer& out){
    // Tactile silver cap, with a dark center index and a short bevel. These
    // are simple live rectangles; the rest of the fader chassis is cached.
    const int capX=x+g.rail-g.capW/2,capY=y-capH/2;
-   if(!capArt||!out.liveBitmap(capArt,capX,capY,g.capW,capH)){
+   auto skin=capSkins.find(c.guid);
+   if(skin==capSkins.end()||!skin->second.pixels||!out.liveBitmap(skin->second.pixels,x+g.rail-skin->second.w/2,y-skin->second.h/2,skin->second.w,skin->second.h)){
    out.fill(capX+1,capY+2,g.capW,capH,shade(dark,-6));
    out.fill(capX,capY,g.capW,capH,RGB(57,68,78));
    out.fill(capX+1,capY+1,g.capW-2,4,RGB(198,208,214));
@@ -934,7 +956,10 @@ static void optionsMenu(){
  static const char* names[]={"Channel overview","Meter bridge","EQ curves","Channel racks","Channel selector","Control Room / Meter"};
  for(int i=0;i<6;++i)AppendMenuA(m,MF_STRING|((zones&(1u<<i))?MF_CHECKED:MF_UNCHECKED),i+1,names[i]);
  AppendMenuA(m,MF_SEPARATOR,0,nullptr);AppendMenuA(m,MF_STRING,10,"Show all sections");
- int id=menu(m);if(id>=1&&id<=6)zones^=1u<<(id-1);else if(id==10)zones=DesktopMixerLayout::allZones;
+ std::string artStatus=ThemeArt::images.empty()?"Theme artwork: unavailable":"Theme artwork: "+ThemeArt::loaded.filename().u8string()+" ("+std::to_string(ThemeArt::images.size())+" images)";
+ AppendMenuA(m,MF_STRING|MF_GRAYED,0,artStatus.c_str());
+ AppendMenuA(m,MF_STRING,11,"Reload theme artwork");
+ int id=menu(m);if(id>=1&&id<=6)zones^=1u<<(id-1);else if(id==10)zones=DesktopMixerLayout::allZones;else if(id==11){ThemeArt::checked=0;ThemeArt::signature.clear();ThemeArt::refresh();}
  if(zones&DesktopMixerLayout::Racks&&rackHeight<DesktopMixerLayout::rackHeader)rackHeight=260;
  refreshLayout();invalidate();
 }
@@ -1096,7 +1121,7 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
      }
    }invalidate();return 0;}
  case WM_CLOSE:close();return 0;
- case WM_DESTROY:CRPanel::detach(hwnd);endDrag();KillTimer(hwnd,timerId);renderer.reset();hits.clear();channels.clear();allChannels.clear();eqBitmaps.clear();capArt.reset();liveGR.clear();project=nullptr;graphicsReady=false;window=nullptr;return 0;
+ case WM_DESTROY:CRPanel::detach(hwnd);endDrag();KillTimer(hwnd,timerId);renderer.reset();hits.clear();channels.clear();allChannels.clear();eqBitmaps.clear();capSkins.clear();stripArtLayout.clear();liveGR.clear();project=nullptr;graphicsReady=false;window=nullptr;return 0;
  }
  return DefWindowProcA(hwnd,msg,wp,lp);
 }
@@ -1108,6 +1133,9 @@ static void show(){
  uiRecArm=(decltype(uiRecArm))g_host->GetFunc("SetTrackUIRecArm");
  uiMonitor=(decltype(uiMonitor))g_host->GetFunc("SetTrackUIInputMonitor");
  if(!apiValidatePtr2||!apiTrackString||!uiVolume)return;
+ ThemeArt::resourcePath=apiResourcePath;
+ ThemeArt::getLayout=(decltype(ThemeArt::getLayout))g_host->GetFunc("ThemeLayout_GetLayout");
+ ThemeArt::checked=0;ThemeArt::refresh();
  WNDCLASSA wc{};wc.style=CS_DBLCLKS;wc.lpfnWndProc=proc;wc.hInstance=g_dll;wc.lpszClassName="ReaNuageDesktopMixer";wc.hCursor=LoadCursor(nullptr,IDC_ARROW);
  if(!RegisterClassA(&wc)&&GetLastError()!=ERROR_CLASS_ALREADY_EXISTS)return;
  auto ini=windowSettingsPath();auto get=[&](const char* key,int fallback){return (int)GetPrivateProfileIntA("DesktopMixer",key,fallback,ini.c_str());};
