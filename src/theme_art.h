@@ -7,10 +7,14 @@
 #include <tuple>
 #include <sstream>
 #include <iterator>
+#include <iomanip>
+#include <set>
 namespace ThemeArt {
 namespace fs=std::filesystem;
 using ThemeZip::Bytes;
 static const char* (*activeTheme)()=nullptr;
+static const char* (*resourcePath)()=nullptr;
+static bool (*getLayout)(const char*,int,char*,int)=nullptr;
 struct Image {
  int w=0,h=0,left=0,right=0,top=0,bottom=0;
  std::vector<uint32_t> pixels; // straight ARGB, marker frame removed
@@ -21,6 +25,7 @@ struct Render {
  ~Render(){if(dc&&old&&old!=HGDI_ERROR)SelectObject(dc,old);if(bitmap)DeleteObject(bitmap);if(dc)DeleteDC(dc);}
 };
 static std::map<std::string,Image> images;
+static std::map<std::string,std::string> layoutDirs;
 using Raster=std::shared_ptr<const std::vector<uint32_t>>;
 using RasterKey=std::tuple<std::string,int,int,DWORD>;
 static std::map<RasterKey,std::unique_ptr<Render>> rendered;
@@ -32,8 +37,10 @@ static const char* names[]={"meter_strip_v.png","meter_strip_v_rms.png","mcp_fxl
  "mcp_volthumb.png","mcp_master_volthumb.png","mcp_volbg.png","mcp_panthumb.png","mcp_panbg.png",
  "mcp_mute_on.png","mcp_mute_off.png","mcp_solo_on.png","mcp_solo_off.png",
  "mcp_recarm_on.png","mcp_recarm_off.png","mcp_monitor_on.png","mcp_monitor_off.png","mcp_monitor_auto.png",
- "mcp_fx_norm.png","mcp_fx_empty.png","mcp_fx_dis.png"};
-static void clear(){rendered.clear();rasters.clear();images.clear();loaded.clear();folder.clear();signature.clear();checked=0;}
+ "mcp_fx_norm.png","mcp_fx_empty.png","mcp_fx_dis.png",
+ "mcp_env.png","mcp_env_read.png","mcp_env_touch.png","mcp_env_write.png","mcp_env_latch.png","mcp_env_preview.png",
+ "mcp_phase_norm.png","mcp_phase_inv.png","mcp_recarm_auto.png","mcp_recarm_auto_on.png","mcp_recarm_auto_norec.png"};
+static void clear(){rendered.clear();rasters.clear();images.clear();layoutDirs.clear();loaded.clear();folder.clear();signature.clear();checked=0;}
 static std::string lower(std::string s){for(char& c:s)c=(char)std::tolower((unsigned char)c);return s;}
 static fs::path utf8(const char* s){return s?fs::u8path(s):fs::path{};}
 static std::string key(const fs::path& p){return p.u8string();}
@@ -85,33 +92,89 @@ static Image decode(const Bytes& bytes,bool markers,bool slot,bool button=false,
 static bool slotName(const std::string& name){return name.find("list_")!=std::string::npos&&name.find("_bg.png")==std::string::npos&&name.find("_meter.png")==std::string::npos;}
 static bool buttonName(const std::string& n){
  return n.find("mcp_mute_")==0||n.find("mcp_solo_")==0||n.find("mcp_recarm_")==0||
-  n.find("mcp_monitor_")==0||n=="mcp_fx_norm.png"||n=="mcp_fx_empty.png"||n=="mcp_fx_dis.png";
+  n.find("mcp_monitor_")==0||n.find("mcp_env")==0||n.find("mcp_phase_")==0||n=="mcp_fx_norm.png"||n=="mcp_fx_empty.png"||n=="mcp_fx_dis.png";
 }
 static bool thumbName(const std::string& n){return n.find("volthumb.png")!=std::string::npos||n=="mcp_panthumb.png";}
 static Image decodeAsset(const Bytes& b,const std::string& n){return decode(b,n.find("meter_strip")!=0,slotName(n),buttonName(n),thumbName(n));}
+// Layout declarations map host MCP layout names to their artwork subdirectory.
+static std::set<std::string> parseLayouts(const Bytes& bytes){
+ std::set<std::string> dirs;
+ std::istringstream text(std::string(bytes.begin(),bytes.end()));std::string line;
+ while(std::getline(text,line)){
+  std::istringstream row(line);std::string command,name,dir;
+  if(!(row>>command)||lower(command)!="layout"||!(row>>std::quoted(name)>>std::quoted(dir))||name.empty()||dir.empty())continue;
+  std::replace(dir.begin(),dir.end(),'\\','/');if(dir.find("..")!=std::string::npos||fs::u8path(dir).is_absolute())continue;
+  layoutDirs[name]=dir;dirs.insert(dir);
+ }
+ return dirs;
+}
+static fs::path themePath(){
+ auto p=utf8(activeTheme?activeTheme():nullptr);if(p.empty())return {};
+ std::vector<fs::path> paths{p};
+ if(resourcePath&&resourcePath()){auto root=utf8(resourcePath())/"ColorThemes";if(p.is_relative())paths.push_back(root/p);paths.push_back(root/p.filename());}
+ std::error_code ec;
+ for(auto q:paths){if(fs::is_regular_file(q,ec))return q;
+  auto ext=lower(q.extension().u8string());
+  if(ext==".reapertheme")q+=L"Zip";else if(ext==".reaperthemezip")q.replace_extension(L".ReaperTheme");else q+=L".ReaperThemeZip";
+  if(fs::is_regular_file(q,ec))return q;
+ }
+ return p;
+}
+// Derive a label-free face from the actual theme button edges. Custom mixer
+// commands do not have native REAPER images, so retain the theme bevel.
+static void makeFace(const std::string& prefix){
+ auto it=images.find(prefix+"mcp_mute_off.png");
+ if(it==images.end())return;
+ const auto& im=it->second;if(im.w<8||im.h<3)return;
+ Image blank;blank.w=7;blank.h=im.h;blank.left=3;blank.right=3;blank.top=im.top;blank.bottom=im.bottom;
+ blank.pixels.resize((size_t)blank.w*blank.h);
+ for(int y=0;y<blank.h;++y)for(int x=0;x<blank.w;++x){
+  const int sx=x<3?x:x==3?3:im.w-7+x;
+  blank.pixels[(size_t)y*blank.w+x]=im.pixel(sx,y);
+ }
+ images.emplace(prefix+"@button_face",std::move(blank));
+}
+template<class Reader> static void loadLayoutAssets(Reader reader){
+ auto dirs=parseLayouts(reader("rtconfig.txt"));
+ auto load=[&](const std::string& prefix){for(auto name:names){auto im=decodeAsset(reader(prefix+name),name);if(im.w)images.emplace(prefix+name,std::move(im));}makeFace(prefix);};
+ load("");for(auto& dir:dirs)load(dir+"/");
+}
 static bool refresh(){
  const auto now=GetTickCount64();if(checked&&now-checked<1000)return false;checked=now;
  if(!activeTheme)return false;
  try{
- fs::path p=utf8(activeTheme());if(p.empty()){if(signature.empty())return false;clear();return true;}
- std::error_code ec;if(!fs::is_regular_file(p,ec)){
- auto ext=lower(p.extension().u8string());if(ext==".reapertheme")p+=L"Zip";else if(ext==".reaperthemezip")p.replace_extension(L".ReaperTheme");
- }
- auto ext=lower(p.extension().u8string());bool zip=ext==".reaperthemezip";
- std::string sig=key(p)+":"+stamp(p);
- if(!zip&&p==loaded&&!folder.empty()){for(auto name:names)sig+=":"+stamp(folder/name);}
- if(sig==signature)return false;
- images.clear();rendered.clear();rasters.clear();loaded=p;folder.clear();
- if(zip){ThemeZip::Archive a;if(a.parse(read(p))){
- std::string member;int candidates=0;for(auto& e:a.entries){if(e.first.find('/')!=std::string::npos||lower(fs::u8path(e.first).extension().u8string())!=".reapertheme")continue;
- if(lower(fs::u8path(e.first).stem().u8string())==lower(p.stem().u8string())){member=e.first;candidates=1;break;}++candidates;member=e.first;}
- if(candidates!=1)member.clear();
- auto dir=resourceDir(a.get(member,2*1024*1024));if(!dir.empty())for(auto name:names){auto b=a.get(dir+"/"+name);auto im=decodeAsset(b,name);if(im.w)images.emplace(name,std::move(im));}
- }}
- else {auto dir=resourceDir(read(p,2*1024*1024));if(!dir.empty()){folder=p.parent_path()/fs::u8path(dir);for(auto name:names){auto f=folder/name;auto im=decodeAsset(read(f,16*1024*1024),name);if(im.w)images.emplace(name,std::move(im));sig+=":"+stamp(f);}}}
- signature=std::move(sig);return true;
- }catch(...){images.clear();rendered.clear();rasters.clear();return true;}
+  fs::path p=themePath();if(p.empty()){if(signature.empty())return false;clear();return true;}
+  const bool zip=lower(p.extension().u8string())==".reaperthemezip";
+  auto unpackedSignature=[&](std::string& sig,const fs::path& f){
+   if(f.empty())return;sig+=":"+stamp(f/"rtconfig.txt");
+   for(auto name:names)sig+=":"+stamp(f/name);
+   std::set<std::string> dirs;for(auto& l:layoutDirs)dirs.insert(l.second);
+   for(auto& dir:dirs)for(auto name:names)sig+=":"+stamp(f/fs::u8path(dir)/name);
+  };
+  std::string sig=key(p)+":"+stamp(p);if(!zip&&p==loaded)unpackedSignature(sig,folder);
+  if(sig==signature)return false;
+  images.clear();rendered.clear();rasters.clear();layoutDirs.clear();loaded=p;folder.clear();
+  if(zip){ThemeZip::Archive a;if(a.parse(read(p))){
+   std::string member;int candidates=0;for(auto& e:a.entries){if(e.first.find('/')!=std::string::npos||lower(fs::u8path(e.first).extension().u8string())!=".reapertheme")continue;
+    if(lower(fs::u8path(e.first).stem().u8string())==lower(p.stem().u8string())){member=e.first;candidates=1;break;}++candidates;member=e.first;}
+   if(candidates!=1)member.clear();
+   auto dir=resourceDir(a.get(member,2*1024*1024));
+   if(dir.empty()||a.entries.find(dir+"/rtconfig.txt")==a.entries.end()){
+    for(auto& e:a.entries){auto n=e.first;const std::string suffix="/rtconfig.txt";if(n.size()>suffix.size()&&n.compare(n.size()-suffix.size(),suffix.size(),suffix)==0){dir=n.substr(0,n.size()-suffix.size());break;}}
+   }
+   if(!dir.empty())loadLayoutAssets([&](const std::string& n){return a.get(dir+"/"+n);});
+  }}
+  else {auto dir=resourceDir(read(p,2*1024*1024));if(!dir.empty()){folder=p.parent_path()/fs::u8path(dir);loadLayoutAssets([&](const std::string& n){return read(folder/fs::u8path(n),16*1024*1024);});}
+    sig=key(p)+":"+stamp(p);unpackedSignature(sig,folder);
+  }
+  signature=std::move(sig);return true;
+ }catch(...){images.clear();rendered.clear();rasters.clear();layoutDirs.clear();return true;}
 }
+static std::string resolve(const std::string& layout,const char* asset){
+ auto it=layoutDirs.find(layout);if(it!=layoutDirs.end()){auto k=it->second+"/"+asset;if(images.count(k))return k;}
+ return asset;
+}
+static std::string defaultMCPLayout(){char b[1024]{};return getLayout&&getLayout("mcp",-1,b,sizeof(b))?b:"";}
 static const Image* get(const char* name){auto it=images.find(name);return it==images.end()?nullptr:&it->second;}
 // Map destination coordinate to source, keeping marker-delimited borders fixed.
 static int mapAxis(int v,int dst,int src,int a,int b){
