@@ -213,7 +213,7 @@ static const char* buttonArt(Op op,bool on,int state){
  switch(op){
   case Mute:return on?"mcp_mute_on.png":"mcp_mute_off.png";
   case Solo:return on?"mcp_solo_on.png":"mcp_solo_off.png";
-  case Arm:return state==2?"mcp_recarm_auto.png":on?"mcp_recarm_on.png":"mcp_recarm_off.png";
+  case Arm:return state==2?(on?"mcp_recarm_auto_on.png":"mcp_recarm_auto_norec.png"):on?"mcp_recarm_on.png":"mcp_recarm_off.png";
   case Monitor:return state==2?"mcp_monitor_auto.png":on?"mcp_monitor_on.png":"mcp_monitor_off.png";
   case FXChain:return !on?"mcp_fx_empty.png":state==0?"mcp_fx_dis.png":"mcp_fx_norm.png";
   case Mode:{static const char* a[]={"mcp_env.png","mcp_env_read.png","mcp_env_touch.png","mcp_env_write.png","mcp_env_latch.png","mcp_env_preview.png"};return a[std::clamp(state,0,5)];}
@@ -264,7 +264,10 @@ static void rackRow(int i,int rack,int slot,int x,int y,int w,const std::string&
  if(!themed&&!empty)gradient(x+1,y+1,w-2,rowH-4,shade(color,12),shade(color,-8),4);
  const int left=canPower?22:7,right=prepost?23:4;
  if(canPower){
-   led(x+10,y+(rowH-2)/2,mixColor(tint,accent,.42),enabled);
+   if(rack!=RackPre||slot!=5||!art(enabled?"mcp_phase_inv.png":"mcp_phase_norm.png",x+2,y+3,17,rowH-8)){
+     metalFace(x+2,y+3,17,rowH-8,enabled?mixColor(face,tint,.35):face);
+     led(x+10,y+(rowH-2)/2,mixColor(tint,accent,.42),enabled);
+   }
    hit(RackPower,i,slot,x+1,y+1,19,rowH-4,rack);
  }
  if(prepost){
@@ -348,7 +351,7 @@ static void drawRack(const Channel& c,int i,int x,int w){
      if(role==5){
        const int fx=channelEQFX(t);const bool on=nuageEQGlobalOn(t,fx);
        if(field==0)rackRow(i,rack,role,sx,y,sw,"Equalizer",fxName(t,fx),on,fx>=0&&!surfaceReaEQ(t,fx));
-       else if(field==1){inset(sx,y,sw,rowH-2,shade(base,-14));label("Open EQ editor",sx+3,y,sw-6,rowH-2,10,soft);hit(RackEdit,i,role,sx,y,sw,rowH-2,rack);}
+       else if(field==1){metalFace(sx,y,sw,rowH-2,face);label("Open EQ editor",sx+3,y,sw-6,rowH-2,10,contrastInk(face));hit(RackEdit,i,role,sx,y,sw,rowH-2,rack);}
        continue;
      }
      const int fx=stripModuleFX(t,role);const bool on=stripOn(t,fx,role);
