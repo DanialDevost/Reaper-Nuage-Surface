@@ -22,7 +22,7 @@ struct Layout {
  int x(int i) const{return centerX+i*channelWidth-scroll;}
  int trackAt(int x) const{if(x<centerX||x>=right())return -1;int i=(scroll+x-centerX)/channelWidth;return i<tracks?i:-1;}
  int faderRailTop() const{return faderTop()+74;}
- int faderRailBottom() const{return std::max(faderRailTop()+1,height-88);}
+ int faderRailBottom() const{return std::max(faderRailTop()+1,height-93);}
 };
 struct Strip {
  int width,rail,scaleX,scaleW,wellX,wellW,barsX,barsW,meterScaleX,meterScaleW,capW;
@@ -65,6 +65,7 @@ inline Layout make(int w,int h,int cw,int rack,int offset,int count,unsigned zon
  l.rackHeight=(zones&Racks)?std::clamp(rack,0,std::max(0,l.height-y-splitter-minFader)):0;
  l.scroll=std::clamp(offset,0,l.maxScroll());return l;
 }
+inline int rackViewport(int preferred,int content){return std::min(std::max(0,preferred),std::max(rackHeader,content+4));}
 struct RackSection {int rack,y,headerH,rows;int bottom()const{return y+headerH+rows*rackRow;}};
 inline std::vector<RackSection> rackSections(const int* rowCounts,int count,unsigned visible,unsigned expanded){
  std::vector<RackSection> out;int y=0;
@@ -77,3 +78,4 @@ inline std::vector<RackSection> rackSections(const int* rowCounts,int count,unsi
 inline double fromRail(int y,int topY,int bottomY) {return std::clamp(double(bottomY-y)/std::max(1,bottomY-topY),0.,1.);}
 inline int toRail(double v,int topY,int bottomY) {return bottomY-int(std::clamp(v,0.,1.)*std::max(1,bottomY-topY)+.5);}
 }
+
