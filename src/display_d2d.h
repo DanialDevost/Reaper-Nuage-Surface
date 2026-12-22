@@ -151,6 +151,15 @@ public:
     auto* bm=uploaded(target.Get(),pixels,w,h,liveBitmaps);if(!bm)return false;
     target->DrawBitmap(bm,bounds(x,y,w,h),1.f,D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);return true;
   }
+  // A one-pixel LED strip texture, cropped from the bottom without
+  // rescaling its rows. The same texture serves every lane width.
+  bool liveMeterBitmap(const Pixels& pixels,int x,int y,int w,int fullH,int h){
+    if(w<1||fullH<1||h<1||h>fullH)return false;
+    auto* bm=uploaded(target.Get(),pixels,1,fullH,liveBitmaps);if(!bm)return false;
+    const int start=fullH-h;
+    target->DrawBitmap(bm,bounds(x,y+start,w,h),1.f,D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+      D2D1::RectF(0.f,float(start),1.f,float(fullH)));return true;
+  }
   void clip(int x,int y,int w,int h){target->PushAxisAlignedClip(bounds(x,y,w,h),D2D1_ANTIALIAS_MODE_ALIASED);}
   void unclip(){target->PopAxisAlignedClip();}
   void clearCurves(){curves.clear();primitives.clear();staticDirty=true;sceneFailed=false;staticLayer.Reset();}

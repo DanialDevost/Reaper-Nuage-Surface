@@ -1,4 +1,4 @@
-# ReaEVO ILP2 preview v0.4
+# ReaEVO ILP2 preview v0.5
 Base: ReaNuage desktop-mixer commit 7600ccb42603bfc061b39e48e81073169c449585.
 This experiment is deliberately a display-only fork, not a new control mapping. The DLL keeps its existing filename and surface registration; replace the original DLL for a test (do not load both). Back it up first. Existing focus, plugin editing, routing menus, desktop mixer, MIDI, banking and state remain inherited.
 Inline:
@@ -24,3 +24,9 @@ Inline:
 - Removed the separate LED-colour bar; retain rotary family colours and live push switches.
 - Navy nameplate with the existing track-colour marker; second line shows the host project track number, not input routing or the bank slot.
 - Removed the outer graph frame and mode heading; existing Pan/EQ/Dynamics instruments still follow encoder focus.
+
+## v0.5 inline meters
+- Narrow discrete dark lanes on the strip surface rather than the broad channel-mode meter artwork.
+- Dedicated 0 to -50 dB scale, upper-range emphasis, +3 dB headroom; green segments, amber near 0, red above 0.
+- Stable stereo L/R and numbered multichannel lane labels. No assumed surround ordering.
+- Cached segmented pixel strips in both GDI and Direct2D; peak sampling and focused/desktop meter behavior unchanged.

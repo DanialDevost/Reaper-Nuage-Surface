@@ -13,6 +13,27 @@ int main(){
  for(int w:{48,100,171,240})for(int c=1;c<=16;++c){
   auto b=EvoInline::bars(0,w,c);assert(b.x>=0&&b.width>0&&b.x+b.width<=w);
  }
+ for(int w:{48,100,136,171,240})for(int c=1;c<=16;++c){
+  auto b=EvoInline::bars(5,w,c);
+  assert(b.width>=c&&b.x>=5&&b.x+b.width<=5+w);
+  const int gap=EvoInline::meterGap(b.width,c);
+  assert(b.width-gap*(c-1)>=c);
+ }
+ for(int h:{50,145,440,800}){
+  assert(EvoInline::meterLevel(-50,h)==0&&EvoInline::meterLevel(3,h)==h);
+  int previous=0;
+  for(int db=-60;db<=3;++db){
+   const int level=EvoInline::meterLevel(db,h);
+   assert(level>=previous&&level<=h);previous=level;
+  }
+  for(int y=0;y<h;++y){
+   auto on=EvoInline::meterPixel(y,h,true),off=EvoInline::meterPixel(y,h,false);
+   assert((on>>24)==255&&(off>>24)==255);
+   if((h-1-y)%EvoInline::meterPitch(h)==EvoInline::meterPitch(h)-1)assert(on==off);
+  }
+ }
+ assert(EvoInline::meterDepth(0.)<EvoInline::meterDepth(-5.));
+ assert(EvoInline::meterDepth(-50.)==1.);
  using F=EvoInline::EncoderFamily;
  assert(!std::strcmp(EvoInline::encoderStyle(F::Pan).family,"Red"));
  assert(!std::strcmp(EvoInline::encoderStyle(F::Path).family,"Blue"));

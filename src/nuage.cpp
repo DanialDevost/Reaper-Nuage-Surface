@@ -7157,7 +7157,7 @@ struct MeterGradient {
   HDC dc=nullptr;HBITMAP bitmap=nullptr;HGDIOBJ old=nullptr;
   ~MeterGradient(){if(dc&&old)SelectObject(dc,old);if(bitmap)DeleteObject(bitmap);if(dc)DeleteDC(dc);}
 };
-static std::map<std::tuple<int,int,bool,COLORREF>,std::unique_ptr<MeterGradient>> g_meterGradients;
+static std::map<std::tuple<int,int,bool,COLORREF,bool>,std::unique_ptr<MeterGradient>> g_meterGradients;
 static std::map<std::array<unsigned long long,4>,std::unique_ptr<MeterGradient>> g_grGradients;
 // Refresh at UI cadence, not for each bar or each changed pixel.
 static void refreshRackPalette(){
@@ -7196,8 +7196,8 @@ static const std::array<DWORD,256>* meterDimRamp(){
     for(int i=0;i<256;++i){uint32_t pixel=0;available=ThemeArt::meterPixel(0,i,1,256,false,0,pixel)&&available;ramp[i]=pixel;}}
   return available?&ramp:nullptr;
 }
-static HDC meterGradient(HDC dc,int w,int h,bool lit,COLORREF bg){
-  const auto key=std::make_tuple(w,h,lit,bg);
+static HDC meterGradient(HDC dc,int w,int h,bool lit,COLORREF bg,bool evo=false){
+  const auto key=std::make_tuple(w,h,lit,bg,evo);
   auto it=g_meterGradients.find(key);
   if(it!=g_meterGradients.end())return it->second->dc;
   // Bounded cache: window resizing cannot accumulate unlimited bitmaps.
@@ -7214,19 +7214,21 @@ static HDC meterGradient(HDC dc,int w,int h,bool lit,COLORREF bg){
   for(int y=0;y<h;++y){
     const int k=h>1?y*255/(h-1):0;
     DWORD color=lit?ramp[k]:((DWORD(GetRValue(bg))<<16)|(DWORD(GetGValue(bg))<<8)|DWORD(GetBValue(bg)));
-    if(!lit){uint32_t pixel=(uint32_t)color;ThemeArt::meterPixel(0,y,1,h,false,pixel,pixel);color=pixel;}
+    if(evo)color=EvoInline::meterPixel(y,h,lit);
+    else if(!lit){uint32_t pixel=(uint32_t)color;ThemeArt::meterPixel(0,y,1,h,false,pixel,pixel);color=pixel;}
     std::fill_n(pixels+(size_t)y*w,w,color);
   }
   g->old=SelectObject(g->dc,g->bitmap);
   if(!g->old||g->old==HGDI_ERROR){g->old=nullptr;return nullptr;}
   const auto out=g->dc;g_meterGradients.emplace(key,std::move(g));return out;
 }
-static bool paintMeterSlice(HDC dc,int x,int bottom,int w,int fullH,int low,int high,bool lit=true,COLORREF bg=RGB(0,0,0)){
+static bool paintMeterSlice(HDC dc,int x,int bottom,int w,int fullH,int low,int high,bool lit=true,COLORREF bg=RGB(0,0,0),bool evo=false){
   if(w<=0||fullH<=0)return false;
   low=std::clamp(low,0,fullH);high=std::clamp(high,0,fullH);
   if(high<=low)return true;
-  if(HDC gradient=meterGradient(dc,w,fullH,lit,bg))
+  if(HDC gradient=meterGradient(dc,w,fullH,lit,bg,evo))
     return BitBlt(dc,x,bottom-high,w,high-low,gradient,0,fullH-high,SRCCOPY)!=0;
+  if(evo){for(int y=fullH-high;y<fullH-low;++y){const auto px=EvoInline::meterPixel(y,fullH,lit);rect(dc,x,bottom-fullH+y,w,1,RGB((px>>16)&255,(px>>8)&255,px&255));}return true;}
   if(!lit){rect(dc,x,bottom-high,w,high-low,bg);return true;}
   // Resource exhaustion fallback retains the original clipped gradient path.
   BITMAPINFO info{};info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
@@ -7257,7 +7259,7 @@ static bool paintMeterBars(HDC dc,HWND hwnd,MediaTrack* tr,int left,int top,int 
     ++g_meterPerf.silentSkips;return false;
   }
   const int ch=std::min(full||state.channels<1?channelCount(tr):state.channels,width);
-  const int gap=focus?(width>=ch*3?1:0):(width>=ch*4?2:width>=ch*2?1:0);
+  const int gap=separateScale?EvoInline::meterGap(width,ch):focus?(width>=ch*3?1:0):(width>=ch*4?2:width>=ch*2?1:0);
   const int usable=std::max(ch,width-gap*(ch-1)),bottom=top+height;
   const bool reset=full||ch!=state.channels;
   if(reset){if(g_gpuPaintPanel!=2)rect(dc,left,top,width,height,bg);state.height.fill(0);if(ch!=state.channels)state.quietSince=0;state.channels=ch;}
@@ -7269,14 +7271,14 @@ static bool paintMeterBars(HDC dc,HWND hwnd,MediaTrack* tr,int left,int top,int 
   for(int c=0;c<ch;++c){
     const int bx=left+c*usable/ch+c*gap,barW=(c+1)*usable/ch-c*usable/ch;
     const double peak=sample.peak[c];
-    const int h=(int)std::lround(height*(1.-nuageMeterDepth(ampDB(peak))));
+    const int h=separateScale?EvoInline::meterLevel(ampDB(peak),height):(int)std::lround(height*(1.-nuageMeterDepth(ampDB(peak))));
     signal|=h>0;
     const int old=state.height[c];
-    if(reset&&g_gpuPaintPanel<0)paintMeterSlice(dc,bx,bottom,barW,height,0,height,false,bg);
+    if(reset&&g_gpuPaintPanel<0)paintMeterSlice(dc,bx,bottom,barW,height,0,height,false,bg,separateScale);
     if(h==old)continue;
     if(g_gpuPaintPanel<0){
-      if(h>old){if(!paintMeterSlice(dc,bx,bottom,barW,height,old,h,true,bg))continue;}
-      else paintMeterSlice(dc,bx,bottom,barW,height,h,old,false,bg);
+      if(h>old){if(!paintMeterSlice(dc,bx,bottom,barW,height,old,h,true,bg,separateScale))continue;}
+      else paintMeterSlice(dc,bx,bottom,barW,height,h,old,false,bg,separateScale);
     }
     state.height[c]=h;
     if(!reset)changedSlices[changedCount++]={bx,bottom-std::max(h,old),bx+barW,bottom-std::min(h,old)};
@@ -7428,17 +7430,32 @@ static void paintLiveMeter(HDC dc,LiveMeterLayout& l,int panel,int strip){
   paintMeterFader(dc,nullptr,l,panel,strip,true);
 }
 // GPU drawing consumes only the pixel state already sampled on the UI thread.
+// One cached one-pixel-wide raster per height and state, shared by all
+// lanes. Direct2D clips the lit texture rather than issuing a fill per LED.
+static std::shared_ptr<const std::vector<uint32_t>> evoMeterBitmap(int h,bool lit){
+  static std::map<std::pair<int,bool>,std::shared_ptr<const std::vector<uint32_t>>> cache;
+  const auto key=std::make_pair(h,lit);
+  auto it=cache.find(key);if(it!=cache.end())return it->second;
+  if(cache.size()>=48)cache.clear();
+  auto p=std::make_shared<std::vector<uint32_t>>(h);
+  for(int y=0;y<h;++y)(*p)[y]=EvoInline::meterPixel(y,h,lit);
+  return cache.emplace(key,p).first->second;
+}
 static void gpuPeakBars(NuageGPU::Renderer& out,const MeterPixels& state,int left,int top,int width,int height,
                         COLORREF bg,COLORREF ink,int font,bool focus,bool mutedScale=false,bool separateScale=false){
   if(state.channels<1||width<1||height<1)return;
   const int ch=std::min(state.channels,width);
-  const int gap=focus?(width>=ch*3?1:0):(width>=ch*4?2:width>=ch*2?1:0);
+  const int gap=separateScale?EvoInline::meterGap(width,ch):focus?(width>=ch*3?1:0):(width>=ch*4?2:width>=ch*2?1:0);
   const int usable=std::max(ch,width-gap*(ch-1)),bottom=top+height;
   out.clip(left,top,width,height);
   for(int c=0;c<ch;++c){
     const int bx=left+c*usable/ch+c*gap,barW=(c+1)*usable/ch-c*usable/ch;
-    out.dim(bx,bottom,barW,height);
-    out.peak(bx,bottom,barW,height,std::clamp(state.height[c],0,height));
+    const int level=std::clamp(state.height[c],0,height);
+    if(separateScale){
+      const auto dim=evoMeterBitmap(height,false),lit=evoMeterBitmap(height,true);
+      if(!out.liveMeterBitmap(dim,bx,top,barW,height,height))out.fill(bx,top,barW,height,rgb(16,22,25));
+      if(level>0&&!out.liveMeterBitmap(lit,bx,top,barW,height,level))out.fill(bx,bottom-level,barW,level,rgb(118,206,131));
+    }else{out.dim(bx,bottom,barW,height);out.peak(bx,bottom,barW,height,level);}
   }
   if(width>=2&&!separateScale){
     const int l=left+1,r=left+width-1,mid=left+width/2;
@@ -7778,7 +7795,7 @@ static void paintEvoInline(HDC dc,int panel,int width,int height,const std::arra
   if(height<160){rect(dc,0,0,width,height,rgb(9,14,17));return;}
   const auto l=EvoInline::layout(height,g_mixerSplitOffset);
   auto Y=[height](int y){return std::max(1,int(std::lround(y*height/768.)));};
-  const COLORREF base=rgb(29,37,43),well=rgb(13,20,24),ink=rgb(210,222,225),muted=rgb(125,149,155),edge=rgb(54,72,77);
+  const COLORREF base=rgb(29,37,43),ink=rgb(210,222,225),muted=rgb(125,149,155),edge=rgb(54,72,77);
   rect(dc,0,0,width,height,rgb(9,14,17));
   g_mixSplitY[panel]=l.graphTop;g_mixMeterY[panel]=0;g_rackUnfoldFinished[panel]=true;
   for(int i=0;i<8;++i){
@@ -7793,24 +7810,26 @@ static void paintEvoInline(HDC dc,int panel,int width,int height,const std::arra
     const int ch=channelCount(tr);
     const auto b=EvoInline::bars(x,w,ch);
     const int mt=l.meterTop,mb=l.meterBottom,mh=mb-mt;
-    rect(dc,x+inset,mt-Y(5),inner,mh+Y(10),well);
-    const bool meterSkinned=evoArt(dc,"ILP2 ChannelMode Meter Background.png",x+inset,mt-Y(5),inner,mh+Y(10));
-    const COLORREF meterWell=meterSkinned?RGB(0,0,0):well;
-    const int scaleW=std::max(1,b.x-x-inset-3);
-    for(int db=0;db>=-60;db-=10){
-      const int yy=mt+int(std::lround(mh*nuageMeterDepth(db)));
-      label(dc,std::to_string(db),x+inset,yy-Y(7),scaleW,Y(14),Y(10),muted,true);
+    const COLORREF meterWell=shade(base,i%2?-3:0),scaleInk=rgb(160,174,181);
+    const int scaleW=std::max(1,std::min(24,b.x-x-5)),scaleX=b.x-scaleW-4;
+    const int fs=std::max(6,std::min(Y(11),mh/18));
+    const bool dense=mh>=fs*17;
+    for(int db:EvoInline::meterTicks){
+      if(!dense&&(db==-5||db==-15))continue;
+      const int yy=std::clamp(mt+int(std::lround(mh*EvoInline::meterDepth(db))),mt,mb-1);
+      label(dc,std::to_string(db),scaleX,yy-fs/2,scaleW,fs+1,fs,scaleInk,true);
       line(dc,b.x-3,yy,b.x-1,yy,muted);
     }
     auto& m=g_liveMeters[panel][i];
     m.tr=tr;m.x=b.x;m.right=b.x+b.width;m.top=mt;m.bottom=mb;m.height=height;m.bg=meterWell;m.ink=muted;m.base=base;m.evoInline=true;
     if(previousTracks[i]==tr)m.pixels=previousPixels[i];
     paintMeterBars(dc,nullptr,tr,b.x,mt,b.width,mh,meterWell,m.pixels,true,false,muted,Y(10),true,true);
-    if(ch>1&&b.width/ch>=Y(12)){
-      const int gap=b.width>=ch*4?2:b.width>=ch*2?1:0,usable=b.width-gap*(ch-1);
+    if(ch>1&&b.width/ch>=Y(8)){
+      const int gap=EvoInline::meterGap(b.width,ch),usable=b.width-gap*(ch-1);
       for(int c=0;c<ch;++c){const int left=b.x+c*usable/ch+c*gap,cw=(c+1)*usable/ch-c*usable/ch;
-        label(dc,std::to_string(c+1),left,mb+Y(3),cw,Y(15),Y(9),muted,true);}
-    }else label(dc,std::to_string(ch)+" ch",x+inset,mb+Y(3),inner,Y(15),Y(10),muted,true);
+        const std::string name=ch==2?(c==0?"L":"R"):std::to_string(c+1);
+        label(dc,name,left-gap/2,mb+Y(3),cw+gap,Y(15),std::clamp(cw-1,6,std::max(6,Y(10))),scaleInk,true);}
+    }else if(ch>1)label(dc,std::to_string(ch)+" ch",x+inset,mb+Y(3),inner,Y(15),Y(10),muted,true);
     if(selected){line(dc,x+1,mt-Y(6),right-2,mt-Y(6),trackCol,2);line(dc,x+1,mt-Y(6),x+1,mb+Y(4),trackCol);}
     // Each graph draws its own instrument background directly on the strip.
     // Inline rack focus continues to use the existing hardware assignment.
