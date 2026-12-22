@@ -5,6 +5,7 @@
 #include <dwrite.h>
 #include <wrl/client.h>
 #include <map>
+#include <tuple>
 #include <memory>
 #include <array>
 #include <cstdint>
@@ -43,6 +44,22 @@ class Renderer {
     std::shared_ptr<const std::vector<uint32_t>> pixels;int bitmapW=0,bitmapH=0;D2D1_RECT_F bitmapClip{};
   };
   std::vector<Primitive> primitives;
+  using Pixels=std::shared_ptr<const std::vector<uint32_t>>;
+  struct Uploaded {Pixels pixels;ComPtr<ID2D1Bitmap> bitmap;};
+  using BitmapKey=std::tuple<const std::vector<uint32_t>*,int,int>;
+  using BitmapPool=std::map<BitmapKey,Uploaded>;
+  BitmapPool liveBitmaps,staticBitmaps;
+  ID2D1Bitmap* uploaded(ID2D1RenderTarget* rt,const Pixels& pixels,int w,int h,BitmapPool& pool){
+    if(!rt||!pixels||w<1||h<1||pixels->size()!=(size_t)w*h)return nullptr;
+    const BitmapKey key{pixels.get(),w,h};auto it=pool.find(key);
+    if(it!=pool.end())return it->second.bitmap.Get();
+    if(pool.size()>=128)pool.clear();
+    Uploaded entry;entry.pixels=pixels;
+    const auto fmt=D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_PREMULTIPLIED);
+    if(FAILED(rt->CreateBitmap(D2D1::SizeU(UINT32(w),UINT32(h)),pixels->data(),UINT32(w*4),
+       D2D1::BitmapProperties(fmt,96.f,96.f),entry.bitmap.GetAddressOf())))return nullptr;
+    return pool.emplace(key,std::move(entry)).first->second.bitmap.Get();
+  }
   ComPtr<ID2D1BitmapRenderTarget> staticTarget;
   ComPtr<ID2D1Bitmap> staticLayer;bool staticDirty=true,sceneFailed=false;float sceneX=1.f,sceneY=1.f;
   ComPtr<ID2D1PathGeometry> makePath(const std::vector<D2D1_POINT_2F>& points,bool closed){
@@ -79,7 +96,7 @@ class Renderer {
   }
 public:
   void reset(){
-    staticLayer.Reset();staticTarget.Reset();primitives.clear();staticDirty=true;sceneFailed=false;sceneX=sceneY=1.f;
+    liveBitmaps.clear();staticBitmaps.clear();staticLayer.Reset();staticTarget.Reset();primitives.clear();staticDirty=true;sceneFailed=false;sceneX=sceneY=1.f;
     brush.Reset();ramp.Reset();dimRamp.Reset();target.Reset();
     curves.clear();formats.clear();write.Reset();factory.Reset();
     width=height=0;window=nullptr;rampRevision=~0ULL;
@@ -127,6 +144,12 @@ public:
     if(w<1||h<1)return;
     auto* f=format(size,bold);if(!f)return;
     brush->SetColor(color(c));target->DrawText(s,n,f,bounds(x,y,w,h),brush.Get(),D2D1_DRAW_TEXT_OPTIONS_CLIP);
+  }
+  // Live fader/indicator artwork is uploaded once per renderer and raster
+  // size, then repositioned at meter rate without allocations or image I/O.
+  bool liveBitmap(const Pixels& pixels,int x,int y,int w,int h){
+    auto* bm=uploaded(target.Get(),pixels,w,h,liveBitmaps);if(!bm)return false;
+    target->DrawBitmap(bm,bounds(x,y,w,h),1.f,D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);return true;
   }
   void clip(int x,int y,int w,int h){target->PushAxisAlignedClip(bounds(x,y,w,h),D2D1_ANTIALIAS_MODE_ALIASED);}
   void unclip(){target->PopAxisAlignedClip();}
@@ -191,11 +214,10 @@ public:
       b->SetColor(color(p.ink));
       switch(p.kind){
       case Kind::Bitmap:{
-        ComPtr<ID2D1Bitmap> bitmap;
-        const auto fmt=D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_PREMULTIPLIED);
-        if(FAILED(rt->CreateBitmap(D2D1::SizeU(UINT32(p.bitmapW),UINT32(p.bitmapH)),p.pixels->data(),UINT32(p.bitmapW*4),D2D1::BitmapProperties(fmt,96.f,96.f),bitmap.GetAddressOf()))){sceneFailed=true;break;}
+        auto* bitmap=uploaded(rt,p.pixels,p.bitmapW,p.bitmapH,rt==target.Get()?liveBitmaps:staticBitmaps);
+        if(!bitmap){sceneFailed=true;break;}
         rt->PushAxisAlignedClip(p.bitmapClip,D2D1_ANTIALIAS_MODE_ALIASED);
-        rt->DrawBitmap(bitmap.Get(),p.r,1.f,D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+        rt->DrawBitmap(bitmap,p.r,1.f,D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
         rt->PopAxisAlignedClip();break;
       }
       case Kind::Curve:{
@@ -237,7 +259,7 @@ public:
     staticTarget->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
     staticTarget->BeginDraw();staticTarget->Clear(D2D1::ColorF(0.f,0.f,0.f,0.f));
     staticTarget->SetTransform(D2D1::Matrix3x2F::Scale(sceneX,sceneY));drawStatic(staticTarget.Get(),b.Get());
-    if(FAILED(staticTarget->EndDraw())||FAILED(staticTarget->GetBitmap(staticLayer.GetAddressOf()))){staticLayer.Reset();staticTarget.Reset();return false;}
+    if(FAILED(staticTarget->EndDraw())||FAILED(staticTarget->GetBitmap(staticLayer.GetAddressOf()))){staticLayer.Reset();staticBitmaps.clear();staticTarget.Reset();return false;}
     staticDirty=false;return true;
   }
   template<class Overlay> bool present(Overlay draw){
@@ -254,3 +276,4 @@ public:
   }
 };
 } // namespace NuageGPU
+
