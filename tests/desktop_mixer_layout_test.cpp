@@ -36,14 +36,14 @@ int main(){
    if(!(z&EQ))assert(a.eqH==0);
    if(!(z&Racks))assert(a.rackHeight==0);
  }
- int counts[]={2,6,8,4,6,8,4,7,4};
+ int counts[]={2,6,8,16,18,16,12,7,4};
  auto closed=rackSections(counts,9,511,0);
  assert(closed.size()==9&&closed.back().bottom()==9*rackHeader);
  auto expanded=rackSections(counts,9,511,(1u<<0)|(1u<<2));
  assert(expanded[0].rows==2&&expanded[1].y==rackHeader+2*rackRow&&expanded[2].rows==8);
  assert(expanded.back().bottom()==9*rackHeader+10*rackRow);
  auto hidden=rackSections(counts,9,1u<<3,511);
- assert(hidden.size()==1&&hidden[0].rack==3&&hidden[0].y==0&&hidden[0].rows==4);
+ assert(hidden.size()==1&&hidden[0].rack==3&&hidden[0].y==0&&hidden[0].rows==16);
  assert(rackSections(counts,9,0,511).empty());
  for(int w=minWidth;w<=maxWidth;++w)for(int count=1;count<=16;++count){
    auto g=strip(w,count);
@@ -55,8 +55,11 @@ int main(){
    assert(g.barsW>=count);
    if(g.meterScaleW)assert(count<=2&&g.barsX+g.barsW<=g.meterScaleX);
  }
- assert(l.faderRailTop()-12>=l.faderTop()+57);
- assert(l.faderRailBottom()+12<l.height-73);
+ assert(rackViewport(480,9*rackHeader)==9*rackHeader+4);
+ assert(rackViewport(260,1000)==260);
+ assert(l.faderRailTop()-15>=l.faderTop()+57);
+ assert(l.faderRailBottom()+15<l.height-73);
  assert(fromRail(10,10,110)==1&&fromRail(110,10,110)==0);
  assert(toRail(.5,10,110)==60&&fromRail(60,10,110)==.5);
 }
+
