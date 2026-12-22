@@ -22,3 +22,7 @@ add_test(NAME strip_xml_maps COMMAND strip_xml_test "${CMAKE_CURRENT_SOURCE_DIR}
 # Native Control Room persistence lifecycle test (mock host; no REAPER runtime).
 add_executable(control_room_persistence_test tests/control_room_persistence_test.cpp)
 add_test(NAME control_room_persistence COMMAND control_room_persistence_test)
+
+# Pure desktop viewport geometry test, no host runtime required.
+add_executable(desktop_mixer_layout_test tests/desktop_mixer_layout_test.cpp)
+add_test(NAME desktop_mixer_layout COMMAND desktop_mixer_layout_test)
