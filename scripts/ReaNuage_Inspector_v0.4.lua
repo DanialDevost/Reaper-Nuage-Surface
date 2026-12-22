@@ -1,5 +1,5 @@
 -- @description ReaNuage Inspector v0.4 (container-aware, dockable)
--- @version 0.4
+-- @version 0.4.1
 -- @requires ReaImGui
 local r=reaper
 local scriptdir=({r.get_action_context()})[2]:match('^(.*[\\/])')
@@ -21,7 +21,10 @@ local i=0 while r.EnumInstalledFX do local ok,n=r.EnumInstalledFX(i); if not ok 
 local function db(v) return math.max(-72,20*math.log(math.max(v,0.000001),10)) end
 local function amp(v) return v<=-72 and 0 or 10^(v/20) end
 local function name(t) local _,n=r.GetTrackName(t);return n end
-local function colorbutton(label,w,h,col) r.ImGui_PushStyleColor(ctx,r.ImGui_Col_Button(),col or C.empty); local hit=r.ImGui_Button(ctx,label,w,h);r.ImGui_PopStyleColor(ctx);return hit end
+local metalOK,Metal=pcall(dofile,scriptdir..'ReaNuage_Metal_Style.lua')
+if not metalOK then r.MB('Install ReaNuage_Metal_Style.lua beside this script.\n'..tostring(Metal),'ReaNuage',0);return end
+local metal=Metal.new(r,ctx,C)
+local function colorbutton(label,w,h,col,mode) return metal.button(label,w,h,col,mode) end
 -- Keep occupied but muted slots distinguishable from empty slots.
 local function blend(a,b,t)
  local function c(shift) return math.floor(((a>>shift)&255)*(1-t)+((b>>shift)&255)*t+.5) end
@@ -98,23 +101,17 @@ local function rackbegin()
  r.ImGui_PushStyleColor(ctx,r.ImGui_Col_ButtonHovered(),blend(slotBG,0xffffffff,.15))
  r.ImGui_PushStyleColor(ctx,r.ImGui_Col_ButtonActive(),blend(slotBG,0xffffffff,.23))
 end
-local function rackheader(label)
- local w=r.ImGui_GetContentRegionAvail(ctx);local x,y=r.ImGui_GetCursorScreenPos(ctx);local tw=r.ImGui_CalcTextSize(ctx,label);r.ImGui_DrawList_AddText(r.ImGui_GetWindowDrawList(ctx),x+math.max(0,(w-tw)/2),y+5,C.text,label);r.ImGui_Dummy(ctx,w,25)
-end
+local function rackheader(label) metal.header(label) end
 local function rackend() r.ImGui_PopStyleColor(ctx,2);r.ImGui_PopStyleVar(ctx) end
-local function slotback(w,h,col)
- local x,y=r.ImGui_GetCursorScreenPos(ctx);local dl=r.ImGui_GetWindowDrawList(ctx)
- r.ImGui_DrawList_AddRectFilled(dl,x,y,x+w,y+h,col or slotBG,2)
- r.ImGui_DrawList_AddRect(dl,x,y,x+w,y+h,0x46515aff,2)
-end
+local function slotback(w,h,col) metal.slotback(w,h,col) end
 local function insertpanel(t,w,h)
  rackbegin()
  local aw=r.ImGui_GetContentRegionAvail(ctx);local sh=INSERT_H;local a=fxslots(t)
  for s=1,8 do r.ImGui_PushID(ctx,'fx'..s); local f=a[s];local active=f and r.TrackFX_GetEnabled(t,f);local col=f and (active and C.insert or blend(slotBG,C.insert,.35)) or slotBG;local top=math.max(17,math.floor(sh*.4));slotback(aw,sh,col)
- if colorbutton('P',24,top,active and C.insert or col) and f then edit(t,'FX bypass',function()r.TrackFX_SetEnabled(t,f,not active)end) end;same()
- if colorbutton(f and 'e' or '+',24,top,col) then if f then r.TrackFX_Show(t,f,3) else query='';r.ImGui_OpenPopup(ctx,'choose') end end;same()
- if colorbutton('v',24,top,col) then query='';r.ImGui_OpenPopup(ctx,'choose') end
- if colorbutton(f and (fxname(t,f):gsub('^.-: ',''))..'##name' or '##empty',aw,math.max(19,sh-top-4),col) then if f then r.TrackFX_Show(t,f,3) else query='';r.ImGui_OpenPopup(ctx,'choose') end end
+ if colorbutton('P',24,top,active and C.insert or col,'slot') and f then edit(t,'FX bypass',function()r.TrackFX_SetEnabled(t,f,not active)end) end;same()
+ if colorbutton(f and 'e' or '+',24,top,col,'slot') then if f then r.TrackFX_Show(t,f,3) else query='';r.ImGui_OpenPopup(ctx,'choose') end end;same()
+ if colorbutton('v',24,top,col,'slot') then query='';r.ImGui_OpenPopup(ctx,'choose') end
+ if colorbutton(f and (fxname(t,f):gsub('^.-: ',''))..'##name' or '##empty',aw,math.max(19,sh-top-4),col,'slot') then if f then r.TrackFX_Show(t,f,3) else query='';r.ImGui_OpenPopup(ctx,'choose') end end
  if r.ImGui_BeginPopup(ctx,'choose') then
  if f and r.ImGui_Selectable(ctx,'Remove FX') then edit(t,'Remove insert',function() for slot,idx in pairs(a) do r.TrackFX_SetNamedConfigParm(t,idx,'slot_hint',tostring(slot-1)) end;r.TrackFX_Delete(t,f)end) end
  local changed;changed,query=r.ImGui_InputText(ctx,'Search',query)
@@ -142,13 +139,13 @@ local function sendpanel(t,w,h,direct)
  local bg=j and (active and col or blend(slotBG,col,.35)) or slotBG
  local rows=direct and 1 or (cue and 3 or 2);local rh=math.floor((sh-(rows-1)*4)/rows);local rem=sh-(rows-1)*4-rh*(rows-1)
  slotback(aw,sh,bg)
- if colorbutton('P',22,rh,bg) and j then edit(t,'Send mute',function()sendset(t,j,'B_MUTE',active and 1 or 0)end) end;same();if colorbutton(d and name(d)..'##dest' or tostring(s-first+1)..'  -',math.max(1,aw-26),rh,bg) then r.ImGui_OpenPopup(ctx,'dest') end;destpopup(t,j,s,a)
+ if colorbutton('P',22,rh,bg,'slot') and j then edit(t,'Send mute',function()sendset(t,j,'B_MUTE',active and 1 or 0)end) end;same();if colorbutton(d and name(d)..'##dest' or tostring(s-first+1)..'  -',math.max(1,aw-26),rh,bg,'slot') then r.ImGui_OpenPopup(ctx,'dest') end;destpopup(t,j,s,a)
  if not direct then
   local lh=cue and rh or rem
   if j then
-   rackpush(col,active);r.ImGui_PushStyleVar(ctx,r.ImGui_StyleVar_FramePadding(),4,math.max(0,(lh-line)/2));r.ImGui_SetNextItemWidth(ctx,math.max(1,aw-46));local ch,v=r.ImGui_SliderDouble(ctx,'##vol',db(sendget(t,j,'D_VOL')),-72,12,'%.1f dB');if ch then r.SetTrackSendUIVol(t,j,amp(v),0) end;r.ImGui_PopStyleVar(ctx);r.ImGui_PopStyleColor(ctx,5);same();if colorbutton(pre and 'Pre' or 'Post',42,lh,bg) then edit(t,'Send mode',function()sendset(t,j,'I_SENDMODE',pre and 0 or 3)end) end
+   rackpush(col,active);r.ImGui_PushStyleVar(ctx,r.ImGui_StyleVar_FramePadding(),4,math.max(0,(lh-line)/2));r.ImGui_SetNextItemWidth(ctx,math.max(1,aw-46));local ch,v=r.ImGui_SliderDouble(ctx,'##vol',db(sendget(t,j,'D_VOL')),-72,12,'%.1f dB');if ch then r.SetTrackSendUIVol(t,j,amp(v),0) end;r.ImGui_PopStyleVar(ctx);r.ImGui_PopStyleColor(ctx,5);same();if colorbutton(pre and 'Pre' or 'Post',42,lh,bg,'slot') then edit(t,'Send mode',function()sendset(t,j,'I_SENDMODE',pre and 0 or 3)end) end
    if cue then rackpush(col,active);r.ImGui_PushStyleVar(ctx,r.ImGui_StyleVar_FramePadding(),4,math.max(0,(rem-line)/2));r.ImGui_SetNextItemWidth(ctx,aw);local p,pv=r.ImGui_SliderDouble(ctx,'##pan',sendget(t,j,'D_PAN'),-1,1,'Pan %.2f');if p then r.SetTrackSendUIPan(t,j,pv,0) end;r.ImGui_PopStyleVar(ctx);r.ImGui_PopStyleColor(ctx,5) end
-  else colorbutton('##level',aw,lh,slotBG);if cue then colorbutton('C##pan',aw,rem,slotBG) end end
+  else colorbutton('##level',aw,lh,slotBG,'slot');if cue then colorbutton('C##pan',aw,rem,slotBG,'slot') end end
  end
  r.ImGui_PopID(ctx) end
  rackend()
@@ -347,9 +344,8 @@ local function stripcontrol(t,f,p,j,k,w)
  end
 end
 local function stripcard(t,f,p,j,m,w,h)
- local x,y=r.ImGui_GetCursorScreenPos(ctx);local dl=r.ImGui_GetWindowDrawList(ctx);local col=m[4];local width=math.max(16,w-8)
- r.ImGui_DrawList_AddRectFilled(dl,x,y,x+width,y+22,blend(col,0x2d363cff,.77),2);r.ImGui_DrawList_AddRectFilled(dl,x,y,x+width,y+2,col)
- local tw=r.ImGui_CalcTextSize(ctx,m[3]);r.ImGui_DrawList_AddText(dl,x+(width-tw)/2,y+5,C.text,m[3]);r.ImGui_Dummy(ctx,width,22)
+ local col=m[4];local width=math.max(16,w-8)
+ metal.header(m[3],width,22,col)
  param(t,f,p,m[2],width,col,true,'In')
  -- Compact names fit the narrow module cards; full names are in tooltips.
  local title=({'Noise Gate','Std. Comp','De-Esser','Tube Sat.','TP Limiter'})[j];r.ImGui_Text(ctx,title);if r.ImGui_IsItemHovered(ctx) then r.ImGui_SetTooltip(ctx,m[1]) end
@@ -360,7 +356,7 @@ local function stripcard(t,f,p,j,m,w,h)
 end
 
 local function center(t,w,h)
- if colorbutton('Channel Strip',w*.48,25,strip and C.border or C.empty) then strip=true end;same();if colorbutton('Equalizer',w*.48,25,not strip and C.border or C.empty) then strip=false end
+ if colorbutton('Channel Strip',w*.48,25,nil,strip and 'tabOn' or 'tabOff') then strip=true end;same();if colorbutton('Equalizer',w*.48,25,nil,not strip and 'tabOn' or 'tabOff') then strip=false end
  local f=eqfx(t);local p=parameters(t,f);local gh=math.max(140,h-220)
  if strip then
  local aw=r.ImGui_GetContentRegionAvail(ctx);local mw=math.floor((aw-32)/5)
@@ -372,7 +368,7 @@ local function center(t,w,h)
   end
  end
  else eqgraph(t,f,p,w-16,gh) end
- if not f then if r.ImGui_Button(ctx,'Add Channel Strip VST3') then edit(t,'Add Channel Strip',function()local nf=r.TrackFX_AddByName(t,'VST3: Channel Strip (Independent Audio Tools)',false,1);if nf<0 then r.MB('Channel Strip VST3 not found. Install or rescan the plugin.','Nuage Inspector',0) end end) end else param(t,f,p,'EQ Enabled',100,C.eq,true);same();if r.ImGui_Button(ctx,'Open Channel Strip') then r.TrackFX_Show(t,f,3) end end
+ if not f then if colorbutton('Add Channel Strip VST3') then edit(t,'Add Channel Strip',function()local nf=r.TrackFX_AddByName(t,'VST3: Channel Strip (Independent Audio Tools)',false,1);if nf<0 then r.MB('Channel Strip VST3 not found. Install or rescan the plugin.','Nuage Inspector',0) end end) end else param(t,f,p,'EQ Enabled',100,C.eq,true);same();if colorbutton('Open Channel Strip') then r.TrackFX_Show(t,f,3) end end
  local avail=r.ImGui_GetContentRegionAvail(ctx);local bw=math.floor((avail-4*8)/5);local bands={'Low','Low Mid','High Mid','High'}
  for j=0,4 do if j>0 then r.ImGui_SameLine(ctx,0,8) end;if r.ImGui_BeginChild(ctx,'band'..j,bw,0) then if j==0 then param(t,f,p,'Pre Enabled',bw-8,C.eq,true);param(t,f,p,'Pre High Cut Enabled',bw-8,C.filter,true);param(t,f,p,'Pre High Cut',bw-8,C.filter);param(t,f,p,'Pre Low Cut Enabled',bw-8,C.filter,true);param(t,f,p,'Pre Low Cut',bw-8,C.filter);param(t,f,p,'Pre Gain',bw-8,C.gain);param(t,f,p,'Pre Polarity Invert',bw-8,C.gain,true) else local n=bands[j];param(t,f,p,n..' Enabled',bw-8,C.eq,true);param(t,f,p,n..' Gain',bw-8,C.eq);param(t,f,p,n..' Frequency',bw-8,C.eq);param(t,f,p,n..' Q',bw-8,C.eq);if j==1 or j==4 then param(t,f,p,n..' Type',bw-8,C.eq,false,nil,j==1 and {'Bell','Low Shelf','Low Cut'} or {'Bell','High Shelf','High Cut'}) end end;r.ImGui_Dummy(ctx,0,0);r.ImGui_EndChild(ctx) end end
 end
@@ -390,7 +386,7 @@ local function channel(t,w,h)
  for _,d in ipairs({3,0,-12,-24,-48,-72}) do r.ImGui_DrawList_AddText(dl,x+fw+2,y+(3-d)/75*mh-6,C.text,tostring(d)) end
  r.ImGui_Text(ctx,string.format('%.2f dB',vd));local mode=get(t,'I_AUTOMODE');if colorbutton('R',w*.4,24,mode>0 and 0x4a9658ff or C.empty) then set(t,'I_AUTOMODE',mode>0 and 0 or 1) end;same();if colorbutton('W',w*.4,24,mode>=2 and 0xb74b4bff or C.empty) then set(t,'I_AUTOMODE',mode>=2 and 1 or 3) end
  if t~=r.GetMasterTrack(0) then toggle(t,'I_RECMON','Mon',w*.4,0xc48c37ff);same();toggle(t,'I_RECARM','Rec',w*.4,0xc54d4dff) end
- local tc=r.GetTrackColor(t);local cc=C.empty;if tc~=0 then local rr,gg,bb=r.ColorFromNative(tc);cc=(rr<<24)|(gg<<16)|(bb<<8)|255 end;colorbutton(name(t),w-16,27,cc)
+ local tc=r.GetTrackColor(t);local cc=C.empty;if tc~=0 then local rr,gg,bb=r.ColorFromNative(tc);cc=(rr<<24)|(gg<<16)|(bb<<8)|255 end;colorbutton(name(t),w-16,27,cc,'track')
 end
 local dockRequest
 local function fold(label,fn)
@@ -401,7 +397,7 @@ local function fold(label,fn)
  r.ImGui_PushStyleColor(ctx,r.ImGui_Col_HeaderActive(),blend(rackBG,C.border,.55))
  r.ImGui_PushStyleVar(ctx,r.ImGui_StyleVar_FrameRounding(),2)
  r.ImGui_PushStyleVar(ctx,r.ImGui_StyleVar_FrameBorderSize(),1)
- local expanded=r.ImGui_CollapsingHeader(ctx,label)
+ local expanded=metal.collapse(label)
  r.ImGui_PopStyleVar(ctx,2);r.ImGui_PopStyleColor(ctx,3)
  if expanded then
   r.ImGui_PushStyleColor(ctx,r.ImGui_Col_ChildBg(),rackBG)
@@ -531,7 +527,7 @@ end
 local function inspector(t)
  local w=width();local f=eqfx(t);local p=parameters(t,f);local pf=prefx(t);local pp=parameters(t,pf)
  local tc=r.GetTrackColor(t);local col=C.empty;if tc~=0 then local a,b,c=r.ColorFromNative(tc);col=(a<<24)|(b<<16)|(c<<8)|255 end
- if colorbutton(name(t)..'   E',w,26,col) then openChannelSettings() end
+ if colorbutton(name(t)..'   E',w,26,col,'track') then openChannelSettings() end
  if r.ImGui_IsItemHovered(ctx) then r.ImGui_SetTooltip(ctx,'Open Channel Settings') end
  local bw=math.max(20,(w-12)/4)
  toggle(t,'B_MUTE','M',bw,0xd6b34aff);same();toggle(t,'I_SOLO','S',bw,0xc54d4dff);same()
@@ -560,8 +556,9 @@ local function loop()
  if r.GetThemeColor then
   local function rgba(k,fallback)local native=r.GetThemeColor(k,0);if native<0 then return fallback end;local a,b,c=r.ColorFromNative(native);return (a<<24)|(b<<16)|(c<<8)|255 end
   C.bg=rgba('col_main_bg2',C.bg);C.text=rgba('col_main_text2',C.text);C.eq=rgba('col_env15',C.eq);C.dark=blend(C.bg,0x000000ff,.62);C.border=blend(C.bg,C.text,.28);C.panel=blend(C.bg,C.dark,.18)
-  rackBG=blend(C.bg,C.dark,.30);slotBG=blend(C.bg,C.dark,.15)
+  rackBG=blend(C.bg,C.dark,.30);slotBG=blend(C.bg,C.dark,.15);C.empty=blend(C.bg,C.dark,.18)
  end
+ metal.refresh(rackBG,slotBG)
  r.ImGui_SetNextWindowSize(ctx,205,780,r.ImGui_Cond_FirstUseEver());if dockRequest~=nil and r.ImGui_SetNextWindowDockID then r.ImGui_SetNextWindowDockID(ctx,dockRequest);dockRequest=nil end
  r.ImGui_PushStyleColor(ctx,r.ImGui_Col_WindowBg(),C.bg);r.ImGui_PushStyleColor(ctx,r.ImGui_Col_ChildBg(),C.panel);r.ImGui_PushStyleColor(ctx,r.ImGui_Col_Border(),C.border);r.ImGui_PushStyleColor(ctx,r.ImGui_Col_FrameBg(),C.dark);r.ImGui_PushStyleColor(ctx,r.ImGui_Col_Text(),C.text);r.ImGui_PushStyleColor(ctx,r.ImGui_Col_Header(),rackBG)
  r.ImGui_PushStyleColor(ctx,r.ImGui_Col_Button(),slotBG)

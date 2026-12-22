@@ -55,24 +55,41 @@ static void save(){
   RECT r{};if(GetWindowRect(window,&r)){set("Left",r.left);set("Top",r.top);set("Width",r.right-r.left);set("Height",r.bottom-r.top);}
  }
 }
+// Match the MixConsole's theme-derived silver rack face, preserving
+// the existing active-state colours and dark disabled controls.
 static void button(HDC dc,int x,int y,int w,int h,const std::string& name,int op,bool on=false,bool enabled=true,COLORREF tint=0){
  if(w<1||h<1)return;
- const auto c=enabled?(on?(tint?tint:accent()):mixColor(base(),rgb(120,132,141),.24)):shade(base(),-12);
- consoleSlot(dc,x,y,w,h,c,edge(),3);
- if(enabled&&h>=10)line(dc,x+2,y+1,x+w-3,y+1,shade(c,22));
+ const auto head=nuageHeader(base());
+ const auto c=enabled?(on?(tint?tint:accent()):shade(head,-3)):shade(base(),-12);
+ const COLORREF top=shade(c,enabled?13:3),bottom=shade(c,enabled?-12:-5);
+ rect(dc,x,y,w,h,shade(c,-32));
+ if(w>2&&h>2)nuageGradient(dc,x+1,y+1,w-2,h-2,top,bottom);
+ if(w>=5&&h>=5){
+  line(dc,x+1,y+1,x+w-2,y+1,shade(top,12));
+  line(dc,x+1,y+h-2,x+w-2,y+h-2,shade(bottom,-12));
+ }
  label(dc,name,x+3,y,w-6,h,12,enabled?contrastInk(c):mixColor(base(),fg(),.38),true,on);
  if(op)hits.push_back({{x,y,x+w,y+h},op,enabled});
 }
 static void title(HDC dc,int x,int y,int w,const std::string& name){
- rect(dc,x,y,w,22,shade(base(),-9));
- label(dc,name,x+6,y,w-12,22,12,fg(),false,true);
+ const auto head=nuageHeader(base());
+ consoleRackHeader(dc,x,y,w,22,head,false);
+ label(dc,name,x+6,y,w-12,22,12,contrastInk(head),false,true);
 }
 static void rowButtons(HDC dc,int x,int y,int w,const std::vector<std::string>& names,int first,const std::vector<bool>& on,const std::vector<bool>& enabled){
  const int n=(int)names.size();if(!n)return;
  for(int i=0;i<n;++i){int l=x+i*w/n,r=x+(i+1)*w/n;button(dc,l,y,r-l-2,24,names[i],first+i,i<(int)on.size()&&on[i],i<(int)enabled.size()&&enabled[i]);}
 }
 static void section(HDC dc,int x,int& y,int w,int sec,const char* name){
- button(dc,x,y,w,25,std::string(expanded==sec?"-  ":"+  ")+name,Expand+sec,expanded==sec,true);y+=29;
+ const bool open=expanded==sec;
+ const auto head=nuageHeader(base());
+ consoleRackHeader(dc,x,y,w,25,head,open);
+ const auto ink=contrastInk(head);
+ const auto lamp=open?mixColor(head,accent(),.65):mixColor(head,contrastInk(ink),.65);
+ auto brush=SelectObject(dc,cachedBrush(lamp));auto pen=SelectObject(dc,GetStockObject(NULL_PEN));
+ Ellipse(dc,x+6,y+8,x+15,y+17);SelectObject(dc,pen);SelectObject(dc,brush);
+ label(dc,std::string(open?"-  ":"+  ")+name,x+19,y,w-23,25,12,ink,false,true);
+ hits.push_back({{x,y,x+w,y+25},Expand+sec,true});y+=29;
 }
 static int nchan(MediaTrack* t){return t&&apiGetVal?std::clamp((int)apiGetVal(t,"I_NCHAN"),1,128):0;}
 static double peak(MediaTrack* t,int c){double v=t&&apiGetTrackUIPeak?apiGetTrackUIPeak(t,c):0.;return std::isfinite(v)?std::max(0.,v):0.;}
