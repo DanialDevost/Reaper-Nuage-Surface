@@ -140,7 +140,7 @@ template<class Reader> static void loadLayoutAssets(Reader reader){
  load("");for(auto& dir:dirs)load(dir+"/");
 }
 static bool refresh(){
- const auto now=GetTickCount64();if(checked&&now-checked<1000)return false;checked=now;
+ const auto now=GetTickCount64();if(checked&&now-checked<(folder.empty()?1000:5000))return false;checked=now;
  if(!activeTheme)return false;
  try{
   fs::path p=themePath();if(p.empty()){if(signature.empty())return false;clear();return true;}
@@ -149,7 +149,8 @@ static bool refresh(){
    if(f.empty())return;sig+=":"+stamp(f/"rtconfig.txt");
    for(auto name:names)sig+=":"+stamp(f/name);
    std::set<std::string> dirs;for(auto& l:layoutDirs)dirs.insert(l.second);
-   for(auto& dir:dirs)for(auto name:names)sig+=":"+stamp(f/fs::u8path(dir)/name);
+   for(auto& dir:dirs)sig+=":"+stamp(f/fs::u8path(dir));
+   for(auto& entry:images)if(entry.first.find('/')!=std::string::npos&&entry.first.find("@button_face")==std::string::npos)sig+=":"+stamp(f/fs::u8path(entry.first));
   };
   std::string sig=key(p)+":"+stamp(p);if(!zip&&p==loaded)unpackedSignature(sig,folder);
   if(sig==signature)return false;
