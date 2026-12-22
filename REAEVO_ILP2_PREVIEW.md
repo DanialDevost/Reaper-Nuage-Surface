@@ -1,10 +1,10 @@
-# ReaEVO ILP2 preview v0.3
+# ReaEVO ILP2 preview v0.4
 Base: ReaNuage desktop-mixer commit 7600ccb42603bfc061b39e48e81073169c449585.
 This experiment is deliberately a display-only fork, not a new control mapping. The DLL keeps its existing filename and surface registration; replace the original DLL for a test (do not load both). Back it up first. Existing focus, plugin editing, routing menus, desktop mixer, MIDI, banking and state remain inherited.
 Inline:
 - Meter-first layout, separate dB scales, channel-width-dependent bars and numbered lanes (actual host channel count, not guessed speaker positions).
 - Fixed-height pan / EQ / dynamics plot; use current knobset and existing response code.
-- Track color marker, track name, input route, encoder rotary, readout and push-switch state.
+- Track color marker, track name, actual project track number, encoder rotary, readout and push-switch state.
 - Drag the meter/plot divider to resize; normal inline mouse rack gestures are removed, since racks are not shown.
 - Optional user-supplied ILP2 graphic layer in both GDI and Direct2D; the approved geometry, dynamic data, and track ID remain unchanged.
 - Place your authorized copy of **ILP2 Graphics.zip** beside the DLL, or in **UserPlugins/ReaNuage_Assets/**. No need to extract. The loader also accepts individual extracted files directly within ReaNuage_Assets or its ILP2 Graphics subdirectory. Restart REAPER after adding/replacing artwork.
@@ -18,3 +18,9 @@ Inline:
 - Fixed 130 × 97 px tile and 37 × 37 px rotary bitmap. The cell is bottom-aligned, with adjustable meter/graph divider above the nameplate. No stretching; narrow strips use a matte fallback.
 - Verified against the supplied original ILP2Layouts.xml: Pan red, Path/trim blue, EQ yellow, filters yellow2, dynamics cyan, Aux green. REAPER-specific insert pages use cyan by association. Title, rotary text and switch colours follow the original ColourTable.
 - Encoder push switch uses the assigned function and true state reported by the inherited control logic; compact original-style procedural switch because the separate Switch BMPs were not in the supplied archive.
+
+## v0.4 inline panel refinements
+- Encoder tile fills the strip between its one-pixel dividers, scaled horizontally only; height remains 97 px, rotary remains 37 px.
+- Removed the separate LED-colour bar; retain rotary family colours and live push switches.
+- Navy nameplate with the existing track-colour marker; second line shows the host project track number, not input routing or the bank slot.
+- Removed the outer graph frame and mode heading; existing Pan/EQ/Dynamics instruments still follow encoder focus.

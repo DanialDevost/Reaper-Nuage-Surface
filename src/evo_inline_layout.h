@@ -3,8 +3,8 @@
 #include <cmath>
 namespace EvoInline {
 // The EVO strip graphics contain four 130x97 encoder cells and 37px knobs.
-// Anchor the native-size cell to the bottom; the divider resizes the graph
-// and meter regions, not the encoder artwork.
+// Anchor the native-height cell to the bottom. The tile stretches in X
+// only; the knob and divider-independent height remain native.
 inline constexpr int encoderW=130,encoderH=97,knobSize=37;
 struct Layout { int meterTop, meterBottom, graphTop, nameTop, controlsTop, bottom; };
 inline int scaled(int v,int h){return int(std::lround(v*h/768.));}
@@ -21,6 +21,8 @@ inline int offsetForGraph(int height,int graphTop){
   if(height<1)return 0;
   return std::clamp(int(std::lround((graphTop-defaultGraphTop(height))*768./height)),-100,70);
 }
+struct PanelBounds {int x,width;};
+inline PanelBounds panelBounds(int x,int width){return {x+1,std::max(0,width-2)};}
 struct Bars {int x,width;};
 inline Bars bars(int x,int width,int channels){
   channels=std::clamp(channels,1,16);

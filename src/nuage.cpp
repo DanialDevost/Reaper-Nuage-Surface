@@ -7812,23 +7812,21 @@ static void paintEvoInline(HDC dc,int panel,int width,int height,const std::arra
         label(dc,std::to_string(c+1),left,mb+Y(3),cw,Y(15),Y(9),muted,true);}
     }else label(dc,std::to_string(ch)+" ch",x+inset,mb+Y(3),inner,Y(15),Y(10),muted,true);
     if(selected){line(dc,x+1,mt-Y(6),right-2,mt-Y(6),trackCol,2);line(dc,x+1,mt-Y(6),x+1,mb+Y(4),trackCol);}
-    // All graph types share one fixed-size well. Inline rack focus is the
-    // existing shared hardware assignment; UI never changes its semantics.
-    const int gt=l.graphTop+Y(4),nh=l.nameTop,gh=nh-gt-Y(5),head=Y(18);
+    // Each graph draws its own instrument background directly on the strip.
+    // Inline rack focus continues to use the existing hardware assignment.
+    const int gt=l.graphTop+Y(4),nh=l.nameTop,gh=nh-gt-Y(5);
     const bool eq=g_eqMode||g_filterMode,dyn=g_stripMode;
-    rect(dc,x+inset,gt,inner,gh,well);
-    label(dc,eq?(g_filterMode?"FILTER":"EQ"):dyn?"DYNAMICS":"PAN",x+inset+3,gt,inner-6,head,Y(10),muted,false,true);
-    if(eq)paintNuageEQGraph(dc,tr,channelEQFX(tr),x+inset+3,gt+head,inner-6,gh-head-3,g_filterMode,true);
-    else if(dyn)paintStripResponse(dc,tr,std::clamp(g_stripPage,0,4),x+inset+3,gt+head,inner-6,gh-head-3,base,ink,true);
+    if(eq)paintNuageEQGraph(dc,tr,channelEQFX(tr),x+inset+3,gt,inner-6,gh-3,g_filterMode,true);
+    else if(dyn)paintStripResponse(dc,tr,std::clamp(g_stripPage,0,4),x+inset+3,gt,inner-6,gh-3,base,ink,true);
     else {
       const int fx=surroundPanFX(tr);
       if(fx<0){
-        const int side=std::min(inner-8,gh-head-5);
-        if(side>=10)evoArt(dc,"ILP2 Pan background small.bmp",x+(w-side)/2,gt+head,side,side);
-        paintNativePanInstrument(dc,tr,x+inset+3,gt+head,inner-6,gh-head-2,false,ink);
+        const int side=std::min(inner-8,gh-5);
+        if(side>=10)evoArt(dc,"ILP2 Pan background small.bmp",x+(w-side)/2,gt,side,side);
+        paintNativePanInstrument(dc,tr,x+inset+3,gt,inner-6,gh-2,false,ink);
       }
       else {
-        const int side=std::min(inner-8,gh-head-5),gx=x+(w-side)/2,gy=gt+head;
+        const int side=std::min(inner-8,gh-5),gx=x+(w-side)/2,gy=gt;
         if(side>=10){
           if(!evoArt(dc,"ILP2 Pan background small.bmp",gx,gy,side,side))for(int j=0;j<=4;++j){const int d=j*(side-1)/4;line(dc,gx+d,gy,gx+d,gy+side-1,edge);line(dc,gx,gy+d,gx+side-1,gy+d,edge);}
           const auto& map=nuagePanMap(panel*8+i,tr,fx);
@@ -7837,10 +7835,14 @@ static void paintEvoInline(HDC dc,int panel,int width,int height,const std::arra
         }
       }
     }
-    rect(dc,x+inset,nh,inner,l.controlsTop-nh-Y(4),rgb(21,33,39));
-    rect(dc,x+inset,nh,Y(3),l.controlsTop-nh-Y(4),trackCol);
+    const auto panelBounds=EvoInline::panelBounds(x,w);
+    const int nameH=l.controlsTop-nh;
+    rect(dc,panelBounds.x,nh,panelBounds.width,nameH,rgb(8,35,55));
+    rect(dc,panelBounds.x,nh,Y(3),nameH,trackCol);
     label(dc,trackName(tr,index),x+inset+Y(7),nh+Y(3),inner-Y(10),Y(27),Y(17),ink,false,true);
-    label(dc,nuageInputRoute(tr),x+inset+Y(7),nh+Y(30),inner-Y(10),Y(20),Y(11),muted);
+    const int trackNumber=apiGetVal?int(apiGetVal(tr,"IP_TRACKNUMBER")):0;
+    const std::string trackID=isSurfaceMaster(tr)?"MASTER":trackNumber>0?std::to_string(trackNumber):"";
+    label(dc,trackID,x+inset+Y(7),nh+Y(30),inner-Y(10),Y(20),Y(11),muted);
     Param p{"","--",0.};
     if(g_routingMode)p=getInlineRouting(tr);else if(g_vcaMode)p=getInlineVCA(tr);else if(g_insertMode)p=getInlineInsert(tr);else if(g_rackPreviewMode)p={g_rackNames[g_previewRack],"--",0.};else if(g_stripMode)p=getInlineStrip(tr);else if(g_auxMode)p=getInlineAux(tr);else if(g_filterMode)p=getInlineFilter(tr);else if(g_eqMode)p=getInlineEQ(tr,panel,i);else p=getInlinePan(tr);
     if(g_flip){const auto b=flipBinding(panel,i);p=b.valid()?Param{"F: "+b.title,flipValue(b),flipNorm(b)}:Param{"F: --","--",0.};}
@@ -7852,12 +7854,10 @@ static void paintEvoInline(HDC dc,int panel,int width,int height,const std::arra
     const int top=l.controlsTop,cx=x+w/2,cy=top+48,ks=EvoInline::knobSize,r=ks/2;
     const int cellW=std::min(EvoInline::encoderW,inner),cellX=x+(w-cellW)/2;
     const bool valid=p.value!="--";
-    // Paint the tile 1:1 when there is room; narrower strips retain a matte
-    // fallback rather than stretching the artwork. Native dimensions remain
-    // unchanged when the window or meter split is resized.
-    rect(dc,cellX,top,cellW,EvoInline::encoderH,base);
-    if(cellW==EvoInline::encoderW)evoArt(dc,"ILP Std Blank_1.png",cellX,top,EvoInline::encoderW,EvoInline::encoderH,-1,EvoInline::encoderH);
-    rect(dc,cellX,top,cellW,2,valid?accent:edge);
+    // Stretch the background only across the strip. The native source
+    // tile height, centred rotary and push-switch geometry stay fixed.
+    rect(dc,panelBounds.x,top,panelBounds.width,EvoInline::encoderH,base);
+    evoArt(dc,"ILP Std Blank_1.png",panelBounds.x,top,panelBounds.width,EvoInline::encoderH,-1,EvoInline::encoderH);
     label(dc,p.title,cellX+2,top+4,cellW-4,17,11,valid?titleInk:muted,true,true);
     const std::string normal=std::string("Knob")+style.family+".bmp", active=std::string("Knob")+style.family+" Selected.bmp";
     const int step=36+(int)std::lround((clamp01(p.norm)-.5)*54.);

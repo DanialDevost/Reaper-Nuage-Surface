@@ -9,6 +9,7 @@ int main(){
   auto roundtrip=EvoInline::layout(h,EvoInline::offsetForGraph(h,l.graphTop));
   assert(std::abs(roundtrip.graphTop-l.graphTop)<=1);
  }
+ for(int w:{48,100,130,171,240}){auto p=EvoInline::panelBounds(12,w);assert(p.x==13&&p.width==w-2&&p.x+p.width==12+w-1);}
  for(int w:{48,100,171,240})for(int c=1;c<=16;++c){
   auto b=EvoInline::bars(0,w,c);assert(b.x>=0&&b.width>0&&b.x+b.width<=w);
  }
