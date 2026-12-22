@@ -2,7 +2,7 @@
 // Native dockable Control Room. Shares the existing CR backend; no routing is
 // created or cloned here. Included after MasterMFD so its talkback gate is shared.
 namespace CRPanel {
-static HWND window=nullptr;
+static HWND window=nullptr,embeddedParent=nullptr;
 static bool closing=false,docked=false,meters=false,loudness=false,shortTerm=false,meterControls=true,holdingTalk=false;
 static int expanded=0,scroll=0,contentHeight=0,dragDest=-1,dragY=0;
 static double dragNorm=0.;
@@ -44,14 +44,14 @@ static const char* destName(int d){static const char* n[]={"Main","Phones","Stud
 static void notice(const char* text){status=text;statusUntil=GetTickCount64()+3000;}
 static void changed(bool ok){if(!ok)notice("Check Control Room configuration");else status.clear();redrawNuageRacks();if(window)InvalidateRect(window,nullptr,FALSE);}
 static bool ready(){return CRSources::ready()&&CRLevels::ready();}
-static bool visible(){return window&&IsWindow(window)&&IsWindowVisible(window)&&!IsIconic(window);}
+static bool visible(){return window&&IsWindow(window)&&IsWindowVisible(window)&&!IsIconic(window)&&(!embeddedParent||!IsIconic(embeddedParent));}
 static void save(){
  if(!window)return;
  auto path=windowSettingsPath();
  auto set=[&](const char* key,int v){auto a=std::to_string(v);WritePrivateProfileStringA("ControlRoomPanel",key,a.c_str(),path.c_str());};
  set("Meter",meters);set("Loudness",loudness);set("ShortTerm",shortTerm);set("MeterControls",meterControls);set("Expanded",expanded);
  bool floating=false;
- if(!dockChild||dockChild(window,&floating)<0){
+ if(!embeddedParent&&(!dockChild||dockChild(window,&floating)<0)){
   RECT r{};if(GetWindowRect(window,&r)){set("Left",r.left);set("Top",r.top);set("Width",r.right-r.left);set("Height",r.bottom-r.top);}
  }
 }
@@ -332,7 +332,7 @@ static void close(){
  if(!window||closing)return;closing=true;auto hwnd=window;finishInput();restoreMeterMode();
  if(GetCapture()==hwnd)ReleaseCapture();save();KillTimer(hwnd,1);
  if(docked&&dockRemove)dockRemove(hwnd);docked=false;
- if(IsWindow(hwnd))DestroyWindow(hwnd);window=nullptr;hits.clear();freeBuffer();closing=false;refreshChannelViewActionFeedback();
+ if(IsWindow(hwnd))DestroyWindow(hwnd);window=nullptr;embeddedParent=nullptr;hits.clear();freeBuffer();closing=false;refreshChannelViewActionFeedback();
 }
 static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
  switch(msg){
@@ -361,12 +361,12 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
  case WM_LBUTTONUP:finishInput();if(GetCapture()==hwnd)ReleaseCapture();InvalidateRect(hwnd,nullptr,FALSE);return 0;
  case WM_CANCELMODE:case WM_CAPTURECHANGED:finishInput();return 0;
  case WM_CLOSE:close();return 0;
- case WM_DESTROY:finishInput();restoreMeterMode();KillTimer(hwnd,1);if(window==hwnd)window=nullptr;freeBuffer();return 0;
+ case WM_DESTROY:finishInput();restoreMeterMode();KillTimer(hwnd,1);if(window==hwnd){window=nullptr;embeddedParent=nullptr;}freeBuffer();return 0;
  }
  return DefWindowProcA(hwnd,msg,wp,lp);
 }
-static void show(){
- if(window){close();return;}if(!g_host)return;
+static void openWindow(HWND parent=nullptr){
+ if(window||!g_host)return;
  auto load=[](const char* s){return g_host->GetFunc(s);};
  dockAdd=(decltype(dockAdd))load("DockWindowAdd");dockAddEx=(decltype(dockAddEx))load("DockWindowAddEx");
  dockRemove=(decltype(dockRemove))load("DockWindowRemove");dockChild=(decltype(dockChild))load("DockIsChildOfDock");
@@ -376,10 +376,30 @@ static void show(){
  meters=get("Meter",0)!=0;loudness=get("Loudness",0)!=0;shortTerm=get("ShortTerm",0)!=0;meterControls=get("MeterControls",1)!=0;expanded=std::clamp(get("Expanded",-1),-1,10);scroll=0;resetPeaks();resetLufs();meterProject=nullptr;meterGuid.clear();status.clear();
  int w=std::clamp(get("Width",330),235,1600),h=std::clamp(get("Height",840),240,1800),x=get("Left",100),y=get("Top",100);
  RECT r{(LONG)x,(LONG)y,(LONG)(x+w),(LONG)(y+h)};if(!MonitorFromRect(&r,MONITOR_DEFAULTTONULL)){x=CW_USEDEFAULT;y=CW_USEDEFAULT;}
- window=CreateWindowExA(WS_EX_TOOLWINDOW,wc.lpszClassName,"ReaNuage Control Room / Main Meter",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_THICKFRAME|WS_VSCROLL,x,y,w,h,g_host->hwnd_main,nullptr,g_dll,nullptr);
- if(!window)return;
- if(dockRemove){if(dockAddEx){dockAddEx(window,"ReaNuage Control Room",ident,true);docked=true;}else if(dockAdd){dockAdd(window,"ReaNuage Control Room",-1,true);docked=true;}}
+ embeddedParent=parent;
+ window=CreateWindowExA(parent?0:WS_EX_TOOLWINDOW,wc.lpszClassName,"ReaNuage Control Room / Main Meter",
+   parent?(WS_CHILD|WS_VSCROLL):(WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_THICKFRAME|WS_VSCROLL),
+   parent?0:x,parent?0:y,parent?280:w,parent?400:h,parent?parent:g_host->hwnd_main,nullptr,g_dll,nullptr);
+ if(!window){embeddedParent=nullptr;return;}
+ if(!parent&&dockRemove){if(dockAddEx){dockAddEx(window,"ReaNuage Control Room",ident,true);docked=true;}else if(dockAdd){dockAdd(window,"ReaNuage Control Room",-1,true);docked=true;}}
  ShowWindow(window,SW_SHOW);SetTimer(window,1,16,nullptr);InvalidateRect(window,nullptr,FALSE);
+}
+// The desktop console and dockable panel share one native instance and one
+// metering/talkback lease. Moving into the console saves the floating layout.
+static void attach(HWND parent,int x,int y,int w,int h){
+ if(!parent||w<=0||h<=0)return;
+ if(window&&embeddedParent!=parent)close();
+ if(!window)openWindow(parent);
+ if(!window||embeddedParent!=parent)return;
+ RECT r{};GetWindowRect(window,&r);MapWindowPoints(nullptr,parent,reinterpret_cast<POINT*>(&r),2);
+ if(r.left!=x||r.top!=y||r.right-r.left!=w||r.bottom-r.top!=h)
+   SetWindowPos(window,nullptr,x,y,w,h,SWP_NOZORDER|SWP_NOACTIVATE);
+}
+static void detach(HWND parent){if(window&&embeddedParent==parent)close();}
+static void show(){
+ if(window&&embeddedParent){SetForegroundWindow(embeddedParent);return;}
+ if(window){close();return;}openWindow();
 }
 static bool open(){return window!=nullptr;}
 }
+
