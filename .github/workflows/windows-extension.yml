@@ -1,9 +1,9 @@
-name: Build ReaNuage Surface (Windows x64)
+name: Build ReaEVO ILP2 preview (Windows x64)
 
 on:
   workflow_dispatch:
   push:
-    branches: [main, master, plugin-edit-knobsets, standalone-channel-eq, direct2d-display-engine, control-room-dock-panel, desktop-mixer]
+    branches: [main, master, plugin-edit-knobsets, standalone-channel-eq, direct2d-display-engine, control-room-dock-panel, desktop-mixer, reaevo-ilp2-preview]
     paths:
       - 'src/**'
       - 'maps/**'
@@ -74,12 +74,12 @@ jobs:
           Copy-Item 'maps/Channel Strip.xml' 'distribution/ReaNuage/Maps/'
           New-Item -ItemType Directory -Force 'distribution/Scripts/ReaNuage' | Out-Null
           Copy-Item 'scripts/*.lua' 'distribution/Scripts/ReaNuage/'
-          Compress-Archive -Path 'distribution/*' -DestinationPath 'Reaper-Nuage-Surface-Windows-x64.zip' -Force
+          Compress-Archive -Path 'distribution/*' -DestinationPath 'ReaEVO-ILP2-Preview-Windows-x64.zip' -Force
 
       - name: Upload compiled DLL
         uses: actions/upload-artifact@v4
         with:
-          name: Reaper-Nuage-Surface-Windows-x64
-          path: Reaper-Nuage-Surface-Windows-x64.zip
+          name: ReaEVO-ILP2-Preview-Windows-x64
+          path: ReaEVO-ILP2-Preview-Windows-x64.zip
           if-no-files-found: error
           retention-days: 30
