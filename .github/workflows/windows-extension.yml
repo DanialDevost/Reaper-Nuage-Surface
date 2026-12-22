@@ -3,7 +3,7 @@ name: Build ReaNuage Surface (Windows x64)
 on:
   workflow_dispatch:
   push:
-    branches: [main, master, plugin-edit-knobsets, standalone-channel-eq, direct2d-display-engine, control-room-dock-panel]
+    branches: [main, master, plugin-edit-knobsets, standalone-channel-eq, direct2d-display-engine, control-room-dock-panel, desktop-mixer]
     paths:
       - 'src/**'
       - 'maps/**'
@@ -57,11 +57,11 @@ jobs:
           cmake --build build --config Release --parallel 4
           if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
 
-      - name: Validate channel strip XML
+      - name: Validate native unit tests
         shell: pwsh
         run: |
           ctest --test-dir build -C Release --output-on-failure
-          if ($LASTEXITCODE -ne 0) { throw 'XML smoke test failed' }
+          if ($LASTEXITCODE -ne 0) { throw 'Native smoke test failed' }
 
       - name: Package REAPER extension DLL
         shell: pwsh
