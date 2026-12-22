@@ -28,7 +28,11 @@ static std::map<RasterKey,Raster> rasters;
 static fs::path loaded,folder;
 static std::string signature;
 static ULONGLONG checked=0;
-static const char* names[]={"meter_strip_v.png","meter_strip_v_rms.png","mcp_fxlist_norm.png","mcp_fxlist_byp.png","mcp_fxlist_off.png","mcp_fxlist_empty.png","mcp_fxlist_bg.png","mcp_sendlist_norm.png","mcp_sendlist_mute.png","mcp_sendlist_empty.png","mcp_sendlist_bg.png","mcp_sendlist_meter.png"};
+static const char* names[]={"meter_strip_v.png","meter_strip_v_rms.png","mcp_fxlist_norm.png","mcp_fxlist_byp.png","mcp_fxlist_off.png","mcp_fxlist_empty.png","mcp_fxlist_bg.png","mcp_sendlist_norm.png","mcp_sendlist_mute.png","mcp_sendlist_empty.png","mcp_sendlist_bg.png","mcp_sendlist_meter.png",
+ "mcp_volthumb.png","mcp_master_volthumb.png","mcp_volbg.png","mcp_panthumb.png","mcp_panbg.png",
+ "mcp_mute_on.png","mcp_mute_off.png","mcp_solo_on.png","mcp_solo_off.png",
+ "mcp_recarm_on.png","mcp_recarm_off.png","mcp_monitor_on.png","mcp_monitor_off.png","mcp_monitor_auto.png",
+ "mcp_fx_norm.png","mcp_fx_empty.png","mcp_fx_dis.png"};
 static void clear(){rendered.clear();rasters.clear();images.clear();loaded.clear();folder.clear();signature.clear();checked=0;}
 static std::string lower(std::string s){for(char& c:s)c=(char)std::tolower((unsigned char)c);return s;}
 static fs::path utf8(const char* s){return s?fs::u8path(s):fs::path{};}
@@ -41,7 +45,7 @@ static std::string resourceDir(const Bytes& b){
  std::replace(line.begin(),line.end(),'\\','/');while(!line.empty()&&line.back()=='/')line.pop_back();return line;}return {};
 }
 static bool marker(uint32_t p){return (p&0xffffffu)==0xff00ffu||(p&0xffffffu)==0xffff00u;}
-static Image decode(const Bytes& bytes,bool markers,bool slot){
+static Image decode(const Bytes& bytes,bool markers,bool slot,bool button=false,bool thumb=false){
  Image out;if(bytes.empty()||bytes.size()>16*1024*1024)return out;
  HGLOBAL mem=GlobalAlloc(GMEM_MOVEABLE,bytes.size());if(!mem)return out;
  void* dst=GlobalLock(mem);if(!dst){GlobalFree(mem);return out;}std::memcpy(dst,bytes.data(),bytes.size());GlobalUnlock(mem);
@@ -59,10 +63,13 @@ static Image decode(const Bytes& bytes,bool markers,bool slot){
  if(framed){for(int x=1;x<w-1&&marker(src[x]);++x)++left;for(int x=w-2;x>0&&marker(src[(size_t)(h-1)*w+x]);--x)++right;
  for(int y=1;y<h-1&&marker(src[(size_t)y*w]);++y)++top;for(int y=h-2;y>0&&marker(src[(size_t)y*w+w-1]);--y)++bottom;}
  if(slot)ih=std::max(1,ih/3);
+ // MCP buttons are horizontal normal/hover/pressed strips; the volume
+ // thumb is a single image with alignment-marker padding, NOT three frames.
+ if(button&&iw>=3&&iw%3==0)iw/=3;
  // Remove transparent padding from the single normal frame, not from the entire strip.
  // Native MCP geometry already supplies the slot margins.
  int x0=0,y0=0,x1=iw,y1=ih;
- if(slot){
+ if(slot||thumb){
    int l=iw,r=-1,t=ih,b=-1;
    for(int y=0;y<ih;++y)for(int x=0;x<iw;++x){auto p=src[(size_t)(y+edge)*w+x+edge];if((p>>24)&&!marker(p)){l=std::min(l,x);r=std::max(r,x);t=std::min(t,y);b=std::max(b,y);}}
    if(r>=l&&b>=t){x0=l;y0=t;x1=r+1;y1=b+1;}
@@ -70,12 +77,18 @@ static Image decode(const Bytes& bytes,bool markers,bool slot){
  out.w=x1-x0;out.h=y1-y0;
  out.left=std::clamp(left-x0,0,std::max(0,out.w-1));out.right=std::clamp(right-(iw-x1),0,std::max(0,out.w-1-out.left));
  out.top=std::clamp(top-y0,0,std::max(0,out.h-1));out.bottom=std::clamp(bottom-(ih-y1),0,std::max(0,out.h-1-out.top));
- if(slot){if(out.w>2){out.left=std::max(1,out.left);out.right=std::max(1,out.right);}if(out.h>2){out.top=std::max(1,out.top);out.bottom=std::max(1,out.bottom);}}
+ if(slot||button){if(out.w>2){out.left=std::max(1,out.left);out.right=std::max(1,out.right);}if(out.h>2){out.top=std::max(1,out.top);out.bottom=std::max(1,out.bottom);}}
  out.pixels.resize((size_t)out.w*out.h);for(int y=0;y<out.h;++y)for(int x=0;x<out.w;++x){auto p=src[(size_t)(y+edge+y0)*w+x+edge+x0];out.pixels[(size_t)y*out.w+x]=markers&&marker(p)?0:p;}
  }}}
  stream->Release();return out;
 }
 static bool slotName(const std::string& name){return name.find("list_")!=std::string::npos&&name.find("_bg.png")==std::string::npos&&name.find("_meter.png")==std::string::npos;}
+static bool buttonName(const std::string& n){
+ return n.find("mcp_mute_")==0||n.find("mcp_solo_")==0||n.find("mcp_recarm_")==0||
+  n.find("mcp_monitor_")==0||n=="mcp_fx_norm.png"||n=="mcp_fx_empty.png"||n=="mcp_fx_dis.png";
+}
+static bool thumbName(const std::string& n){return n.find("volthumb.png")!=std::string::npos||n=="mcp_panthumb.png";}
+static Image decodeAsset(const Bytes& b,const std::string& n){return decode(b,n.find("meter_strip")!=0,slotName(n),buttonName(n),thumbName(n));}
 static bool refresh(){
  const auto now=GetTickCount64();if(checked&&now-checked<1000)return false;checked=now;
  if(!activeTheme)return false;
@@ -93,9 +106,9 @@ static bool refresh(){
  std::string member;int candidates=0;for(auto& e:a.entries){if(e.first.find('/')!=std::string::npos||lower(fs::u8path(e.first).extension().u8string())!=".reapertheme")continue;
  if(lower(fs::u8path(e.first).stem().u8string())==lower(p.stem().u8string())){member=e.first;candidates=1;break;}++candidates;member=e.first;}
  if(candidates!=1)member.clear();
- auto dir=resourceDir(a.get(member,2*1024*1024));if(!dir.empty())for(auto name:names){auto b=a.get(dir+"/"+name);auto im=decode(b,std::string(name).find("meter_strip")!=0,slotName(name));if(im.w)images.emplace(name,std::move(im));}
+ auto dir=resourceDir(a.get(member,2*1024*1024));if(!dir.empty())for(auto name:names){auto b=a.get(dir+"/"+name);auto im=decodeAsset(b,name);if(im.w)images.emplace(name,std::move(im));}
  }}
- else {auto dir=resourceDir(read(p,2*1024*1024));if(!dir.empty()){folder=p.parent_path()/fs::u8path(dir);for(auto name:names){auto f=folder/name;auto im=decode(read(f,16*1024*1024),std::string(name).find("meter_strip")!=0,slotName(name));if(im.w)images.emplace(name,std::move(im));sig+=":"+stamp(f);}}}
+ else {auto dir=resourceDir(read(p,2*1024*1024));if(!dir.empty()){folder=p.parent_path()/fs::u8path(dir);for(auto name:names){auto f=folder/name;auto im=decodeAsset(read(f,16*1024*1024),name);if(im.w)images.emplace(name,std::move(im));sig+=":"+stamp(f);}}}
  signature=std::move(sig);return true;
  }catch(...){images.clear();rendered.clear();rasters.clear();return true;}
 }
@@ -152,3 +165,4 @@ static bool meterPixel(int x,int y,int w,int h,bool lit,uint32_t fallback,uint32
  result=blend(16)|blend(8)|blend(0);return true;
 }
 }
+
