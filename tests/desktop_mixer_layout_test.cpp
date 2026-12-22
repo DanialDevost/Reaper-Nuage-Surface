@@ -1,3 +1,6 @@
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include "../src/desktop_mixer_layout.h"
 #include <cassert>
 int main(){
