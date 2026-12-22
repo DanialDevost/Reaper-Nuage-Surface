@@ -19,7 +19,13 @@ static constexpr int consoleRackCount=RackCount+1,consoleDirect=RackVCA;
 static constexpr unsigned allRacks=(1u<<consoleRackCount)-1u;
 static const char* consoleRackNames[consoleRackCount]={"Routing","Pre","Inserts","EQ","Strip","Sends","Cues","Direct","VCA"};
 static int nativeRack(int group){return group==consoleDirect?RackRouting:group==consoleRackCount-1?RackVCA:group;}
-static int consoleRows(int group){return group==RackRouting?2:group==consoleDirect?7:rackSlots(nativeRack(group));}
+static int consoleRows(int group){
+ if(group==RackRouting)return 2;if(group==consoleDirect)return 7;
+ if(group==RackEQ)return 4*4;if(group==RackStrip)return 6*3;
+ if(group==RackSends)return rackSlots(RackSends)*2;
+ if(group==RackCues)return rackSlots(RackCues)*3;
+ return rackSlots(nativeRack(group));
+}
 static int firstSlot(int group){return group==consoleDirect?2:0;}
 static unsigned expandedRacks=0,visibleRacks=allRacks;
 static std::vector<DesktopMixerLayout::RackSection> sections;
@@ -37,12 +43,12 @@ struct Channel {MediaTrack* tr;std::string guid;int number;};
 static std::vector<Channel> channels,allChannels;
 struct Peer {Channel channel;double start;int flags;};
 enum Op {NoOp,Select,Volume,Pan,PanRight,Surround,Mode,Mute,Solo,Arm,Monitor,FXChain,
- RackMenu,RackToggle,RackEdit,RackPower,WidthMinus,WidthPlus,ToggleQ,LayoutMenu,Splitter,Overview,VisibilityToggle,VisibilitySelect,ShowAll,EQEditor};
-struct Hit {RECT rect;Op op;int channel,slot,rack=-1;int sourceX=0,sourceW=0;};
+ RackMenu,RackToggle,RackEdit,RackPower,WidthMinus,WidthPlus,ToggleQ,LayoutMenu,Splitter,Overview,VisibilityToggle,VisibilitySelect,ShowAll,EQEditor,RackParam,RackPrePost,RackType};
+struct Hit {RECT rect;Op op;int channel,slot,rack=-1;int sourceX=0,sourceW=0,field=0;};
 static std::vector<Hit> hits;
 static Layout layout{};
 static std::vector<Peer> dragPeers;
-static enum Drag {NotDragging,FaderDrag,SplitDrag,OverviewDrag} drag=NotDragging;
+static enum Drag {NotDragging,FaderDrag,SplitDrag,OverviewDrag,ParamDrag} drag=NotDragging;
 static int dragOffset=0,dragStartY=0,dragStartRack=0;
 static double dragBase=1.,dragValue=1.;
 static bool dragAbsolute=false,dragLinked=false,dragMoved=false;
@@ -50,7 +56,17 @@ static Channel dragChannel{};
 static ReaProject* dragProject=nullptr;
 static COLORREF base,ink,edge,face,accent,metal,soft,scaleInk;
 static constexpr COLORREF dark=RGB(18,22,26),active=RGB(60,145,144);
-static constexpr int capH=24;
+static constexpr int capH=30;
+static ThemeArt::Raster capArt;
+static int capArtW=0;
+struct RackGR {Channel channel;int role,x,y,w;};
+static std::vector<RackGR> liveGR;
+struct ParamTarget {int fx=-1,param=-1,logical=-1;bool send=false,pan=false;const StripXML::Parameter* profile=nullptr;};
+static Hit paramHit{};
+static GUID paramGuid{};
+static std::string paramDest;
+static int paramStartX=0,paramStartY=0,paramId=-1;
+static double paramStart=0.;
 
 static bool valid(const Channel& c,ReaProject* p){
  return p&&p==wheelProject()&&c.tr&&!c.guid.empty()&&apiValidatePtr2&&
@@ -63,7 +79,10 @@ static void refreshLayout(){
  int sizes[consoleRackCount]{};for(int i=0;i<consoleRackCount;++i)sizes[i]=consoleRows(i);
  sections=DesktopMixerLayout::rackSections(sizes,consoleRackCount,visibleRacks,expandedRacks);
  rackContent=sections.empty()?0:sections.back().bottom();
- layout=DesktopMixerLayout::make(r.right,r.bottom,columnWidth,rackHeight,scroll,(int)channels.size(),zones);
+ // Reserve the preferred maximum rack height, but give unused rack space
+ // back to the faders when sections collapse.
+ layout=DesktopMixerLayout::make(r.right,r.bottom,columnWidth,
+   DesktopMixerLayout::rackViewport(rackHeight,rackContent),scroll,(int)channels.size(),zones);
  rackScroll=std::clamp(rackScroll,0,std::max(0,rackContent-layout.rackHeight));
  selectorScroll=std::clamp(selectorScroll,0,std::max(0,(int)allChannels.size()-std::max(1,(layout.height-DesktopMixerLayout::toolbar-36)/22)));
  scroll=layout.scroll;
@@ -131,11 +150,11 @@ static void endDrag(){
  drag=NotDragging;dragChannel={};dragProject=nullptr;dragPeers.clear();dragMoved=false;
  if(window&&GetCapture()==window)ReleaseCapture();
 }
-static void hit(Op op,int idx,int slot,int x,int y,int w,int h,int rack=-1){
+static void hit(Op op,int idx,int slot,int x,int y,int w,int h,int rack=-1,int field=0){
  bool center=idx>=0&&op!=VisibilityToggle&&op!=VisibilitySelect;
  RECT rc{(LONG)std::max(center?layout.centerX:0,x),(LONG)std::max(0,y),
    (LONG)std::min(center?layout.right():layout.width,x+w),(LONG)std::min(layout.height,y+h)};
- if(rc.right>rc.left&&rc.bottom>rc.top)hits.push_back({rc,op,idx,slot,rack,x,w});
+ if(rc.right>rc.left&&rc.bottom>rc.top)hits.push_back({rc,op,idx,slot,rack,x,w,field});
 }
 static Hit hitAt(int x,int y){
  POINT pt{(LONG)x,(LONG)y};for(auto it=hits.rbegin();it!=hits.rend();++it)if(PtInRect(&it->rect,pt))return *it;
@@ -178,15 +197,38 @@ static void led(int x,int y,COLORREF tint,bool on){
  renderer.addEllipse(float(x),float(y),2.6f,on?tint:shade(face,-20));
  if(on)renderer.addEllipse(float(x)-.7f,float(y)-.7f,.8f,shade(tint,42));
 }
+static bool art(const char* name,int x,int y,int w,int h,COLORREF tint=CLR_INVALID,int clipL=-1000000000,int clipR=-1000000000){
+ if(!name||w<1||h<1)return false;
+ const int l=clipL==-1000000000?x:std::max(x,clipL),r=clipR==-1000000000?x+w:std::min(x+w,clipR);
+ if(r<=l)return false;
+ auto pixels=ThemeArt::raster(name,w,h,tint);
+ return pixels&&renderer.addBitmap(pixels,x,y,w,h,NuageGPU::bounds(l,y,r-l,h));
+}
+static const char* buttonArt(Op op,bool on){
+ switch(op){
+  case Mute:return on?"mcp_mute_on.png":"mcp_mute_off.png";
+  case Solo:return on?"mcp_solo_on.png":"mcp_solo_off.png";
+  case Arm:return on?"mcp_recarm_on.png":"mcp_recarm_off.png";
+  case Monitor:return on?"mcp_monitor_on.png":"mcp_monitor_off.png";
+  case FXChain:return on?"mcp_fx_norm.png":"mcp_fx_empty.png";
+  default:return nullptr;
+ }
+}
 static void button(const std::string& text,Op op,int idx,int slot,int x,int y,int w,int h,bool on=false,COLORREF lit=active){
  if(w<2||h<2)return;
  const bool toolbarButton=op==RackMenu||op==ToggleQ||op==LayoutMenu||op==WidthMinus||op==WidthPlus;
  const COLORREF unlit=toolbarButton?metal:face;
  const COLORREF color=on?mixColor(unlit,lit,.64):unlit;
- metalFace(x,y,w,h,color);
- if(on&&w>9)box(x+3,y+h-4,w-6,2,shade(lit,24));
- const COLORREF textInk=contrastInk(color);
- label(text,x+3,y+1,w-6,h-3,11,textInk,true,0);
+ const char* asset=buttonArt(op,on);
+ // Theme buttons contain their native glyphs; don't paint a second label.
+ if(asset){
+   box(x,y,w,h,base);
+   if(!art(asset,x,y,w,h)){metalFace(x,y,w,h,color);label(text,x+3,y+1,w-6,h-3,11,contrastInk(color),true);}
+ }else{
+   metalFace(x,y,w,h,color);
+   if(on&&w>9)box(x+3,y+h-4,w-6,2,shade(lit,24));
+   label(text,x+3,y+1,w-6,h-3,11,contrastInk(color),true);
+ }
  if(op!=NoOp)hit(op,idx,slot,x,y,w,h);
 }
 static std::string fxName(MediaTrack* t,int fx){return fx>=0?insertName(t,fx):"Not installed";}
@@ -203,30 +245,56 @@ static COLORREF rackAccent(int rack,int slot){
   default:return accent;
  }
 }
-static void rackRow(int i,int rack,int slot,int x,int y,int w,const std::string& title,const std::string& value,bool enabled,bool canPower){
+static void rackRow(int i,int rack,int slot,int x,int y,int w,const std::string& title,const std::string& value,bool enabled,bool canPower,bool prepost=false,bool pre=false){
  const bool empty=value=="No Bus"||value=="Add FX"||value=="Not installed"||value=="--";
- const COLORREF tint=rackAccent(rack,slot);
- const COLORREF color=enabled?mixColor(face,tint,.25):empty?mixColor(base,dark,.17):mixColor(face,base,.35);
- // A shallow recessed slot with a stronger metallic face for occupied rows.
- inset(x,y,w,rowH-2,color);
- if(!empty)gradient(x+1,y+1,w-2,rowH-4,shade(color,12),shade(color,-8),4);
- box(x+2,y+rowH-4,w-4,1,shade(color,-17));
- int left=canPower?23:11;
+ const bool send=rack==RackSends||rack==RackCues;
+ const COLORREF tint=send?rackSendColor(rack==RackCues,pre):rackAccent(rack,slot);
+ const COLORREF color=enabled?mixColor(face,tint,.35):empty?mixColor(base,dark,.17):mixColor(face,base,.35);
+ const char* asset=send?(empty?"mcp_sendlist_empty.png":enabled?"mcp_sendlist_norm.png":"mcp_sendlist_mute.png"):
+   (empty?"mcp_fxlist_empty.png":enabled?"mcp_fxlist_norm.png":"mcp_fxlist_byp.png");
+ // Native theme slot faces with active, bypassed and unassigned variants.
+ inset(x,y,w,rowH-2,empty?shade(base,-14):color);
+ bool themed=art(asset,x+1,y+1,w-2,rowH-4,rack==RackInserts||empty?CLR_INVALID:color);
+ if(!themed&&!empty)gradient(x+1,y+1,w-2,rowH-4,shade(color,12),shade(color,-8),4);
+ const int left=canPower?22:7,right=prepost?23:4;
  if(canPower){
-   metalFace(x+2,y+3,18,rowH-8,mixColor(base,face,.28),false);
-   led(x+11,y+(rowH-2)/2,mixColor(tint,accent,.42),enabled);
-   hit(RackPower,i,slot,x+2,y+2,18,rowH-6,rack);
- }else{
-   box(x+4,y+5,2,rowH-12,enabled?shade(tint,22):shade(color,-11));
+   led(x+10,y+(rowH-2)/2,mixColor(tint,accent,.42),enabled);
+   hit(RackPower,i,slot,x+1,y+1,19,rowH-4,rack);
  }
- label(title,x+left,y+1,w-left-4,11,9,empty?soft:shade(ink,-46),false,1);
- label(value,x+left,y+11,w-left-4,12,11,empty?soft:ink,!empty,1);
- hit(RackEdit,i,slot,x+left,y,w-left,rowH-2,rack);
+ if(prepost){
+   metalFace(x+w-22,y+3,19,rowH-8,pre?mixColor(face,tint,.5):face);
+   label(pre?"Pre":"Post",x+w-22,y+3,19,rowH-8,8,ink,true);
+   hit(RackPrePost,i,slot,x+w-23,y+1,23,rowH-4,rack);
+ }
+ const COLORREF fg=rack==RackInserts&&themed&&!empty?themeColor(enabled?"mcp_fx_normal":"mcp_fx_bypassed",ink):empty?soft:contrastInk(color);
+ label(title,x+left,y+1,w-left-right,11,9,empty?soft:mixColor(fg,color,.22),false,1);
+ label(value,x+left,y+11,w-left-right,12,11,fg,!empty,1);
+ hit(RackEdit,i,slot,x+left,y,w-left-right,rowH-2,rack);
+}
+static void paramRow(int i,int rack,int slot,int field,int x,int y,int w,const Param& p,bool on,COLORREF tint,bool bipolar=false,bool enabled=true){
+ const int hh=rowH-2,inner=w-4;
+ const COLORREF recess=shade(base,-19);
+ inset(x,y,w,hh,recess);
+ const bool send=rack==RackSends||rack==RackCues;
+ const char* empty=send?"mcp_sendlist_empty.png":"mcp_fxlist_empty.png";
+ const char* fill=send?"mcp_sendlist_norm.png":"mcp_fxlist_norm.png";
+ art(empty,x+1,y+1,w-2,hh-2);
+ if(p.value!="--"&&enabled){
+   const int from=bipolar?inner/2:0,to=(int)std::lround(clamp01(p.norm)*inner);
+   const int l=x+2+std::min(from,to),r=x+2+std::max(from,to);
+   const COLORREF c=mixColor(recess,tint,on?.78:.28);
+   if(r>l&&!art(fill,x+2,y+2,inner,hh-4,c,l,r))box(l,y+2,r-l,hh-4,c);
+   if(bipolar)box(x+2+from,y+2,1,hh-4,shade(soft,-15));
+ }
+ label(p.title,x+5,y+1,w-10,11,9,enabled?ink:soft,false,1);
+ label(p.value,x+5,y+11,w-10,12,11,enabled?ink:soft,true,2);
+ if(enabled&&p.value!="--")hit(RackParam,i,slot,x,y,w,hh,rack,field);
 }
 static void drawRack(const Channel& c,int i,int x,int w){
  if(layout.rackHeight<=0)return;
  auto* t=c.tr;
  const int top=layout.rackY,bottom=layout.rackBottom();
+ const auto order=(expandedRacks&(1u<<RackStrip))?stripOrder(t):std::array<int,6>{{0,1,5,2,3,4}};
  for(const auto& section:sections){
   const int group=section.rack,rack=nativeRack(group);
   const int hy=top+section.y-rackScroll;
@@ -239,39 +307,76 @@ static void drawRack(const Channel& c,int i,int x,int w){
     hit(RackToggle,i,group,x+3,hy+2,w-6,section.headerH-3,group);
   }
   for(int row=0;row<section.rows;++row){
-   int slot=firstSlot(group)+row;int y=hy+section.headerH+row*rowH;
+   int y=hy+section.headerH+row*rowH;
    if(y<top||y+rowH>bottom)continue;
+   int slot=firstSlot(group)+row;
+   const int sx=x+4,sw=w-8;
+   if(rack==RackEQ){
+     const int band=row/4,field=row%4,fx=channelEQFX(t);
+     const bool on=nuageEQBandOn(t,fx,band)&&nuageEQGlobalOn(t,fx);
+     if(field==0){
+       auto type=inlinePanParam(t,fx,nuageEQParam(t,fx,band,"Type"),"Type");
+       rackRow(i,rack,band,sx,y,sw,nuageEQShort[band],fx<0?"Not installed":type.value=="--"?"Bell":type.value,on,fx>=0);
+       if(fx>=0&&nuageEQParam(t,fx,band,"Type")>=0)hit(RackType,i,band,sx+22,y,sw-26,rowH-2,rack);
+     }else{
+       Param v=field==3?inlinePanParam(t,fx,nuageEQParam(t,fx,band,"Q"),"Q"):nuageEQRead(t,fx,band,field==2);
+       v.title=field==1?"Gain":field==2?"Frequency":"Q";
+       paramRow(i,rack,band,field-1,sx,y,sw,v,on,rackTint(TintEQ),field==1);
+     }
+     continue;
+   }
+   if(rack==RackPre){
+     const int fx=channelPreFX(t),owner=preControlFX(t,fx,slot);
+     Param v=preRead(t,fx,slot);bool on=preActive(t,fx,slot);
+     if(slot==5){
+       v={"Polarity",apiGetVal(t,"B_PHASE")>.5?"Inverted":"Normal",apiGetVal(t,"B_PHASE")>.5?1.:0.};
+       rackRow(i,rack,slot,sx,y,sw,v.title,v.value,v.norm>.5,true);
+     }else if(slot<2){
+       rackRow(i,rack,slot,sx,y,sw,v.title,v.value,on,preParam(t,owner,preSpecs[slot].press)>=0);
+       if(preParam(t,owner,preSpecs[slot].name)>=0)hit(RackParam,i,slot,sx+22,y,sw-26,rowH-2,rack);
+     }else paramRow(i,rack,slot,0,sx,y,sw,v,on,rackPreColor(slot),slot==4,preParam(t,owner,preSpecs[slot].name)>=0);
+     continue;
+   }
+   if(rack==RackStrip){
+     const int role=order[row/3],field=row%3;
+     if(role==5){
+       const int fx=channelEQFX(t);const bool on=nuageEQGlobalOn(t,fx);
+       if(field==0)rackRow(i,rack,role,sx,y,sw,"Equalizer",fxName(t,fx),on,fx>=0&&!surfaceReaEQ(t,fx));
+       else if(field==1){inset(sx,y,sw,rowH-2,shade(base,-14));label("Open EQ editor",sx+3,y,sw-6,rowH-2,10,soft);hit(RackEdit,i,role,sx,y,sw,rowH-2,rack);}
+       continue;
+     }
+     const int fx=stripModuleFX(t,role);const bool on=stripOn(t,fx,role);
+     if(field==0){
+       rackRow(i,rack,role,sx,y,sw,stripSpecs[role].title,fx>=0?stripTitle(t,role):"Not installed",on,fx>=0);
+       if(fx>=0&&stripSpecs[role].meter){box(sx+3,y+rowH-5,sw-6,2,shade(dark,4));liveGR.push_back({c,role,sx+3,y+rowH-5,sw-6});}
+     }else{
+       Param v=stripRead(t,fx,role,field==2);
+       paramRow(i,rack,role,field-1,sx,y,sw,v,on,rackStripColor(role),false,fx>=0);
+     }
+     continue;
+   }
+   if(rack==RackSends||rack==RackCues){
+     const int per=rack==RackCues?3:2;slot=row/per;
+     const int field=row%per,logical=logicalRouteSlot(rack,slot),send=nuageRouteSend(t,logical);
+     const bool exists=auxSendValid(t,send),on=exists&&auxValue(t,send,"B_MUTE",0)<.5,pre=exists&&auxValue(t,send,"I_SENDMODE",0)!=0;
+     if(field==0)rackRow(i,rack,slot,sx,y,sw,(rack==RackSends?"Send ":"Cue ")+std::to_string(slot+1),
+       nuageOutputRoute(t,logical),on,exists,exists,pre);
+     else{auto v=sendRead(t,logical,field==2);v.title=field==2?"Pan":"Level";paramRow(i,rack,slot,field-1,sx,y,sw,v,on,rackSendColor(rack==RackCues,pre),field==2,exists);}
+     continue;
+   }
    std::string a,b;bool enabled=false,power=false;
    if(rack==RackInserts){
      const int fx=insertFX(t,slot);a="Insert "+std::to_string(slot+1);b=fx>=0?fxName(t,fx):"Add FX";
      enabled=fx>=0&&apiFXGetEnabled&&apiFXGetEnabled(t,fx);power=fx>=0;
-   }else if(rack==RackRouting||rack==RackSends||rack==RackCues){
-     if(rack==RackRouting&&slot==0){a="Input";b=nuageInputRoute(t);}
-     else {
-       int logical=logicalRouteSlot(rack,slot),send=nuageRouteSend(t,logical);
-       a=(rack==RackRouting?"Output ":rack==RackSends?"Send ":"Cue ")+std::to_string(rack==RackRouting?slot:slot+1);
-       b=nuageOutputRoute(t,logical);power=auxSendValid(t,send);
-       enabled=power&&auxValue(t,send,"B_MUTE",0)<.5;
-       if(power&&rack!=RackRouting)a+="  "+auxLevelText(t,send);
-     }
-   }else if(rack==RackPre){
-     int fx=channelPreFX(t);Param p=preRead(t,fx,slot);a=p.title;b=p.value;enabled=preActive(t,fx,slot);
-   }else if(rack==RackEQ){
-     int fx=channelEQFX(t);a=nuageEQShort[slot];b=nuageEQRead(t,fx,slot,false).value+" / "+nuageEQRead(t,fx,slot,true).value;
-     enabled=nuageEQBandOn(t,fx,slot);power=fx>=0;
-   }else if(rack==RackStrip){
-     if(slot==2){int fx=channelEQFX(t);a="Equalizer";b=fxName(t,fx);enabled=fx>=0;power=false;}
-     else{
-       // rack slot EQ is separate from the five native dynamics roles.
-       int role=slot<2?slot:slot-1,fx=stripModuleFX(t,role);
-       a=stripSpecs[role].title;b=fx>=0?fxName(t,fx):"Not installed";
-       enabled=fx>=0&&stripOn(t,fx,role);power=fx>=0;
-     }
+   }else if(rack==RackRouting){
+     if(slot==0){a="Input";b=nuageInputRoute(t);enabled=b!="No Bus";}
+     else{int logical=logicalRouteSlot(rack,slot),send=nuageRouteSend(t,logical);a="Output "+std::to_string(slot);
+       b=nuageOutputRoute(t,logical);power=auxSendValid(t,send);enabled=power&&auxValue(t,send,"B_MUTE",0)<.5;}
    }else if(rack==RackVCA){
-     int group=vcaGroup(t);a=slot==0?"VCA group":vcaLabels[slot-1];b=slot==0?vcaGroupName(group):group? (vcaOn(t,slot-1,group)?"On":"Off"):"--";
-     enabled=slot==0?group>0:vcaOn(t,slot-1,group);power=slot>0&&group>0;
+     int vg=vcaGroup(t);a=slot==0?"VCA group":vcaLabels[slot-1];b=slot==0?vcaGroupName(vg):vg?(vcaOn(t,slot-1,vg)?"On":"Off"):"--";
+     enabled=slot==0?vg>0:vcaOn(t,slot-1,vg);power=slot>0&&vg>0;
    }
-   rackRow(i,rack,slot,x+4,y,w-8,a,b,enabled,power);
+   rackRow(i,rack,slot,sx,y,sw,a,b,enabled,power);
   }
  }
 }
@@ -328,7 +433,8 @@ static void drawSelector(){
  renderer.addRound(1,y,w-2,layout.height-y-1,4.f,shade(base,22));
 }
 static void refreshScene(){
- renderer.clearCurves();hits.clear();refreshLayout();
+ renderer.clearCurves();hits.clear();liveGR.clear();refreshLayout();
+ capArtW=DesktopMixerLayout::strip(layout.channelWidth,2).capW;capArt=ThemeArt::raster("mcp_volthumb.png",capArtW,capH);
  base=themeColor("col_mixerbg",RGB(40,47,54));
  // Keep the slate-metal identity but derive it from the user's active theme.
  ink=contrastInk(base);
@@ -457,6 +563,7 @@ static void refreshScene(){
    const int rail=x+g.rail,span=rb-rt;
    inset(rail-3,rt-2,7,span+5,shade(dark,-3));
    box(rail,rt,1,span+1,shade(base,-8));
+   art("mcp_volbg.png",rail-4,rt-2,9,span+5);
    const int zero=DesktopMixerLayout::toRail(norm(1.),rt,rb);
    box(rail+4,zero,g.wellX-g.rail-6,1,shade(scaleInk,12));
    int lastLabel=rt-16;
@@ -494,7 +601,7 @@ static void refreshScene(){
    const int cell=(w-12)/3;
    button("R",Arm,i,0,x+4,h-51,cell,22,apiGetVal(t,"I_RECARM")>.5,RGB(196,69,64));
    button("Mon",Monitor,i,0,x+6+cell,h-51,cell,22,apiGetVal(t,"I_RECMON")>.5,RGB(73,147,190));
-   button("FX",FXChain,i,0,x+8+2*cell,h-51,cell,22);
+   button("FX",FXChain,i,0,x+8+2*cell,h-51,cell,22,apiFXCount&&apiFXCount(t)>0);
    const int nativeColor=apiGetTrackColor?apiGetTrackColor(t):0;
    const bool custom=(nativeColor&0x1000000)!=0;
    const COLORREF trackColor=custom?COLORREF(nativeColor&0xFFFFFF):mixColor(base,ink,.26);
@@ -507,6 +614,21 @@ static void refreshScene(){
    label(std::to_string(c.number),x+5,h-22,numW,17,10,contrastInk(nameFill),true);
    label(trackName(t,c.number-1),x+numW+9,h-22,w-numW-14,17,11,contrastInk(nameFill),true,1);
    hit(Select,i,0,x+3,h-27,w-6,24);
+ }
+ // Continue the rack bands through unoccupied columns so sections read
+ // as whole-console rows, without inventing tracks or hit targets.
+ const int start=std::max(cx,layout.x((int)channels.size()));
+ if(start<layout.right()){
+   for(const auto& section:sections){
+     const int y=layout.rackY+section.y-rackScroll;
+     if(y<layout.rackY||y+section.headerH>layout.rackBottom())continue;
+     gradient(start+3,y+2,layout.right()-start-6,section.headerH-3,shade(metal,-24),shade(base,3),4);
+   }
+   for(int xx=start;xx<layout.right();xx+=layout.channelWidth){
+     if(layout.bridgeH)box(xx,layout.bridgeY+2,1,layout.bridgeH-4,shade(base,2));
+     if(layout.eqH)box(xx,layout.eqY+2,1,layout.eqH-4,shade(base,2));
+     if(layout.rackHeight)box(xx,layout.rackY+2,1,layout.rackHeight-4,shade(base,-6));
+   }
  }
  if(channels.empty())label("No visible mixer tracks",cx+12,layout.faderTop()+24,cw-24,30,14,ink);
  // Mask the partially scrolled edge strips before drawing the fixed panels.
@@ -546,14 +668,16 @@ static void drawLive(NuageGPU::Renderer& out){
    // Tactile silver cap, with a dark center index and a short bevel. These
    // are simple live rectangles; the rest of the fader chassis is cached.
    const int capX=x+g.rail-g.capW/2,capY=y-capH/2;
+   if(!capArt||!out.liveBitmap(capArt,capX,capY,g.capW,capH)){
    out.fill(capX+1,capY+2,g.capW,capH,shade(dark,-6));
    out.fill(capX,capY,g.capW,capH,RGB(57,68,78));
    out.fill(capX+1,capY+1,g.capW-2,4,RGB(198,208,214));
-   out.fill(capX+1,capY+5,g.capW-2,6,RGB(145,160,170));
-   out.fill(capX+1,capY+11,g.capW-2,2,RGB(61,75,85));
-   out.fill(capX+1,capY+13,g.capW-2,3,RGB(174,189,198));
-   out.fill(capX+1,capY+16,g.capW-2,capH-18,RGB(109,126,137));
+   out.fill(capX+1,capY+5,g.capW-2,capH/2-6,RGB(145,160,170));
+   out.fill(capX+1,capY+capH/2-1,g.capW-2,2,RGB(61,75,85));
+   out.fill(capX+1,capY+capH/2+1,g.capW-2,3,RGB(174,189,198));
+   out.fill(capX+1,capY+capH/2+4,g.capW-2,capH/2-6,RGB(109,126,137));
    out.fill(capX+2,capY+2,1,capH-5,RGB(224,231,234));
+   }
    liveText(out,dbLabel(vol),x+6,layout.height-72,std::max(30,(w-12)/2)-2,18,11,ink);
    const auto& sample=meterSample(t,count,now);
    for(int k=0;k<count;++k){
@@ -575,6 +699,13 @@ static void drawLive(NuageGPU::Renderer& out){
      }
      out.unclip();
    }
+ }
+ for(const auto& gr:liveGR)if(valid(gr.channel,project)){
+   const int l=std::max(layout.centerX,gr.x),r=std::min(layout.right(),gr.x+gr.w);
+   if(r<=l||gr.y<layout.rackY||gr.y+2>layout.rackBottom())continue;
+   const double db=meterGR(gr.channel.tr,gr.role);
+   if(db>0){const int size=(int)std::lround(std::clamp(db/24.,0.,1.)*gr.w);
+     out.clip(l,gr.y,r-l,2);out.fill(gr.x+gr.w-size,gr.y,size,2,RGB(225,155,72));out.unclip();}
  }
 }
 static bool paint(){
@@ -629,6 +760,136 @@ static void inputMenu(Channel c){
    if(apiUndoBegin&&apiUndoEnd)apiUndoEnd(p,"ReaNuage desktop input",-1);
  }
 }
+// Resolve every edit through the shared native routing / EQ / strip bindings.
+static ParamTarget resolveParam(MediaTrack* t,const Hit& h){
+ ParamTarget q;
+ if(h.rack==RackPre&&h.slot>=0&&h.slot<5){
+   q.fx=preControlFX(t,channelPreFX(t),h.slot);q.param=preParam(t,q.fx,preSpecs[h.slot].name);
+ }else if(h.rack==RackEQ&&h.slot>=0&&h.slot<4&&h.field>=0&&h.field<3){
+   q.fx=channelEQFX(t);q.param=nuageEQParam(t,q.fx,h.slot,h.field==0?"Gain":h.field==1?"Frequency":"Q");
+   if(h.field==0&&surfaceReaEQ(t,q.fx)&&(reaActualType(t,q.fx,h.slot)==0||reaActualType(t,q.fx,h.slot)==5))q.param=-1;
+ }else if(h.rack==RackStrip&&h.slot>=0&&h.slot<5&&h.field>=0&&h.field<2){
+   q.fx=stripModuleFX(t,h.slot);q.param=stripInlineParam(t,q.fx,h.slot,h.field!=0);
+   q.profile=stripInlineProfile(t,h.slot,h.field!=0);
+ }else if(h.rack==RackSends||h.rack==RackCues){
+   q.send=true;q.pan=h.field!=0;q.logical=logicalRouteSlot(h.rack,h.slot);
+   q.param=nuageRouteSend(t,q.logical);
+   if(!auxSendValid(t,q.param))q.param=-1;
+ }
+ return q;
+}
+static bool paramValid(const ParamTarget& q){return q.param>=0&&(q.send||q.fx>=0)&&apiFXNormalized;}
+static double paramValue(MediaTrack* t,const ParamTarget& q){
+ if(q.send)return sendRead(t,q.logical,q.pan).norm;
+ const double raw=clamp01(apiFXNormalized(t,q.fx,q.param));
+ return q.profile?StripXML::displayPosition(raw,q.profile):raw;
+}
+static void writeParam(MediaTrack* t,const ParamTarget& q,double value,bool absolute=false){
+ if(!paramValid(q))return;value=clamp01(value);
+ if(q.send){sendSetNormalized(t,q.logical,q.pan,value);return;}
+ const double native=q.profile?StripXML::nativePosition(value,q.profile):value;
+ if(qFXWrite(t,q.fx,q.param,native,absolute,q.profile))qFXGestureTouch(t,q.fx,q.param);
+}
+static void stepParam(MediaTrack* t,const Hit& h,int delta){
+ const auto q=resolveParam(t,h);if(!paramValid(q)||!delta)return;
+ const double before=paramValue(t,q);
+ if(q.profile&&!q.send){
+   const double raw=apiFXNormalized(t,q.fx,q.param);const auto value=stripStep(raw,delta,q.profile);
+   if(qFXWrite(t,q.fx,q.param,value,false,q.profile,delta,false))qFXGestureTouch(t,q.fx,q.param);
+ }else if(h.rack==RackPre&&(h.slot==2||h.slot==3))writeParam(t,q,std::clamp((int)std::lround(before*4)+delta,0,4)/4.);
+ else{
+   const double step=q.send?(q.pan?.02:.5/102.):h.rack==RackPre&&h.slot==4?.5/48.:
+      h.rack==RackEQ&&h.field==0?.5/48.:.01;
+   writeParam(t,q,before+delta*step);
+ }
+ redrawNuageRacks();
+}
+static void startParam(Channel c,const Hit& h,int x,int y,bool dbl){
+ if(!valid(c,project))return;
+ const auto q=resolveParam(c.tr,h);if(!paramValid(q))return;
+ if(dbl){
+   if(q.send)writeParam(c.tr,q,q.pan?.5:90./102.,true);
+   else if((h.rack==RackPre&&h.slot==4)||(h.rack==RackEQ&&h.field==0))writeParam(c.tr,q,.5,true);
+   else if(q.fx>=0&&apiFXShow)apiFXShow(c.tr,q.fx,3);
+   return;
+ }
+ if(h.rack==RackPre&&(h.slot==2||h.slot==3)){
+   const int next=((int)std::lround(paramValue(c.tr,q)*4)+1)%5;writeParam(c.tr,q,next/4.,true);return;
+ }
+ if(!q.send&&q.profile&&q.profile->kind=="toggle"){writeParam(c.tr,q,paramValue(c.tr,q)>.5?0.:1.,true);return;}
+ if(q.send){
+   auto* dest=nuageSendDest(c.tr,q.param);paramDest=focusGuid(dest);if(paramDest.empty())return;
+ }else{
+   const GUID* id=apiFXGUID?apiFXGUID(c.tr,q.fx):nullptr;if(!id)return;paramGuid=*id;
+ }
+ paramId=q.param;paramHit=h;paramStart=paramValue(c.tr,q);paramStartX=x;paramStartY=y;
+ dragChannel=c;dragProject=project;drag=ParamDrag;SetCapture(window);
+}
+static bool moveParam(int x,int y){
+ if(!valid(dragChannel,dragProject))return false;
+ auto* t=dragChannel.tr;const auto q=resolveParam(t,paramHit);
+ if(!paramValid(q)||q.param!=paramId)return false;
+ if(q.send){if(focusGuid(nuageSendDest(t,q.param))!=paramDest)return false;}
+ else{const GUID* id=apiFXGUID?apiFXGUID(t,q.fx):nullptr;if(!id||std::memcmp(id,&paramGuid,sizeof(GUID)))return false;}
+ // Horizontal and vertical drags are both relative to the starting
+ // value; fine adjustment is available with Alt, rack scrolling with Shift.
+ const double delta=double((x-paramStartX)-(y-paramStartY))/((GetKeyState(VK_MENU)&0x8000)?750.:150.);
+ if(delta!=0.||std::abs(paramValue(t,q)-paramStart)>1e-7)writeParam(t,q,paramStart+delta);
+ redrawNuageRacks();invalidate();return true;
+}
+static void cycleEQType(MediaTrack* t,int band){
+ const int fx=channelEQFX(t),p=nuageEQParam(t,fx,band,"Type");
+ if(p<0||!apiFXNormalized)return;
+ qFXWrite(t,fx,p,((int)std::lround(clamp01(apiFXNormalized(t,fx,p))*2)+1)%3/2.,true);
+}
+static void insertPopup(Channel c,int slot,bool /*context*/){
+ if(!valid(c,project))return;
+ auto* t=c.tr;const int fx=insertFX(t,slot);const bool exists=fx>=0;
+ GUID original{};bool hasId=false;
+ if(exists){const GUID* g=apiFXGUID?apiFXGUID(t,fx):nullptr;if(g){original=*g;hasId=true;}}
+ HMENU m=CreatePopupMenu();if(!m)return;
+ if(exists){
+   AppendMenuA(m,MF_STRING,1,"Open editor");
+   AppendMenuA(m,MF_STRING,2,"Bypass / enable");
+   if(!insertProtected(t,fx)&&hasId)AppendMenuA(m,MF_STRING,3,"Remove plug-in");
+   AppendMenuA(m,MF_SEPARATOR,0,nullptr);
+ }
+ AppendMenuA(m,MF_STRING,4,"Open FX chain");
+ std::vector<std::string> fxNames;
+ if(apiEnumFX&&apiFXAdd&&(!exists||(!insertProtected(t,fx)&&hasId))){
+   HMENU plugs=CreatePopupMenu();
+   if(plugs){
+     std::map<std::string,std::vector<std::string>> kinds;
+     for(int i=0;i<16384;++i){const char* name=nullptr,*ident=nullptr;if(!apiEnumFX(i,&name,&ident))break;
+       if(!name||!*name)continue;std::string n(name);const auto colon=n.find(':');
+       kinds[colon!=std::string::npos&&colon<12?n.substr(0,colon):"Other"].push_back(std::move(n));
+     }
+     for(auto& kind:kinds){
+       std::sort(kind.second.begin(),kind.second.end());
+       HMENU sub=CreatePopupMenu();if(!sub)continue;
+       // Native menus are split into manageable submenus for large VST lists.
+       for(size_t first=0;first<kind.second.size();first+=40){
+         HMENU page=kind.second.size()>40?CreatePopupMenu():sub;if(!page)continue;
+         size_t end=std::min(kind.second.size(),first+40);
+         for(size_t j=first;j<end;++j){fxNames.push_back(kind.second[j]);AppendMenuA(page,MF_STRING,100+fxNames.size()-1,kind.second[j].c_str());}
+         if(page!=sub){std::string title=std::to_string(first+1)+"-"+std::to_string(end);AppendMenuA(sub,MF_POPUP,(UINT_PTR)page,title.c_str());}
+       }
+       AppendMenuA(plugs,MF_POPUP,(UINT_PTR)sub,kind.first.c_str());
+     }
+     AppendMenuA(m,MF_POPUP,(UINT_PTR)plugs,exists?"Replace plug-in":"Add plug-in");
+   }
+ }
+ auto* p=project;int choice=menu(m);if(!choice||!valid(c,p))return;
+ const int now=insertFX(t,slot);
+ if(exists){const GUID* g=now>=0&&apiFXGUID?apiFXGUID(t,now):nullptr;if(!g||!hasId||std::memcmp(g,&original,sizeof(GUID)))return;}
+ else if(now>=0)return;
+ if(choice==1)openInsertEditor(t,slot);else if(choice==2)toggleInsert(t,slot);else if(choice==3)removeInsert(t,slot);
+ else if(choice==4&&apiFXShow)apiFXShow(t,0,1);
+ else if(choice>=100&&choice-100<(int)fxNames.size()){
+   if(exists)replaceInsert(t,slot,fxNames[choice-100]);else addInsert(t,slot,fxNames[choice-100]);
+ }
+ invalidate();
+}
 static void editRack(Channel c,int rack,int slot,bool power){
  if(!valid(c,project))return;
  auto* t=c.tr;
@@ -636,20 +897,24 @@ static void editRack(Channel c,int rack,int slot,bool power){
    int fx=insertFX(t,slot);
    if(power)toggleInsert(t,slot);
    else if(fx>=0)openInsertEditor(t,slot);
-   else if(apiFXShow)apiFXShow(t,0,1);
+   else insertPopup(c,slot,false);
  }else if(rack==RackRouting||rack==RackSends||rack==RackCues){
    if(rack==RackRouting&&slot==0){if(!power)inputMenu(c);}
    else if(power)toggleRouteMute(t,logicalRouteSlot(rack,slot));
    else routeMenu(c,logicalRouteSlot(rack,slot));
  }else if(rack==RackPre){
-   int fx=preControlFX(t,channelPreFX(t),slot);if(fx>=0&&apiFXShow)apiFXShow(t,fx,3);
+   const int fx=preControlFX(t,channelPreFX(t),slot);
+   if(slot==5){if(apiSetVal){const double v=apiGetVal(t,"B_PHASE")>.5?0.:1.;apiSetVal(t,"B_PHASE",v);for(auto* peer:qStructuralTargets(t))if(routeValid(peer))apiSetVal(peer,"B_PHASE",v);}}
+   else if(power&&slot<2){const int p=preParam(t,fx,preSpecs[slot].press);if(p>=0&&apiFXNormalized)qFXWrite(t,fx,p,apiFXNormalized(t,fx,p)>.5?0.:1.,true);}
+   else if(fx>=0&&apiFXShow)apiFXShow(t,fx,3);
  }else if(rack==RackEQ){
    int fx=channelEQFX(t);
    if(power&&fx>=0){int p=nuageEQParam(t,fx,slot,"Enabled");if(p>=0)qFXWrite(t,fx,p,nuageEQBandOn(t,fx,slot)?0.:1.,true);}
    else if(fx>=0&&apiFXShow)apiFXShow(t,fx,3);
  }else if(rack==RackStrip){
-   int role=slot<2?slot:slot-1,fx=slot==2?channelEQFX(t):stripModuleFX(t,role);
-   if(power&&slot!=2)toggleStrip(t,role);
+   const int role=slot,fx=role==5?channelEQFX(t):stripModuleFX(t,role);
+   if(power&&role!=5)toggleStrip(t,role);
+   else if(power&&role==5&&fx>=0){const bool on=nuageEQGlobalOn(t,fx);if(!surfaceReaEQ(t,fx)){const int p=preParam(t,fx,"EQ Enabled");if(p>=0)qFXWrite(t,fx,p,on?0.:1.,true);}}
    else if(fx>=0&&apiFXShow)apiFXShow(t,fx,3);
  }else if(rack==RackVCA){
    if(slot>0)toggleVCA(t,slot-1);
@@ -754,6 +1019,9 @@ static void click(int x,int y,bool doubleClick=false){
    for(int i=0;i<6;++i)AppendMenuA(m,MF_STRING,i+1,modes[i]);
    auto* p=project;int id=menu(m);if(id>0&&id<=6&&valid(c,p))qAuto(t,id-1);break;}
  case FXChain:if(apiFXShow)apiFXShow(t,0,1);break;
+ case RackParam:startParam(c,h,x,y,doubleClick);break;
+ case RackPrePost:toggleSendPre(t,logicalRouteSlot(h.rack,h.slot));break;
+ case RackType:cycleEQType(t,h.slot);break;
  case RackEdit:editRack(c,h.rack,h.slot,false);break;
  case RackPower:editRack(c,h.rack,h.slot,true);break;
  case EQEditor:{int fx=channelEQFX(t);if(fx<0)fx=channelPreFX(t);if(fx>=0&&apiFXShow)apiFXShow(t,fx,3);break;}
@@ -774,7 +1042,7 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
  case WM_SIZE:if(window==hwnd){endDrag();refreshLayout();renderer.reset();invalidate();}return 0;
  case WM_TIMER:
    if(wp==timerId&&visible()){
-     if(drag==FaderDrag&&!valid(dragChannel,dragProject))endDrag();
+     if((drag==FaderDrag||drag==ParamDrag)&&!valid(dragChannel,dragProject))endDrag();
      scan();refreshRackPalette();if(paletteRevision!=g_rackTintRevision){paletteRevision=g_rackTintRevision;dirty=true;}
      // Do not run the idle graphic timer when there is no visible window.
      InvalidateRect(hwnd,nullptr,FALSE); // include live input monitoring while stopped
@@ -796,9 +1064,13 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
  case WM_MOUSEWHEEL:{
    POINT pt{(short)LOWORD(lp),(short)HIWORD(lp)};ScreenToClient(hwnd,&pt);int delta=(short)HIWORD(wp)/WHEEL_DELTA;
    if(!delta)return 0;
+   const Hit ph=hitAt(pt.x,pt.y);
+   if(!(GetKeyState(VK_SHIFT)&0x8000)&&!(GetKeyState(VK_CONTROL)&0x8000)&&ph.op==RackParam&&ph.channel>=0&&ph.channel<(int)channels.size()&&valid(channels[ph.channel],project)){
+     stepParam(channels[ph.channel].tr,ph,delta);invalidate();return 0;
+   }
    if(GetKeyState(VK_CONTROL)&0x8000){columnWidth=std::clamp(columnWidth+delta*10,DesktopMixerLayout::minWidth,DesktopMixerLayout::maxWidth);refreshLayout();invalidate();}
    else if(pt.x<layout.selectorWidth&&pt.y>=DesktopMixerLayout::toolbar){selectorScroll=std::clamp(selectorScroll-delta*3,0,std::max(0,(int)allChannels.size()-std::max(1,(layout.height-DesktopMixerLayout::toolbar-36)/22)));invalidate();}
-   else if(pt.x>=layout.centerX&&pt.x<layout.right()&&pt.y>=layout.rackY&&pt.y<layout.rackBottom()&&!(GetKeyState(VK_SHIFT)&0x8000)){
+   else if(pt.x>=layout.centerX&&pt.x<layout.right()&&pt.y>=layout.rackY&&pt.y<layout.rackBottom()){
      rackScroll=std::clamp(rackScroll-delta*rowH,0,std::max(0,rackContent-layout.rackHeight));invalidate();
    }else scrollTo(scroll-delta*columnWidth);
    return 0;}
@@ -808,6 +1080,7 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
    if(GetCapture()==hwnd){
      int x=(short)LOWORD(lp),y=(short)HIWORD(lp);
      if(drag==FaderDrag&&valid(dragChannel,dragProject)){dragMoved=true;setDragVolume(gain(DesktopMixerLayout::fromRail(y-dragOffset,layout.faderRailTop(),layout.faderRailBottom())),false);InvalidateRect(hwnd,nullptr,FALSE);}
+     else if(drag==ParamDrag){if(!moveParam(x,y))endDrag();}
      else if(drag==SplitDrag){const int limit=std::max(0,layout.height-layout.rackY-DesktopMixerLayout::splitter-DesktopMixerLayout::minFader);rackHeight=std::clamp(dragStartRack+y-dragStartY,std::min(limit,DesktopMixerLayout::rackHeader),limit);refreshLayout();invalidate();}
      else if(drag==OverviewDrag)overviewAt(x);
    }return 0;
@@ -818,10 +1091,12 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
      if(h.channel>=0&&h.channel<(int)channels.size()&&valid(channels[h.channel],project)){
        auto* t=channels[h.channel].tr;
        if((h.op==Pan||h.op==PanRight)&&nativePanModeAvailable(t))toggleNativePanMode(t);
+       else if(h.op==RackEdit&&h.rack==RackInserts)insertPopup(channels[h.channel],h.slot,true);
+       else if(h.op==RackParam){ParamTarget q=resolveParam(t,h);if(!q.send&&q.fx>=0&&apiFXShow)apiFXShow(t,q.fx,3);}
      }
    }invalidate();return 0;}
  case WM_CLOSE:close();return 0;
- case WM_DESTROY:CRPanel::detach(hwnd);endDrag();KillTimer(hwnd,timerId);renderer.reset();hits.clear();channels.clear();allChannels.clear();eqBitmaps.clear();project=nullptr;graphicsReady=false;window=nullptr;return 0;
+ case WM_DESTROY:CRPanel::detach(hwnd);endDrag();KillTimer(hwnd,timerId);renderer.reset();hits.clear();channels.clear();allChannels.clear();eqBitmaps.clear();capArt.reset();liveGR.clear();project=nullptr;graphicsReady=false;window=nullptr;return 0;
  }
  return DefWindowProcA(hwnd,msg,wp,lp);
 }
@@ -849,4 +1124,5 @@ static void show(){
  scan(true);refreshLayout();ShowWindow(window,get("Maximized",0)?SW_SHOWMAXIMIZED:SW_SHOW);SetTimer(window,timerId,16,nullptr);InvalidateRect(window,nullptr,FALSE);
 }
 }
+
 
