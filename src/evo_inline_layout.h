@@ -30,19 +30,17 @@ inline int meterGap(int width,int channels){
 }
 inline Bars bars(int x,int width,int channels){
   channels=std::clamp(channels,1,16);
-  const int maxW=std::min(std::max(1,width-2),std::max(channels,width-36));
+  // Reserve matching margins for the scale on the left without shifting
+  // the meter group off-centre. Keep at least one pixel per channel.
+  const int maxW=std::min(std::max(1,width-2),std::max(channels,width-58));
   const int barW=std::min(maxW,channels*11+std::max(0,channels-1)*3);
-  const int scaleW=std::min(28,std::max(0,width-barW-2));
-  return {x+(width-barW-scaleW)/2+scaleW,barW};
+  return {x+(width-barW)/2,barW};
 }
-// A dedicated inline scale. Reserve a small headroom zone above 0 dB,
-// with extra resolution in the upper 20 dB as on the reference display.
-inline constexpr int meterTicks[]={0,-5,-10,-15,-20,-30,-40,-50};
+// Shared with the existing REAPER/ReaNuage meter conversion (-60..+3 dB).
+inline constexpr int meterTicks[]={0,-6,-12,-18,-24,-30,-36,-42,-48,-54,-60};
 inline double meterDepth(double db){
   if(std::isnan(db))return 1.;
-  if(db>=0.)return .04*(1.-std::clamp(db/3.,0.,1.));
-  if(db>=-20.)return .04+(-db/20.)*.48;
-  return .52+std::clamp((-db-20.)/30.,0.,1.)*.48;
+  return 1.-std::clamp((db+60.)/63.,0.,1.);
 }
 inline int meterPitch(int h){return std::clamp(int(std::lround(h/110.)),2,5);}
 inline int meterLevel(double db,int h){

@@ -7086,7 +7086,7 @@ static void paintFocusDynamicsKnobs(HDC dc,MediaTrack* tr,int panel,int x,int y,
 }
 // Preserve the original REAPER meter conversion (-60..+3 dB).
 // The Nuage treatment is purely a foreground scale overlay.
-static double nuageMeterDepth(double db){return 1.0-clamp01((db+60.0)/63.0);}
+static double nuageMeterDepth(double db){return EvoInline::meterDepth(db);}
 static void paintNuageMeterScale(HDC dc,int x,int top,int w,int h,int font,COLORREF bg,COLORREF ink,
                                  int dirtyTop,int dirtyBottom,int dirtyLeft,int dirtyRight,bool mutedScale){
   if(w<2||h<1||dirtyBottom<=dirtyTop||dirtyRight<=dirtyLeft)return;
@@ -7805,17 +7805,16 @@ static void paintEvoInline(HDC dc,int panel,int width,int height,const std::arra
     auto* tr=trackAt(index);
     rect(dc,x+1,1,w-2,height-2,shade(base,i%2?-3:0));
     if(!routeValid(tr))continue;
-    const bool selected=apiGetVal&&apiGetVal(tr,"I_SELECTED")>.5;
-    const COLORREF trackCol=apiGetTrackColor&&apiGetTrackColor(tr)?COLORREF(apiGetTrackColor(tr)&0xffffff):rgb(113,170,177);
+    const COLORREF trackCol=apiGetTrackColor&&apiGetTrackColor(tr)?COLORREF(apiGetTrackColor(tr)&0xffffff):ink;
     const int ch=channelCount(tr);
     const auto b=EvoInline::bars(x,w,ch);
     const int mt=l.meterTop,mb=l.meterBottom,mh=mb-mt;
     const COLORREF meterWell=shade(base,i%2?-3:0),scaleInk=rgb(160,174,181);
-    const int scaleW=std::max(1,std::min(24,b.x-x-5)),scaleX=b.x-scaleW-4;
+    const int scaleW=std::max(0,std::min(24,b.x-x-5)),scaleX=b.x-scaleW-4;
     const int fs=std::max(6,std::min(Y(11),mh/18));
-    const bool dense=mh>=fs*17;
-    for(int db:EvoInline::meterTicks){
-      if(!dense&&(db==-5||db==-15))continue;
+    const bool dense=mh*6./63.>=fs+2;
+    if(scaleW>=6)for(int db:EvoInline::meterTicks){
+      if(!dense&&db%12!=0)continue;
       const int yy=std::clamp(mt+int(std::lround(mh*EvoInline::meterDepth(db))),mt,mb-1);
       label(dc,std::to_string(db),scaleX,yy-fs/2,scaleW,fs+1,fs,scaleInk,true);
       line(dc,b.x-3,yy,b.x-1,yy,muted);
@@ -7830,7 +7829,6 @@ static void paintEvoInline(HDC dc,int panel,int width,int height,const std::arra
         const std::string name=ch==2?(c==0?"L":"R"):std::to_string(c+1);
         label(dc,name,left-gap/2,mb+Y(3),cw+gap,Y(15),std::clamp(cw-1,6,std::max(6,Y(10))),scaleInk,true);}
     }else if(ch>1)label(dc,std::to_string(ch)+" ch",x+inset,mb+Y(3),inner,Y(15),Y(10),muted,true);
-    if(selected){line(dc,x+1,mt-Y(6),right-2,mt-Y(6),trackCol,2);line(dc,x+1,mt-Y(6),x+1,mb+Y(4),trackCol);}
     // Each graph draws its own instrument background directly on the strip.
     // Inline rack focus continues to use the existing hardware assignment.
     const int gt=l.graphTop+Y(4),nh=l.nameTop,gh=nh-gt-Y(5);
@@ -7857,8 +7855,7 @@ static void paintEvoInline(HDC dc,int panel,int width,int height,const std::arra
     const auto panelBounds=EvoInline::panelBounds(x,w);
     const int nameH=l.controlsTop-nh;
     rect(dc,panelBounds.x,nh,panelBounds.width,nameH,rgb(8,35,55));
-    rect(dc,panelBounds.x,nh,Y(3),nameH,trackCol);
-    label(dc,trackName(tr,index),x+inset+Y(7),nh+Y(3),inner-Y(10),Y(27),Y(17),ink,false,true);
+    label(dc,trackName(tr,index),x+inset+Y(7),nh+Y(3),inner-Y(10),Y(27),Y(17),trackCol,false,true);
     const int trackNumber=apiGetVal?int(apiGetVal(tr,"IP_TRACKNUMBER")):0;
     const std::string trackID=isSurfaceMaster(tr)?"MASTER":trackNumber>0?std::to_string(trackNumber):"";
     label(dc,trackID,x+inset+Y(7),nh+Y(30),inner-Y(10),Y(20),Y(11),muted);
@@ -7873,18 +7870,15 @@ static void paintEvoInline(HDC dc,int panel,int width,int height,const std::arra
     const int top=l.controlsTop,cx=x+w/2,cy=top+48,ks=EvoInline::knobSize,r=ks/2;
     const int cellW=std::min(EvoInline::encoderW,inner),cellX=x+(w-cellW)/2;
     const bool valid=p.value!="--";
-    // Stretch the background only across the strip. The native source
-    // tile height, centred rotary and push-switch geometry stay fixed.
-    rect(dc,panelBounds.x,top,panelBounds.width,EvoInline::encoderH,base);
-    evoArt(dc,"ILP Std Blank_1.png",panelBounds.x,top,panelBounds.width,EvoInline::encoderH,-1,EvoInline::encoderH);
+    // Flat strip surface; native encoder height and control geometry stay fixed.
+    rect(dc,panelBounds.x,top,panelBounds.width,EvoInline::encoderH,shade(base,i%2?-3:0));
     label(dc,p.title,cellX+2,top+4,cellW-4,17,11,valid?titleInk:muted,true,true);
-    const std::string normal=std::string("Knob")+style.family+".bmp", active=std::string("Knob")+style.family+" Selected.bmp";
+    const std::string normal=std::string("Knob")+style.family+".bmp";
     const int step=36+(int)std::lround((clamp01(p.norm)-.5)*54.);
     if(cellW>=ks){
       bool drawn=false;
       if(!valid)drawn=evoArt(dc,"Knob Disabled.bmp",cx-r,cy-r,ks,ks,36);
-      else {if(selected)drawn=evoArt(dc,active.c_str(),cx-r,cy-r,ks,ks,step);
-        if(!drawn)drawn=evoArt(dc,normal.c_str(),cx-r,cy-r,ks,ks,step);}
+      else drawn=evoArt(dc,normal.c_str(),cx-r,cy-r,ks,ks,step);
       if(!drawn)paintStripKnob(dc,cx,cy,r,p.norm,base,valid?shade(accent,-25):edge);
     }
     label(dc,p.value,cellX+2,top+72,cellW-4,19,12,valid?rotaryInk:muted,true,true);

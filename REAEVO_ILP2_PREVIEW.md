@@ -1,4 +1,4 @@
-# ReaEVO ILP2 preview v0.5
+# ReaEVO ILP2 preview v0.6
 Base: ReaNuage desktop-mixer commit 7600ccb42603bfc061b39e48e81073169c449585.
 This experiment is deliberately a display-only fork, not a new control mapping. The DLL keeps its existing filename and surface registration; replace the original DLL for a test (do not load both). Back it up first. Existing focus, plugin editing, routing menus, desktop mixer, MIDI, banking and state remain inherited.
 Inline:
@@ -30,3 +30,9 @@ Inline:
 - Dedicated 0 to -50 dB scale, upper-range emphasis, +3 dB headroom; green segments, amber near 0, red above 0.
 - Stable stereo L/R and numbered multichannel lane labels. No assumed surround ordering.
 - Cached segmented pixel strips in both GDI and Direct2D; peak sampling and focused/desktop meter behavior unchanged.
+
+## v0.6 centered meter lanes and flat inline controls
+- Center the meter lanes independently of their scale, with symmetric margins for multichannel groups.
+- Use the shared REAPER/ReaNuage -60 to +3 dB conversion and 6 dB tick intervals, retaining segmented meter colours.
+- Track name uses actual track colour (light neutral for tracks without custom colour). Remove left colour rail, inline selection outline and selected knob sprite.
+- Replace encoder tile artwork with flat strip colour; rotary sprite, push switches, readouts and native height remain.

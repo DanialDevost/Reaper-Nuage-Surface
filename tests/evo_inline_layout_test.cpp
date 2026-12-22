@@ -16,11 +16,13 @@ int main(){
  for(int w:{48,100,136,171,240})for(int c=1;c<=16;++c){
   auto b=EvoInline::bars(5,w,c);
   assert(b.width>=c&&b.x>=5&&b.x+b.width<=5+w);
+  // Meter group, not the combined meter and scale, is centred to the nearest pixel.
+  assert(std::abs(2*(b.x-5)+b.width-w)<=1);
   const int gap=EvoInline::meterGap(b.width,c);
   assert(b.width-gap*(c-1)>=c);
  }
  for(int h:{50,145,440,800}){
-  assert(EvoInline::meterLevel(-50,h)==0&&EvoInline::meterLevel(3,h)==h);
+  assert(EvoInline::meterLevel(-60,h)==0&&EvoInline::meterLevel(3,h)==h);
   int previous=0;
   for(int db=-60;db<=3;++db){
    const int level=EvoInline::meterLevel(db,h);
@@ -33,7 +35,8 @@ int main(){
   }
  }
  assert(EvoInline::meterDepth(0.)<EvoInline::meterDepth(-5.));
- assert(EvoInline::meterDepth(-50.)==1.);
+ assert(EvoInline::meterDepth(-60.)==1.);
+ for(int db=-60;db<=3;++db)assert(std::abs(EvoInline::meterDepth(db)-(1.-(db+60.)/63.))<1e-12);
  using F=EvoInline::EncoderFamily;
  assert(!std::strcmp(EvoInline::encoderStyle(F::Pan).family,"Red"));
  assert(!std::strcmp(EvoInline::encoderStyle(F::Path).family,"Blue"));
