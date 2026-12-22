@@ -37,6 +37,10 @@ int main(){
  assert(EvoInline::meterDepth(0.)<EvoInline::meterDepth(-5.));
  assert(EvoInline::meterDepth(-60.)==1.);
  for(int db=-60;db<=3;++db)assert(std::abs(EvoInline::meterDepth(db)-(1.-(db+60.)/63.))<1e-12);
+ auto balance=EvoInline::nativePanPoints(3,0.,1.);assert(balance.count==1&&balance.x1==.5);
+ auto stereo=EvoInline::nativePanPoints(5,0.,1.);assert(stereo.count==2&&stereo.x1==0.&&stereo.x2==1.);
+ auto mono=EvoInline::nativePanPoints(5,.5,0.);assert(mono.count==2&&mono.x1==.75&&mono.x2==.75);
+ auto dual=EvoInline::nativePanPoints(6,-.5,.5);assert(dual.count==2&&dual.x1==.25&&dual.x2==.75);
  using F=EvoInline::EncoderFamily;
  assert(!std::strcmp(EvoInline::encoderStyle(F::Pan).family,"Red"));
  assert(!std::strcmp(EvoInline::encoderStyle(F::Path).family,"Blue"));

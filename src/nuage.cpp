@@ -7836,19 +7836,21 @@ static void paintEvoInline(HDC dc,int panel,int width,int height,const std::arra
     if(eq)paintNuageEQGraph(dc,tr,channelEQFX(tr),x+inset+3,gt,inner-6,gh-3,g_filterMode,true);
     else if(dyn)paintStripResponse(dc,tr,std::clamp(g_stripPage,0,4),x+inset+3,gt,inner-6,gh-3,base,ink,true);
     else {
+      // One graph face, coordinate inset and dot renderer for both kinds
+      // of panner. Native stereo controls have only a horizontal axis.
       const int fx=surroundPanFX(tr);
-      if(fx<0){
-        const int side=std::min(inner-8,gh-5);
-        if(side>=10)evoArt(dc,"ILP2 Pan background small.bmp",x+(w-side)/2,gt,side,side);
-        paintNativePanInstrument(dc,tr,x+inset+3,gt,inner-6,gh-2,false,ink);
-      }
-      else {
-        const int side=std::min(inner-8,gh-5),gx=x+(w-side)/2,gy=gt;
-        if(side>=10){
-          if(!evoArt(dc,"ILP2 Pan background small.bmp",gx,gy,side,side))for(int j=0;j<=4;++j){const int d=j*(side-1)/4;line(dc,gx+d,gy,gx+d,gy+side-1,edge);line(dc,gx,gy+d,gx+side-1,gy+d,edge);}
+      const int side=std::min(inner-8,gh-5),gx=x+(w-side)/2,gy=gt;
+      const COLORREF dotInk=rgb(227,46,46);
+      if(side>=10){
+        if(!evoArt(dc,"ILP2 Pan background small.bmp",gx,gy,side,side))for(int j=0;j<=4;++j){const int d=j*(side-1)/4;line(dc,gx+d,gy,gx+d,gy+side-1,edge);line(dc,gx,gy+d,gx+side-1,gy+d,edge);}
+        if(fx<0){
+          const auto state=nativePanState(tr);
+          const auto points=EvoInline::nativePanPoints(state.mode,state.first,state.second);
+          nuagePanDot(dc,gx,gy,side,points.x1,0.,dotInk);
+          if(points.count==2)nuagePanDot(dc,gx,gy,side,points.x2,0.,dotInk);
+        }else{
           const auto& map=nuagePanMap(panel*8+i,tr,fx);
-          int count=map.inputs; if(count<1)for(const auto& e:map.axes)count=std::max(count,e.first);
-          if(apiFXNormalized)for(const auto& e:map.axes){const auto& a=e.second;if(a.x<0||a.y<0)continue;const double nx=apiFXNormalized(tr,fx,a.x),ny=apiFXNormalized(tr,fx,a.y);if(std::isfinite(nx)&&std::isfinite(ny))nuagePanDot(dc,gx,gy,side,1.-nx,1.-ny,nuageInputColor(e.first,count));}
+          if(apiFXNormalized)for(const auto& e:map.axes){const auto& a=e.second;if(a.x<0||a.y<0)continue;const double nx=apiFXNormalized(tr,fx,a.x),ny=apiFXNormalized(tr,fx,a.y);if(std::isfinite(nx)&&std::isfinite(ny))nuagePanDot(dc,gx,gy,side,1.-nx,1.-ny,dotInk);}
         }
       }
     }

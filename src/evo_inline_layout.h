@@ -60,6 +60,17 @@ inline std::uint32_t meterPixel(int row,int h,bool lit){
   if(depth<meterDepth(-5.))return 0xffdfc264u;
   return 0xff76ce83u;
 }
+// Native stereo/dual pan has no front-to-back coordinate. Map it onto
+// the front of the same square graph, without inventing a surround axis.
+struct PanPoints {int count;double x1,x2;};
+inline PanPoints nativePanPoints(int mode,double first,double second){
+  first=std::isfinite(first)?std::clamp(first,-1.,1.):0.;
+  second=std::isfinite(second)?std::clamp(second,-1.,1.):0.;
+  auto norm=[](double x){return (std::clamp(x,-1.,1.)+1.)*.5;};
+  if(mode==6)return {2,norm(first),norm(second)};
+  if(mode==5)return {2,norm(first-second),norm(first+second)};
+  return {1,norm(first),0.};
+}
 // Corresponding parameter families from the original ILP2Layouts.xml.
 // REAPER-only modules and insert navigation use cyan by association.
 enum class EncoderFamily{Pan,Path,EQ,Filter,Dynamics,Aux,Other};

@@ -1,4 +1,4 @@
-# ReaEVO ILP2 preview v0.6
+# ReaEVO ILP2 preview v0.6a
 Base: ReaNuage desktop-mixer commit 7600ccb42603bfc061b39e48e81073169c449585.
 This experiment is deliberately a display-only fork, not a new control mapping. The DLL keeps its existing filename and surface registration; replace the original DLL for a test (do not load both). Back it up first. Existing focus, plugin editing, routing menus, desktop mixer, MIDI, banking and state remain inherited.
 Inline:
@@ -36,3 +36,6 @@ Inline:
 - Use the shared REAPER/ReaNuage -60 to +3 dB conversion and 6 dB tick intervals, retaining segmented meter colours.
 - Track name uses actual track colour (light neutral for tracks without custom colour). Remove left colour rail, inline selection outline and selected knob sprite.
 - Replace encoder tile artwork with flat strip colour; rotary sprite, push switches, readouts and native height remain.
+
+## v0.6a unified pan graph
+- Both native channel pan and ReaSurroundPan use the same square face, coordinate mapping and red dot style. Native balance shows one dot and stereo/dual pan shows two dots on the front axis; surround inputs retain live X/Y coordinates.
