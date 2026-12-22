@@ -1,4 +1,4 @@
-# ReaEVO ILP2 preview v0.2
+# ReaEVO ILP2 preview v0.3
 Base: ReaNuage desktop-mixer commit 7600ccb42603bfc061b39e48e81073169c449585.
 This experiment is deliberately a display-only fork, not a new control mapping. The DLL keeps its existing filename and surface registration; replace the original DLL for a test (do not load both). Back it up first. Existing focus, plugin editing, routing menus, desktop mixer, MIDI, banking and state remain inherited.
 Inline:
@@ -13,3 +13,8 @@ Inline:
 - Knob angle is quantized to 5-degree steps and rendered from the supplied sprite, with a circular alpha mask. Curves and meters still use the live host data.
 - Existing knobset selection is shared across inline units; changing control logic is outside this pass.
 - Dynamics transfer functions for some third-party module profiles are unavailable (existing renderer explicitly reports that).
+
+## v0.3 native encoder strip
+- Fixed 130 × 97 px tile and 37 × 37 px rotary bitmap. The cell is bottom-aligned, with adjustable meter/graph divider above the nameplate. No stretching; narrow strips use a matte fallback.
+- Verified against the supplied original ILP2Layouts.xml: Pan red, Path/trim blue, EQ yellow, filters yellow2, dynamics cyan, Aux green. REAPER-specific insert pages use cyan by association. Title, rotary text and switch colours follow the original ColourTable.
+- Encoder push switch uses the assigned function and true state reported by the inherited control logic; compact original-style procedural switch because the separate Switch BMPs were not in the supplied archive.

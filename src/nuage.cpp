@@ -7775,6 +7775,7 @@ static void paintMixerLink(HDC dc,MediaTrack* tr,int x,int y,int w,int h,COLORRE
 // ReaEVO inline view: shared live meter engine, original functional UI.
 // Keep focused editing, plugin editing, desktop mixer and MIDI untouched.
 static void paintEvoInline(HDC dc,int panel,int width,int height,const std::array<MediaTrack*,8>& previousTracks,const std::array<MeterPixels,8>& previousPixels){
+  if(height<160){rect(dc,0,0,width,height,rgb(9,14,17));return;}
   const auto l=EvoInline::layout(height,g_mixerSplitOffset);
   auto Y=[height](int y){return std::max(1,int(std::lround(y*height/768.)));};
   const COLORREF base=rgb(29,37,43),well=rgb(13,20,24),ink=rgb(210,222,225),muted=rgb(125,149,155),edge=rgb(54,72,77);
@@ -7843,28 +7844,40 @@ static void paintEvoInline(HDC dc,int panel,int width,int height,const std::arra
     Param p{"","--",0.};
     if(g_routingMode)p=getInlineRouting(tr);else if(g_vcaMode)p=getInlineVCA(tr);else if(g_insertMode)p=getInlineInsert(tr);else if(g_rackPreviewMode)p={g_rackNames[g_previewRack],"--",0.};else if(g_stripMode)p=getInlineStrip(tr);else if(g_auxMode)p=getInlineAux(tr);else if(g_filterMode)p=getInlineFilter(tr);else if(g_eqMode)p=getInlineEQ(tr,panel,i);else p=getInlinePan(tr);
     if(g_flip){const auto b=flipBinding(panel,i);p=b.valid()?Param{"F: "+b.title,flipValue(b),flipNorm(b)}:Param{"F: --","--",0.};}
-    const auto accent=encoderAccent(panel,i);
     const auto sw=encoderSwitch(tr,panel,i);
-    const int cy=l.controlsTop+(height-l.controlsTop)/2,available=height-l.controlsTop;
-    const int r=std::min({Y(24),inner/5,std::max(3,(available-Y(25))/3)});
+    using Family=EvoInline::EncoderFamily;
+    const auto family=g_stripMode?Family::Dynamics:g_auxMode?Family::Aux:g_routingMode||g_vcaMode?Family::Path:g_insertMode?Family::Other:g_filterMode?(preIndex()>=4?Family::Path:Family::Filter):g_eqMode?Family::EQ:Family::Pan;
+    const auto style=EvoInline::encoderStyle(family);
+    const COLORREF accent=rgb(style.r,style.g,style.b),titleInk=rgb(0,255,255),rotaryInk=rgb(200,215,230),switchInk=rgb(251,251,150);
+    const int top=l.controlsTop,cx=x+w/2,cy=top+48,ks=EvoInline::knobSize,r=ks/2;
+    const int cellW=std::min(EvoInline::encoderW,inner),cellX=x+(w-cellW)/2;
     const bool valid=p.value!="--";
-    evoArt(dc,"ILP Std Blank_1.png",x+inset,l.controlsTop,inner,available-Y(5),-1,97);
-    rect(dc,x+inset,l.controlsTop,inner,Y(3),valid?accent:edge);
-    label(dc,p.title,x+inset+2,l.controlsTop+Y(4),inner-4,Y(18),Y(12),valid?ink:muted,true,true);
-    const char* family=g_eqMode?"Blue":g_filterMode?"Yellow":g_stripMode?(g_stripPage==0?"Cyan":g_stripPage==1?"Yellow":g_stripPage==2?"Violet":g_stripPage==3?"Red":"Blue"):g_auxMode?"Green":g_routingMode||g_vcaMode||g_insertMode?"Cyan":"Red";
-    const std::string normal=std::string("Knob")+family+".bmp", active=std::string("Knob")+family+" Selected.bmp";
+    // Paint the tile 1:1 when there is room; narrower strips retain a matte
+    // fallback rather than stretching the artwork. Native dimensions remain
+    // unchanged when the window or meter split is resized.
+    rect(dc,cellX,top,cellW,EvoInline::encoderH,base);
+    if(cellW==EvoInline::encoderW)evoArt(dc,"ILP Std Blank_1.png",cellX,top,EvoInline::encoderW,EvoInline::encoderH,-1,EvoInline::encoderH);
+    rect(dc,cellX,top,cellW,2,valid?accent:edge);
+    label(dc,p.title,cellX+2,top+4,cellW-4,17,11,valid?titleInk:muted,true,true);
+    const std::string normal=std::string("Knob")+style.family+".bmp", active=std::string("Knob")+style.family+" Selected.bmp";
     const int step=36+(int)std::lround((clamp01(p.norm)-.5)*54.);
-    bool drawn=false;
-    if(!valid)drawn=evoArt(dc,"Knob Disabled.bmp",x+w/2-r,cy-r,2*r,2*r,36);
-    else {if(selected)drawn=evoArt(dc,active.c_str(),x+w/2-r,cy-r,2*r,2*r,step);
-      if(!drawn)drawn=evoArt(dc,normal.c_str(),x+w/2-r,cy-r,2*r,2*r,step);}
-    if(!drawn)paintStripKnob(dc,x+w/2,cy,r,p.norm,base,valid?shade(accent,-25):edge);
-    label(dc,p.value,x+inset+2,cy+r+Y(3),inner-4,Y(17),Y(12),valid?ink:muted,true,true);
-    if(sw.available&&inner>2*r+Y(30)){
-      const int swW=std::max(10,(inner-2*r)/3);
-      const COLORREF c=sw.on?shade(accent,-18):well;
-      rect(dc,x+inset,cy-Y(9),swW,Y(18),c);
-      label(dc,sw.label,x+inset+1,cy-Y(9),swW-2,Y(18),Y(9),contrastInk(c),true,true);
+    if(cellW>=ks){
+      bool drawn=false;
+      if(!valid)drawn=evoArt(dc,"Knob Disabled.bmp",cx-r,cy-r,ks,ks,36);
+      else {if(selected)drawn=evoArt(dc,active.c_str(),cx-r,cy-r,ks,ks,step);
+        if(!drawn)drawn=evoArt(dc,normal.c_str(),cx-r,cy-r,ks,ks,step);}
+      if(!drawn)paintStripKnob(dc,cx,cy,r,p.norm,base,valid?shade(accent,-25):edge);
+    }
+    label(dc,p.value,cellX+2,top+72,cellW-4,19,12,valid?rotaryInk:muted,true,true);
+    // Encoder push is an independent switch: never infer it from the rotary
+    // value. Show the live state supplied by the existing MCU assignment.
+    if(sw.available){
+      const int swW=std::min(38,std::max(0,cx-r-cellX-8)),swH=22,sx=cellX+4,sy=cy-swH/2;
+      if(swW>=16){
+        rect(dc,sx,sy,swW,swH,RGB(10,15,20));
+        rect(dc,sx+1,sy+1,swW-2,swH-2,sw.on?switchInk:RGB(39,45,52));
+        label(dc,sw.label,sx+2,sy+1,swW-4,swH-2,10,sw.on?RGB(27,27,22):RGB(80,82,87),true,true);
+      }else label(dc,sw.label+(sw.on?" ON":" OFF"),cellX+2,top+21,cellW-4,10,8,sw.on?switchInk:muted,true,true);
     }
   }
 }
@@ -8462,8 +8475,7 @@ static void finishMixerSplit(HWND hwnd){
 static void updateMixerSplit(HWND hwnd,int y){
   if(g_mixerSplitDrag.hwnd!=hwnd)return;
   RECT b{};GetClientRect(hwnd,&b);if(b.bottom<1)return;
-  const int preferred=(int)std::lround((y-g_mixerSplitDrag.grabOffset)*768./b.bottom);
-  const int offset=std::clamp(preferred,310,480)-410;
+  const int offset=EvoInline::offsetForGraph(b.bottom,y-g_mixerSplitDrag.grabOffset);
   if(offset!=g_mixerSplitOffset){g_mixerSplitOffset=offset;redrawNuageRacks();}
   SetCursor(LoadCursor(nullptr,IDC_SIZENS));
 }
@@ -8637,7 +8649,7 @@ static LRESULT CALLBACK winProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
       RECT b{};GetClientRect(hwnd,&b);
       const int panel=(int)GetWindowLongPtr(hwnd,GWLP_USERDATA);
       if(mixerSplitHit(hwnd,(short)HIWORD(lp)))return 0;
-      if((short)HIWORD(lp)>=std::lround(b.bottom*(unitFocused(panel)?690.0:double(410+std::clamp(g_mixerSplitOffset,-100,70)))/768.0))
+      if((short)HIWORD(lp)>=(unitFocused(panel)?std::lround(b.bottom*690./768.):EvoInline::layout(b.bottom,g_mixerSplitOffset).graphTop))
         toggleILP2Maximize(hwnd);
       return 0;
     }
