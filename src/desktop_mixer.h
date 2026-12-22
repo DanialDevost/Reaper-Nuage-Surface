@@ -33,8 +33,9 @@ static double dragBase=1.,dragValue=1.;
 static bool dragAbsolute=false,dragLinked=false,dragMoved=false;
 static Channel dragChannel{};
 static ReaProject* dragProject=nullptr;
-static COLORREF base,ink,edge,face,accent;
-static constexpr COLORREF dark=RGB(18,22,26),soft=RGB(138,151,161),active=RGB(60,145,144);
+static COLORREF base,ink,edge,face,accent,metal,soft,scaleInk;
+static constexpr COLORREF dark=RGB(18,22,26),active=RGB(60,145,144);
+static constexpr int capH=24;
 
 static bool valid(const Channel& c,ReaProject* p){
  return p&&p==wheelProject()&&c.tr&&!c.guid.empty()&&apiValidatePtr2&&
@@ -114,23 +115,80 @@ static void box(int x,int y,int w,int h,COLORREF c){
 static void label(const std::string& s,int x,int y,int w,int h,int size=11,COLORREF c=RGB(0,0,0),bool bold=false,int align=0){
  if(w<1||h<1)return;renderer.addText(s,x,y,w,h,size,c?c:ink,align,bold);
 }
+// All bevels are recorded in the cached Direct2D static scene. No images
+// are loaded or scaled in the live meter path.
+static void gradient(int x,int y,int w,int h,COLORREF top,COLORREF bottom,int bands=5){
+ if(w<1||h<1)return;
+ const int n=std::min(h,bands);
+ for(int j=0;j<n;++j){
+   const int a=j*h/n,b=(j+1)*h/n;
+   box(x,y+a,w,b-a,mixColor(top,bottom,n==1?0.:double(j)/(n-1)));
+ }
+}
+static void metalFace(int x,int y,int w,int h,COLORREF color,bool raised=true){
+ if(w<4||h<4){box(x,y,w,h,color);return;}
+ box(x,y,w,h,shade(color,-32));
+ gradient(x+1,y+1,w-2,h-2,shade(color,raised?21:5),shade(color,raised?-12:-9));
+ box(x+2,y+1,w-4,1,shade(color,raised?32:10));
+ box(x+1,y+2,1,h-4,shade(color,raised?10:0));
+ box(x+2,y+h-2,w-4,1,shade(color,-22));
+ box(x+w-2,y+2,1,h-4,shade(color,-22));
+}
+static void inset(int x,int y,int w,int h,COLORREF color){
+ if(w<3||h<3){box(x,y,w,h,color);return;}
+ box(x,y,w,h,shade(base,18));
+ box(x,y,w-1,h-1,shade(dark,-5));
+ box(x+1,y+1,w-2,h-2,color);
+ box(x+2,y+2,w-4,1,shade(color,-7));
+}
+static void led(int x,int y,COLORREF tint,bool on){
+ renderer.addEllipse(float(x),float(y),4.0f,shade(dark,-4),shade(base,17),1.f);
+ renderer.addEllipse(float(x),float(y),2.6f,on?tint:shade(face,-20));
+ if(on)renderer.addEllipse(float(x)-.7f,float(y)-.7f,.8f,shade(tint,42));
+}
 static void button(const std::string& text,Op op,int idx,int slot,int x,int y,int w,int h,bool on=false,COLORREF lit=active){
  if(w<2||h<2)return;
- const COLORREF color=on?lit:face;
- box(x,y,w,h,edge);box(x+1,y+1,w-2,h-2,color);
- box(x+1,y+1,w-2,1,mixColor(color,RGB(255,255,255),.18));
- label(text,x+3,y+1,w-6,h-2,11,on?RGB(242,248,248):ink,true,1);
+ const bool toolbarButton=op==RackTab||op==ToggleQ||op==ControlRoom||op==WidthMinus||op==WidthPlus;
+ const COLORREF unlit=toolbarButton?metal:face;
+ const COLORREF color=on?mixColor(unlit,lit,.64):unlit;
+ metalFace(x,y,w,h,color);
+ if(on&&w>9)box(x+3,y+h-4,w-6,2,shade(lit,24));
+ const COLORREF textInk=contrastInk(color);
+ label(text,x+3,y+1,w-6,h-3,11,textInk,true,0);
  if(op!=NoOp)hit(op,idx,slot,x,y,w,h);
 }
 static std::string fxName(MediaTrack* t,int fx){return fx>=0?insertName(t,fx):"Not installed";}
+static COLORREF rackAccent(int slot){
+ switch(rack){
+  case RackRouting:return rackTint(slot==0?TintInput:TintDirect);
+  case RackPre:return rackPreColor(slot);
+  case RackInserts:return rackTint(TintInsert);
+  case RackEQ:return rackTint(TintEQ);
+  case RackStrip:return slot==2?rackTint(TintEQ):rackStripColor(slot<2?slot:slot-1);
+  case RackSends:return rackTint(TintSendPost);
+  case RackCues:return rackTint(TintCuePost);
+  case RackVCA:return rackTint(TintVCA);
+  default:return accent;
+ }
+}
 static void rackRow(int i,int slot,int x,int y,int w,const std::string& title,const std::string& value,bool enabled,bool canPower){
- box(x,y,w,rowH-2,dark);
- box(x+1,y+1,w-2,rowH-4,face);
- if(canPower)button(enabled?"I":"O",RackPower,i,slot,x+2,y+2,18,rowH-6,enabled);
- else box(x+3,y+5,3,rowH-12,enabled?accent:edge);
+ const bool empty=value=="No Bus"||value=="Add FX"||value=="Not installed"||value=="--";
+ const COLORREF tint=rackAccent(slot);
+ const COLORREF color=enabled?mixColor(face,tint,.25):empty?mixColor(base,dark,.17):mixColor(face,base,.35);
+ // A shallow recessed slot with a stronger metallic face for occupied rows.
+ inset(x,y,w,rowH-2,color);
+ if(!empty)gradient(x+1,y+1,w-2,rowH-4,shade(color,12),shade(color,-8),4);
+ box(x+2,y+rowH-4,w-4,1,shade(color,-17));
  int left=canPower?23:11;
- label(title,x+left,y+1,w-left-3,12,10,soft);
- label(value,x+left,y+12,w-left-3,12,11,ink,true);
+ if(canPower){
+   metalFace(x+2,y+3,18,rowH-8,mixColor(base,face,.28),false);
+   led(x+11,y+(rowH-2)/2,mixColor(tint,accent,.42),enabled);
+   hit(RackPower,i,slot,x+2,y+2,18,rowH-6);
+ }else{
+   box(x+4,y+5,2,rowH-12,enabled?shade(tint,22):shade(color,-11));
+ }
+ label(title,x+left,y+1,w-left-4,11,9,empty?soft:shade(ink,-46),false,1);
+ label(value,x+left,y+11,w-left-4,12,11,empty?soft:ink,!empty,1);
  hit(RackEdit,i,slot,x+left,y,w-left,rowH-2);
 }
 static int rows(){
@@ -180,11 +238,19 @@ static void drawRack(const Channel& c,int i,int x,int w){
 }
 static void refreshScene(){
  renderer.clearCurves();hits.clear();refreshLayout();
- base=themeColor("col_mixerbg",RGB(40,47,54));ink=themeColor("col_mixertext",RGB(222,229,232));
- edge=mixColor(base,dark,.55);face=mixColor(base,RGB(105,118,126),.18);accent=RGB(90,187,181);
+ base=themeColor("col_mixerbg",RGB(40,47,54));
+ // Keep the slate-metal identity but derive it from the user's active theme.
+ ink=contrastInk(base);
+ edge=mixColor(base,dark,.65);
+ face=mixColor(base,RGB(122,137,151),.42);
+ metal=mixColor(base,RGB(161,174,182),.53);
+ soft=mixColor(base,ink,.53);scaleInk=mixColor(base,ink,.46);
+ accent=RGB(98,184,185);
  box(0,0,layout.width,layout.height,base);
- box(0,0,layout.width,DesktopMixerLayout::top,dark);
- label("ReaNuage  /  Desktop Mixer",10,3,260,28,15,ink,true);
+ gradient(0,0,layout.width,DesktopMixerLayout::toolbar,shade(base,14),shade(base,-16),8);
+ box(0,DesktopMixerLayout::toolbar,layout.width,DesktopMixerLayout::rackBar,shade(base,-8));
+ box(0,DesktopMixerLayout::toolbar-1,layout.width,1,shade(base,27));
+ label("ReaNuage   /   Desktop Mixer",12,3,260,28,15,ink,true,1);
  int bx=std::max(260,layout.width-308);
  button("Q-Link",ToggleQ,-1,0,bx,6,64,ButtonHeight,g_qLink&&!g_qSus);
  button("Control Room",ControlRoom,-1,0,bx+70,6,102,ButtonHeight,CRPanel::open());
@@ -193,70 +259,132 @@ static void refreshScene(){
  int tabW=std::max(48,std::min(100,(layout.width-10)/RackCount));
  for(int j=0;j<RackCount;++j)button(g_rackNames[j],RackTab,-1,j,5+j*tabW,DesktopMixerLayout::toolbar+3,tabW-4,24,rack==j);
  const int oy=DesktopMixerLayout::toolbar+DesktopMixerLayout::rackBar;
- box(0,oy,layout.width,DesktopMixerLayout::overview,edge);
+ inset(3,oy+2,layout.width-6,DesktopMixerLayout::overview-4,shade(dark,3));
  if(layout.contentWidth()>0){
-   const int left=layout.scroll*double(layout.width)/layout.contentWidth();
-   const int right=std::min(layout.width,int((layout.scroll+layout.width)*double(layout.width)/layout.contentWidth()));
-   box(left,oy+3,std::max(2,right-left),DesktopMixerLayout::overview-6,active);
+   const int left=4+int(layout.scroll*double(layout.width-8)/layout.contentWidth());
+   const int right=std::min(layout.width-4,4+int((layout.scroll+layout.width)*double(layout.width-8)/layout.contentWidth()));
+   gradient(left,oy+4,std::max(2,right-left),DesktopMixerLayout::overview-8,shade(metal,20),shade(metal,-12),4);
+   box(left,oy+4,std::max(2,right-left),1,accent);
  }
  hit(Overview,-1,0,0,oy,layout.width,DesktopMixerLayout::overview);
  for(int i=layout.first();i<layout.end();++i){
    Channel& c=channels[i];if(!valid(c,project))continue;auto* t=c.tr;
    const int x=layout.x(i),w=layout.channelWidth,fy=layout.faderTop(),h=layout.height;
    bool selected=apiGetVal(t,"I_SELECTED")>.5;
-   COLORREF panel=selected?mixColor(base,accent,.12):base;
-   box(x,DesktopMixerLayout::top,w-1,layout.rackHeight,panel);
+   const COLORREF rackPanel=selected?mixColor(base,accent,.10):base;
+   const COLORREF panel=selected?shade(base,7):base;
+   box(x,DesktopMixerLayout::top,w-1,layout.rackHeight,rackPanel);
    box(x,fy,w-1,h-fy,panel);hit(Select,i,0,x,fy,w-1,h-fy);
-   box(x+w-1,DesktopMixerLayout::top,1,h-DesktopMixerLayout::top,dark);
+   // Continuous top and bottom panel surfaces, with a dark channel seam.
+   box(x+w-1,DesktopMixerLayout::top,1,h-DesktopMixerLayout::top,shade(dark,-5));
+   box(x+1,DesktopMixerLayout::top,1,layout.rackHeight,shade(rackPanel,12));
+   box(x+1,fy,1,h-fy,shade(panel,13));
    drawRack(c,i,x,w);
-   int half=(w-12)/2;
-   button("M",Mute,i,0,x+4,fy+3,half,22,apiGetVal(t,"B_MUTE")>.5,RGB(155,85,61));
-   button("S",Solo,i,0,x+6+half,fy+3,half,22,apiGetVal(t,"I_SOLO")>.5,RGB(146,123,42));
+
+   // Panners have a dedicated recessed well instead of a generic flat button.
+   const int py=fy+4,ph=28;
    int panfx=surroundPanFX(t);
    if(panfx>=0){
-     box(x+5,fy+30,w-10,26,dark);
-     box(x+w/2,fy+32,1,22,edge);box(x+7,fy+43,w-14,1,edge);
+     inset(x+5,py,w-10,ph,dark);
+     const int cx=x+w/2,cy=py+ph/2;
+     box(cx,py+3,1,ph-6,shade(dark,32));box(x+9,cy,w-18,1,shade(dark,32));
+     renderer.addRound(x+9,py+4,w-18,ph-8,3.f,shade(dark,48));
+     for(int dx:{-1,1})for(int dy:{-1,1})
+       renderer.addEllipse(float(cx+dx*(w/2-15)),float(cy+dy*8),1.5f,shade(dark,72));
      if(apiFXNormalized&&apiFXNumParams&&apiFXNumParams(t,panfx)>4){
-       const int px=x+8+(int)(clamp01(apiFXNormalized(t,panfx,3))*(w-16));
-       const int py=fy+33+(int)((1.-clamp01(apiFXNormalized(t,panfx,4)))*19);
-       box(px-2,py-2,5,5,accent);
+       const int px=x+13+(int)(clamp01(apiFXNormalized(t,panfx,3))*(w-26));
+       const int sy=py+5+(int)((1.-clamp01(apiFXNormalized(t,panfx,4)))*(ph-10));
+       renderer.addEllipse(float(px),float(sy),3.8f,accent,shade(accent,44),1.f);
      }
-     label("SUR",x+8,fy+30,25,12,9,soft,true);
-     hit(Surround,i,0,x+5,fy+30,w-10,26);
+     label("SUR",x+8,py+1,23,11,9,soft,true,1);
+     hit(Surround,i,0,x+5,py,w-10,ph);
    }else{
-     auto s=nativePanState(t);
-     int pW=s.mode==6?(w-12)/2:w-10;
-     button(s.mode==6?"L":"Pan",Pan,i,0,x+5,fy+30,pW,24);
-     box(x+7+(int)((s.first+1.)*.5*std::max(0,pW-5)),fy+49,3,3,accent);
-     if(s.mode==6){button("R",PanRight,i,0,x+7+pW,fy+30,pW,24);
-       box(x+9+pW+(int)((s.second+1.)*.5*std::max(0,pW-5)),fy+49,3,3,accent);}
+     const auto p=nativePanState(t);
+     auto panControl=[&](int qx,int qw,double pos,Op op,const char* name){
+       inset(qx,py,qw,ph,dark);
+       const int mid=qx+qw/2,by=py+11;
+       box(qx+6,by,qw-12,2,shade(dark,54));
+       box(mid,by-3,1,9,shade(dark,95));
+       const int marker=qx+6+(int)((pos+1.)*.5*std::max(0,qw-13));
+       box(marker-1,by-4,3,10,shade(accent,32));
+       char val[20]{};
+       if(std::abs(pos)<.005)std::snprintf(val,sizeof(val),"%sC",name);
+       else std::snprintf(val,sizeof(val),"%s%c %.0f",name,pos<0?'L':'R',std::abs(pos)*100);
+       label(val,qx+3,py+15,qw-6,12,10,ink,true);
+       hit(op,i,0,qx,py,qw,ph);
+     };
+     if(p.mode==6){
+       const int half=(w-12)/2;
+       panControl(x+5,half,p.first,Pan,"L ");
+       panControl(x+7+half,half,p.second,PanRight,"R ");
+     }else panControl(x+5,w-10,p.first,Pan,"");
+   }
+   const int half=(w-12)/2;
+   button("M",Mute,i,0,x+4,fy+35,half,22,apiGetVal(t,"B_MUTE")>.5,RGB(202,111,61));
+   button("S",Solo,i,0,x+6+half,fy+35,half,22,apiGetVal(t,"I_SOLO")>.5,RGB(204,166,56));
 
-     else if(s.mode==5||s.mode==0){ // width accessible via native track panner editor
-       label("Stereo",x+8,fy+51,w-16,10,9,soft,false,1);
-     }
-   }
-   const int rt=layout.faderRailTop(),rb=layout.faderRailBottom(),rail=x+20;
-   box(x+7,rt,w-14,rb-rt+1,dark);box(rail-2,rt,4,rb-rt+1,edge);
-   for(int db:{12,6,0,-6,-12,-24,-48}){
+   // Fader taper and PPM have different scales. Keep the fader surface slate,
+   // and constrain the dark meter well to the actual peak lanes.
+   const int rt=layout.faderRailTop(),rb=layout.faderRailBottom(),count=channelCount(t);
+   const auto g=DesktopMixerLayout::strip(w,count);
+   const int rail=x+g.rail,span=rb-rt;
+   inset(rail-3,rt-2,7,span+5,shade(dark,-3));
+   box(rail,rt,1,span+1,shade(base,-8));
+   const int zero=DesktopMixerLayout::toRail(norm(1.),rt,rb);
+   box(rail+4,zero,g.wellX-g.rail-6,1,shade(scaleInk,12));
+   int lastLabel=rt-16;
+   for(int db:{12,6,0,-6,-12,-18,-24,-36,-48,-60}){
      int y=DesktopMixerLayout::toRail(norm(std::pow(10.,db/20.)),rt,rb);
-     box(rail+6,y,5,1,soft);label(std::to_string(db),rail+13,y-7,24,14,9,soft);
+     if(db!=0&&std::abs(y-zero)<12)continue;
+     if(db!=0&&y-lastLabel<11)continue;
+     lastLabel=y;
+     box(rail+6,y,db==0?7:4,1,db==0?shade(scaleInk,22):scaleInk);
+     label(db>0?"+"+std::to_string(db):std::to_string(db),x+g.scaleX,y-7,g.scaleW-2,14,9,db==0?shade(scaleInk,29):scaleInk,false,2);
    }
-   if(selected){box(x+5,rt-2,w-10,1,accent);box(x+5,rb+2,w-10,1,accent);}
-   hit(Volume,i,0,x+4,rt-5,42,rb-rt+12);
-   const int cell=(w-12)/3;
-   button("R",Arm,i,0,x+4,h-53,cell,22,apiGetVal(t,"I_RECARM")>.5,RGB(161,61,60));
-   button("Mon",Monitor,i,0,x+6+cell,h-53,cell,22,apiGetVal(t,"I_RECMON")>.5);
-   button("FX",FXChain,i,0,x+8+2*cell,h-53,cell,22);
+   inset(x+g.wellX,rt-3,g.wellW,span+7,shade(dark,-4));
+   for(int k=0;k<count;++k){
+     const int a=x+g.barsX+k*g.barsW/count,b=x+g.barsX+(k+1)*g.barsW/count;
+     box(a,rt,std::max(1,b-a-1),span,shade(dark,6));
+   }
+   // Quiet meter ticks, independent of the nonlinear fader scale.
+   int meterLast=rt-16;
+   for(int db:{0,-6,-12,-18,-24,-36,-48,-60}){
+     const int y=rb-(int)std::lround((1.-nuageMeterDepth(double(db)))*span);
+     if(y-meterLast<10)continue;meterLast=y;
+     box(x+g.barsX,y,g.barsW,1,shade(dark,db==0?60:20));
+     if(g.meterScaleW)label(std::to_string(db),x+g.meterScaleX,y-6,g.meterScaleW,12,9,shade(scaleInk,-7),false,0);
+   }
+   // Selection is communicated by the meter well outline, not label tint.
+   if(selected)renderer.addRound(x+g.wellX-1,rt-4,g.wellW+2,span+9,2.f,mixColor(accent,ink,.2));
+   hit(Volume,i,0,x+4,rt-capH/2,g.wellX-5,span+capH+1);
+
+   // Full-width identity row; keep automation and gain above it.
+   const int valX=x+5,valW=std::max(30,(w-12)/2),valY=h-73;
+   inset(valX,valY,valW,20,shade(base,-18));
    int autoMode=apiGetAutoMode?apiGetAutoMode(t):0;
    static const char* modes[]={"Trim","Read","Touch","Write","Latch","Preview"};
-   button(modes[std::clamp(autoMode,0,5)],Mode,i,0,x+4,h-30,48,24,autoMode>0);
-   COLORREF color=apiGetTrackColor?(COLORREF)(apiGetTrackColor(t)&0xFFFFFF):0;
-   box(x+54,h-30,w-58,24,mixColor(panel,color?color:soft,.28));
-   label(std::to_string(c.number)+" "+trackName(t,c.number-1),x+56,h-30,w-62,24,10,ink,true);
-   hit(Select,i,0,x+54,h-30,w-58,24);
+   button(modes[std::clamp(autoMode,0,5)],Mode,i,0,x+7+valW,valY,w-12-valW,20,autoMode>0,RGB(87,150,112));
+   const int cell=(w-12)/3;
+   button("R",Arm,i,0,x+4,h-51,cell,22,apiGetVal(t,"I_RECARM")>.5,RGB(196,69,64));
+   button("Mon",Monitor,i,0,x+6+cell,h-51,cell,22,apiGetVal(t,"I_RECMON")>.5,RGB(73,147,190));
+   button("FX",FXChain,i,0,x+8+2*cell,h-51,cell,22);
+   const int nativeColor=apiGetTrackColor?apiGetTrackColor(t):0;
+   const bool custom=(nativeColor&0x1000000)!=0;
+   const COLORREF trackColor=custom?COLORREF(nativeColor&0xFFFFFF):mixColor(base,ink,.26);
+   const COLORREF nameFill=mixColor(base,trackColor,custom?.45:.22);
+   box(x+3,h-27,w-6,24,shade(nameFill,-18));
+   gradient(x+4,h-26,w-8,22,shade(nameFill,10),shade(nameFill,-5),4);
+   box(x+4,h-26,w-8,3,trackColor);
+   const int numW=c.number>=100?26:20;
+   box(x+numW+5,h-22,1,16,shade(nameFill,-22));
+   label(std::to_string(c.number),x+5,h-22,numW,17,10,contrastInk(nameFill),true);
+   label(trackName(t,c.number-1),x+numW+9,h-22,w-numW-14,17,11,contrastInk(nameFill),true,1);
+   hit(Select,i,0,x+3,h-27,w-6,24);
  }
  if(channels.empty())label("No visible mixer tracks",12,layout.faderTop()+24,layout.width-24,30,14,ink);
- box(0,layout.rackBottom(),layout.width,DesktopMixerLayout::splitter,edge);
+ if(layout.rackHeight>0)renderer.addRound(1,DesktopMixerLayout::top+1,layout.width-2,layout.rackHeight-2,3.f,shade(base,28));
+ gradient(0,layout.rackBottom(),layout.width,DesktopMixerLayout::splitter,shade(base,16),shade(dark,-3),4);
+ box(layout.width/2-14,layout.rackBottom()+2,28,1,shade(base,54));
  hit(Splitter,-1,0,0,layout.rackBottom(),layout.width,DesktopMixerLayout::splitter);
  dirty=false;lastScene=GetTickCount64();
 }
@@ -272,15 +400,23 @@ static void drawLive(NuageGPU::Renderer& out){
    const Channel& c=channels[i];if(!apiValidatePtr2||!apiValidatePtr2(project,c.tr,"MediaTrack*"))continue;auto* t=c.tr;
    int x=layout.x(i),w=layout.channelWidth;
    out.clip(std::max(0,x),layout.faderTop(),std::max(1,std::min(layout.width,x+w)-std::max(0,x)),layout.height-layout.faderTop());
+   const int count=channelCount(t);const auto g=DesktopMixerLayout::strip(w,count);
    double vol=surfaceVolume(t);int y=DesktopMixerLayout::toRail(norm(vol),rt,rb);
-   out.fill(x+8,y-5,25,11,RGB(139,154,162));out.fill(x+9,y-4,23,2,RGB(224,231,233));out.fill(x+10,y,21,1,dark);
-   liveText(out,dbLabel(vol),x+8,rb+7,w-16,16,11,ink);
-   const int count=channelCount(t);const auto& sample=meterSample(t,count,now);
-   int meterX=x+57,meterW=std::max(1,w-65);
-   // Narrow multichannel tracks retain one bar per lane; zero-width lanes
-   // are represented by a pixel, never by an invented downmix.
+   // Tactile silver cap, with a dark center index and a short bevel. These
+   // are simple live rectangles; the rest of the fader chassis is cached.
+   const int capX=x+g.rail-g.capW/2,capY=y-capH/2;
+   out.fill(capX+1,capY+2,g.capW,capH,shade(dark,-6));
+   out.fill(capX,capY,g.capW,capH,RGB(57,68,78));
+   out.fill(capX+1,capY+1,g.capW-2,4,RGB(198,208,214));
+   out.fill(capX+1,capY+5,g.capW-2,6,RGB(145,160,170));
+   out.fill(capX+1,capY+11,g.capW-2,2,RGB(61,75,85));
+   out.fill(capX+1,capY+13,g.capW-2,3,RGB(174,189,198));
+   out.fill(capX+1,capY+16,g.capW-2,capH-18,RGB(109,126,137));
+   out.fill(capX+2,capY+2,1,capH-5,RGB(224,231,234));
+   liveText(out,dbLabel(vol),x+6,layout.height-72,std::max(30,(w-12)/2)-2,18,11,ink);
+   const auto& sample=meterSample(t,count,now);
    for(int k=0;k<count;++k){
-     int a=meterX+k*meterW/count,b=meterX+(k+1)*meterW/count;
+     int a=x+g.barsX+k*g.barsW/count,b=x+g.barsX+(k+1)*g.barsW/count;
      const double v=sample.peak[k];double db=v>0&&std::isfinite(v)?20.*std::log10(v):-150.;
      const int px=(int)std::lround((1.-nuageMeterDepth(db))*height);
      const int bar=std::max(1,b-a-1);
@@ -398,9 +534,9 @@ static void click(int x,int y,bool doubleClick=false){
    dragLinked=qLinkActive(t);dragAbsolute=g_qAbs;dragMoved=false;
    if(dragLinked)for(auto& peer:qTargets(t,"D_VOL")){auto id=focusGuid(peer.track);if(!id.empty())dragPeers.push_back({{peer.track,id,0},surfaceVolume(peer.track),3});}
    int current=DesktopMixerLayout::toRail(norm(dragBase),layout.faderRailTop(),layout.faderRailBottom());
-   dragOffset=std::abs(y-current)<=8?y-current:0;
+   dragOffset=std::abs(y-current)<=capH/2+2?y-current:0;
    drag=FaderDrag;SetCapture(window);
-   if(std::abs(y-current)>8){dragMoved=true;setDragVolume(gain(DesktopMixerLayout::fromRail(y,layout.faderRailTop(),layout.faderRailBottom())),false);}
+   if(std::abs(y-current)>capH/2+2){dragMoved=true;setDragVolume(gain(DesktopMixerLayout::fromRail(y,layout.faderRailTop(),layout.faderRailBottom())),false);}
    break;}
  case Pan:case PanRight:{
    auto ctrl=nativePanControl(t,0,h.op==PanRight?1:0);
