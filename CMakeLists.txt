@@ -50,3 +50,6 @@ add_test(NAME evo_exclusive COMMAND evo_exclusive_test)
 
 add_executable(evo_cr_layout_test tests/evo_cr_layout_test.cpp)
 add_test(NAME evo_cr_layout COMMAND evo_cr_layout_test)
+
+add_executable(compact_monitor_paint_test tests/compact_monitor_paint_test.cpp)
+add_test(NAME compact_monitor_paint COMMAND compact_monitor_paint_test)

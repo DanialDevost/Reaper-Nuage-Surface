@@ -35,3 +35,12 @@ roles. Discovery reconstructs the actual folder tree using I_FOLDERDEPTH,
 supports the template inside an enclosing folder, accepts Outputs nested in
 Control Room or as its sibling, and no longer rejects the entire room because
 the speaker section is incomplete. Duplicate room roots fail closed.
+
+## v0.18.2 display update
+
+The separate Meter page and tab strip have been removed. The monitor panel
+now uses its full native-aspect-ratio client area without a scrollbar or
+meter-mode lease. Existing channel and Pad metering is unchanged.
+The compact monitor composes into its own reusable offscreen buffer and
+invalidates only when the visible level, Dim, Mute, monitor track/project
+identity or window dimensions change. Exposed regions use the cached frame.

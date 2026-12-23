@@ -1029,7 +1029,7 @@ static bool evo(){discover();return evoTemplate;}
 static MediaTrack* roleTrack(const std::string& role){discover();auto it=resolved.find(role);return nativeValid&&it!=resolved.end()&&apiValidatePtr2&&apiValidatePtr2(lastProject,it->second,"MediaTrack*")?it->second:nullptr;}
 static void showStatus(){
  discover(true);scanEvo(true);
- std::string info="ReaVo v0.18.1\n"+evoLayout.diagnostic;
+ std::string info="ReaVo v0.18.2\n"+evoLayout.diagnostic;
  if(!evoLayout.recognized){
   info+="\n\nDetected project hierarchy markers:";
   for(int i=0;i<(int)evoTracks.size();++i){
