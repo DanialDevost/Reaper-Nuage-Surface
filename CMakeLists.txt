@@ -32,3 +32,5 @@ add_test(NAME evo_inline_layout COMMAND evo_inline_layout_test)
 
 add_executable(evo_selectors_test tests/evo_selectors_test.cpp)
 add_test(NAME evo_selectors COMMAND evo_selectors_test)
+add_executable(evo_channel_layout_test tests/evo_channel_layout_test.cpp)
+add_test(NAME evo_channel_layout COMMAND evo_channel_layout_test)

@@ -26,6 +26,7 @@
 #include "display_d2d.h"
 #include "reaper_plugin.h"
 #include "evo_inline_layout.h"
+#include "evo_channel_layout.h"
 #include "evo_selectors.h"
 #include "theme_art.h"
 #include "evo_inline_art.h"
@@ -5723,19 +5724,45 @@ static bool evoArt(HDC dc,const char* name,int x,int y,int w,int h,int step=-1,i
   }
   return EvoArt::draw(dc,name,x,y,w,h,step,cropH);
 }
-static void paintNuageEQGraph(HDC dc,MediaTrack* tr,int fx,int x,int y,int w,int h,bool preOnly=false,bool evoSkin=false){
+static bool evoArtRegion(HDC dc,const char* name,int sx,int sy,int sw,int sh,int x,int y,int w,int h){
+  if(w<1||h<1||sw<1||sh<1||w>2048||h>2048)return false;
+  EvoArt::initialize(g_dll);
+  const auto* im=EvoArt::get(name);if(!im||sx<0||sy<0||sx+sw>im->w||sy+sh>im->h)return false;
+  const std::string id=std::string(name)+"#"+std::to_string(sx)+","+std::to_string(sy)+","+std::to_string(sw)+","+std::to_string(sh);
+  const EvoArt::Key key{id,w,h,-1,0};
+  auto it=EvoArt::rasterCache.find(key);
+  if(it==EvoArt::rasterCache.end()){
+    if(EvoArt::rasterCache.size()>=192){EvoArt::rasterCache.clear();EvoArt::gdiCache.clear();}
+    auto pixels=std::make_shared<std::vector<uint32_t>>(size_t(w)*h);
+    for(int j=0;j<h;++j)for(int k=0;k<w;++k)(*pixels)[size_t(j)*w+k]=ThemeArt::premultiply(im->pixel(sx+k*sw/w,sy+j*sh/h));
+    it=EvoArt::rasterCache.emplace(key,pixels).first;
+  }
+  if(g_gpuPaintPanel>=0){if(!g_gpuRecording)return true;return g_gpu[g_gpuPaintPanel].addBitmap(it->second,x,y,w,h,NuageGPU::bounds(x,y,w,h));}
+  BITMAPINFO info{};info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);info.bmiHeader.biWidth=w;info.bmiHeader.biHeight=-h;info.bmiHeader.biPlanes=1;info.bmiHeader.biBitCount=32;info.bmiHeader.biCompression=BI_RGB;
+  return StretchDIBits(dc,x,y,w,h,0,0,w,h,it->second->data(),&info,DIB_RGB_COLORS,SRCCOPY)!=GDI_ERROR;
+}
+static void paintNuageEQGraph(HDC dc,MediaTrack* tr,int fx,int x,int y,int w,int h,bool preOnly=false,bool evoSkin=false,bool channelMode=false){
   if(w<8||h<8)return;
   const COLORREF bg=rgb(17,21,24),grid=rgb(43,51,56),zero=rgb(65,78,70);
   rect(dc,x,y,w,h,bg);
-  const int gx=x+3,gy=y+3,gw=w-6,gh=h-6;
+  int gx=x+3,gy=y+3,gw=w-6,gh=h-6;
+  const double range=channelMode?20.:24.;
+  auto hzToX=[&](double hz){return channelMode?clamp01(std::log(std::max(10.,hz)/10.)/std::log(2000.)):nuageCurve::hzToX(hz);};
+  auto xToHz=[&](double n){return channelMode?10.*std::pow(2000.,clamp01(n)):nuageCurve::xToHz(n);};
+  if(channelMode){
+    const auto frame=EvoChannel::fit({x,y,w,h},251,203);
+    const auto plot=EvoChannel::sub(frame,251,203,27,19,192,161);
+    evoArt(dc,"ILP2 ChannelMode EQ Background.png",frame.x,frame.y,frame.w,frame.h);
+    gx=plot.x;gy=plot.y;gw=plot.w;gh=plot.h;
+  }
   if(gw<2||gh<2)return;
-  const bool skinned=evoSkin&&evoArt(dc,"ILP2 EQ background small.bmp",gx,gy,gw,gh);
+  const bool skinned=channelMode?evoArt(dc,"ILP2 EQ background.png",gx,gy,gw,gh):evoSkin&&evoArt(dc,"ILP2 EQ background small.bmp",gx,gy,gw,gh);
   if(!skinned)for(double hz:{20.,100.,1000.,10000.,20000.}){
-    const int xx=gx+(int)std::lround(nuageCurve::hzToX(hz)*(gw-1));
+    const int xx=gx+(int)std::lround(hzToX(hz)*(gw-1));
     line(dc,xx,gy,xx,gy+gh-1,grid);
   }
-  if(!skinned)for(int db=-24;db<=24;db+=12){
-    const int yy=gy+(int)std::lround((.5-db/48.)*(gh-1));
+  if(!skinned)for(int db=-int(range);db<=int(range);db+=channelMode?5:12){
+    const int yy=gy+(int)std::lround((.5-db/(range*2.))*(gh-1));
     line(dc,gx,yy,gx+gw-1,yy,db==0?zero:grid);
   }
   const int pf=channelPreFX(tr);
@@ -5789,9 +5816,9 @@ static void paintNuageEQGraph(HDC dc,MediaTrack* tr,int fx,int x,int y,int w,int
   // Recompute only when the actual coefficients, sample rate or graph
   // resolution change. Limit sampling to 512 points even on wide displays.
   struct CurveCache {std::array<nuageCurve::Coeff,12> coeff{};double sr=0.;int count=0;std::vector<double> samples;};
-  static std::map<std::pair<MediaTrack*,int>,CurveCache> caches;
+  static std::map<std::tuple<MediaTrack*,int,bool>,CurveCache> caches;
   if(caches.size()>64)caches.clear();
-  auto& cache=caches[{tr,preOnly?-2:fx}];
+  auto& cache=caches[{tr,preOnly?-2:fx,channelMode}];
   const int n=std::min(gw,512);
   bool changed=cache.count!=n||cache.sr!=sr;
   for(size_t j=0;j<c.size()&&!changed;++j){
@@ -5801,10 +5828,10 @@ static void paintNuageEQGraph(HDC dc,MediaTrack* tr,int fx,int x,int y,int w,int
   if(changed){
     cache.coeff=c;cache.sr=sr;cache.count=n;cache.samples.resize(n);
     for(int i=0;i<n;++i){
-      const double hz=nuageCurve::xToHz((double)i/(n-1));double db=0;
+      const double hz=xToHz((double)i/(n-1));double db=0;
       for(const auto& k:c)if(k.b0!=1.||k.b1!=0.||k.b2!=0.||k.a1!=0.||k.a2!=0.)
         db+=nuageCurve::response(k,hz,sr);
-      cache.samples[i]=.5-std::clamp(db,-24.,24.)/48.;
+      cache.samples[i]=.5-std::clamp(db,-range,range)/(2.*range);
     }
   }
   if(g_gpuPaintPanel>=0){
@@ -7142,7 +7169,7 @@ struct LiveMeterLayout {
   bool evoInline=false;
 };
 static LiveMeterLayout g_liveMeters[2][8]{};
-struct FocusMeter {MediaTrack* track=nullptr;int x=0,y=0,w=0,h=0;MeterPixels pixels{};COLORREF ink=0;int font=10;MeterSideState side{};int grW=0,arrowW=0;COLORREF bg=0,grInk=0,grBg=0;};
+struct FocusMeter {MediaTrack* track=nullptr;int x=0,y=0,w=0,h=0;MeterPixels pixels{};COLORREF ink=0;int font=10;MeterSideState side{};int grW=0,arrowW=0;COLORREF bg=0,grInk=0,grBg=0;bool evo=false;};
 static FocusMeter g_focusMeter[2]{};
 
 // Cache the actual destination-size PPM gradient, with colours anchored to
@@ -7414,6 +7441,7 @@ static bool paintMeterFader(HDC dc,HWND hwnd,LiveMeterLayout& l,int panel,int st
   return dirty;
 }
 static bool paintFocusSides(HDC dc,HWND hwnd,FocusMeter& m,bool full){
+  if(m.evo)return false;
   return paintMeterSides(dc,hwnd,m.track,m.x,m.y,m.w,m.h,m.grW,m.arrowW,m.bg,m.ink,m.grInk,m.grBg,m.side,
                          nuageMeterDepth(ampDB(surfaceVolume(m.track))),full);
 }
@@ -7506,7 +7534,7 @@ static void gpuPanelMeters(NuageGPU::Renderer& out,int panel){
   for(const auto& meter:g_liveGR[panel])gpuModuleGR(out,meter);
   const auto& m=g_focusMeter[panel];
   if(m.track&&m.pixels.channels>0){
-    gpuPeakBars(out,m.pixels,m.x,m.y,m.w,m.h,m.bg,m.ink,m.font,true,true);
+    gpuPeakBars(out,m.pixels,m.x,m.y,m.w,m.h,m.bg,m.ink,m.font,true,true,m.evo);
     gpuCompressorGR(out,m.side,m.x,m.y,m.h,m.grW,m.grInk,m.grBg);
     gpuArrow(out,m.side,m.x+m.w,m.y,m.h,m.arrowW,m.bg,m.ink);
     return;
@@ -7524,10 +7552,11 @@ static void gpuPanelMeters(NuageGPU::Renderer& out,int panel){
     out.text(gain.c_str(),UINT32(gain.size()),l.x+3,l.bottom+Y(3),l.right-l.x-6,Y(17),std::max(8,Y(11)),mixColor(l.ink,contrastInk(l.bg),.86));
   }
 }
+static MediaTrack* evoFocusDisplayTrack(int panel){return unitFocused(panel)?unitFocusTrack(panel):PluginEdit::active(panel)?PluginEdit::units[panel].track:nullptr;}
 static void paintFocusMeterLive(HDC dc,int panel){
   auto& m=g_focusMeter[panel];
-  if(!m.track||m.track!=unitFocusTrack(panel)||!routeValid(m.track)||m.w<1||m.h<1)return;
-  paintMeterBars(dc,nullptr,m.track,m.x,m.y,m.w,m.h,m.bg,m.pixels,true,true,m.ink,m.font,true);
+  if(!m.track||m.track!=evoFocusDisplayTrack(panel)||!routeValid(m.track)||m.w<1||m.h<1)return;
+  paintMeterBars(dc,nullptr,m.track,m.x,m.y,m.w,m.h,m.bg,m.pixels,true,true,m.ink,m.font,true,m.evo);
   paintFocusSides(dc,nullptr,m,true);
 }
 // Fast ticks modify the persistent bitmap directly, then request only
@@ -7535,10 +7564,10 @@ static void paintFocusMeterLive(HDC dc,int panel){
 static bool updateLivePanel(HWND hwnd,int panel,bool controls){
   GPUPaintScope gpuScope(panel);
   PerfScope perf(PerfLive);HDC dc=g_frameDCs[panel];bool dirty=false;++g_meterPerf.meterTicks[panel];
-  if(unitFocused(panel)){
+  if(unitFocused(panel)||PluginEdit::active(panel)){
     auto& m=g_focusMeter[panel];
-    if(m.track&&m.track==unitFocusTrack(panel)&&routeValid(m.track)){
-      dirty|=paintMeterBars(dc,hwnd,m.track,m.x,m.y,m.w,m.h,m.bg,m.pixels,false,true,m.ink,m.font,true);
+    if(m.track&&m.track==evoFocusDisplayTrack(panel)&&routeValid(m.track)){
+      dirty|=paintMeterBars(dc,hwnd,m.track,m.x,m.y,m.w,m.h,m.bg,m.pixels,false,true,m.ink,m.font,true,m.evo);
       dirty|=paintChannelGR(dc,hwnd,m.track,m.x,m.y,m.h,m.grW,m.grInk,m.grBg,m.side,false);
     }
   }else for(int i=0;i<8;++i){
@@ -7553,8 +7582,8 @@ static bool updateLivePanel(HWND hwnd,int panel,bool controls){
   // peak samples are independent and both run on the fast path.
   if(controls){
     RenderCacheScope scope;
-    if(unitFocused(panel)){
-      auto& m=g_focusMeter[panel];if(m.track&&m.track==unitFocusTrack(panel)&&routeValid(m.track)&&m.w>0&&m.h>0)dirty|=paintFocusSides(dc,hwnd,m,false);
+    if(unitFocused(panel)||PluginEdit::active(panel)){
+      auto& m=g_focusMeter[panel];if(m.track&&m.track==evoFocusDisplayTrack(panel)&&routeValid(m.track)&&m.w>0&&m.h>0)dirty|=paintFocusSides(dc,hwnd,m,false);
     }else for(int i=0;i<8;++i){
       auto& l=g_liveMeters[panel][i];
       if(!l.evoInline&&l.tr&&l.tr==trackAt(g_bank+panel*8+i)&&routeValid(l.tr))
@@ -7891,35 +7920,140 @@ static void paintEvoInline(HDC dc,int panel,int width,int height,const std::arra
     }
   }
 }
+// The focused view is a single signal-path row. Draw function-specific
+// instruments at their native aspect ratios and retain ReaVo's own flat cells.
+static void paintEvoFocusPan(HDC dc,MediaTrack* tr,int panel,EvoChannel::Rect r){
+  const auto frame=EvoChannel::fit(r,161,161);
+  if(frame.w<8||frame.h<8)return;
+  if(!evoArt(dc,"ILP2 Pan background.png",frame.x,frame.y,frame.w,frame.h)){
+    rect(dc,frame.x,frame.y,frame.w,frame.h,rgb(21,29,35));
+    for(int i=0;i<=4;++i){int v=i*(frame.w-1)/4;line(dc,frame.x+v,frame.y,frame.x+v,frame.y+frame.h-1,rgb(51,65,71));line(dc,frame.x,frame.y+v,frame.x+frame.w-1,frame.y+v,rgb(51,65,71));}
+  }
+  auto plot=EvoChannel::sub(frame,161,161,20,20,121,121);
+  const int fx=surroundPanFX(tr);const COLORREF red=rgb(227,46,46);
+  if(fx<0){auto a=nativePanState(tr);auto points=EvoInline::nativePanPoints(a.mode,a.first,a.second);nuagePanDot(dc,plot.x,plot.y,plot.w,points.x1,0.,red);if(points.count==2)nuagePanDot(dc,plot.x,plot.y,plot.w,points.x2,0.,red);}
+  else if(apiFXNormalized){for(const auto& e:nuagePanMap(panel*8,tr,fx).axes){const auto& a=e.second;if(a.x<0||a.y<0)continue;double nx=apiFXNormalized(tr,fx,a.x),ny=apiFXNormalized(tr,fx,a.y);if(std::isfinite(nx)&&std::isfinite(ny))nuagePanDot(dc,plot.x,plot.y,plot.w,1.-nx,1.-ny,red);}}
+}
 static void paintEvoFocus(HDC dc,int panel,int width,int height){
   const bool edit=PluginEdit::active(panel);
-  MediaTrack* tr=unitFocused(panel)?unitFocusTrack(panel):edit?PluginEdit::units[panel].track:nullptr;
+  MediaTrack* tr=evoFocusDisplayTrack(panel);
   const auto l=EvoInline::layout(height,0);
   const int top=l.controlsTop;
-  const COLORREF base=rgb(29,38,44),ink=rgb(208,222,228),muted=rgb(134,151,160);
+  const auto overview=EvoChannel::layout(width,height,top);
+  using namespace EvoChannel;
+  const COLORREF base=rgb(29,38,44),ink=rgb(208,222,228),muted=rgb(134,151,160),well=rgb(17,24,28);
   rect(dc,0,0,width,height,base);
   if(!routeValid(tr))return;
-  label(dc,trackName(tr,0),12,8,width-24,35,22,ink,false,true);
-  const int oy=48,oh=std::max(20,(top-oy)*46/100),gy=oy+oh+8,gh=std::max(16,top-gy-36);
-  paintChannelOverview(dc,tr,panel,8,oy,width-16,oh,base,ink);
-  // Equal-width response cards: all three named dynamics processors, EQ and pan.
-  for(int k=0;k<5;++k){
-    const int x=8+k*(width-16)/5,w=8+(k+1)*(width-16)/5-x;
-    if(w<16)continue;
-    rect(dc,x+2,gy,w-4,gh,rgb(20,28,33));
-    const char* title=k==0?"EQ":k==1?"COMP":k==2?"LIMIT":k==3?"GATE":"PAN";
-    label(dc,title,x+4,gy,w-8,20,12,muted,true,true);
-    if(k==0)paintNuageEQGraph(dc,tr,channelEQFX(tr),x+6,gy+22,w-12,gh-25,false,true);
-    else if(k<4)paintStripResponse(dc,tr,evoDynRole(k-1),x+6,gy+22,w-12,gh-25,base,ink,true);
-    else paintChannelPanView(dc,tr,panel,x+6,gy+22,w-12,gh-25,false,ink);
+  const COLORREF nameInk=apiGetTrackColor&&apiGetTrackColor(tr)?COLORREF(apiGetTrackColor(tr)&0xffffff):ink;
+  label(dc,trackName(tr,0),12,3,width-24,overview.titleH-5,22,nameInk,true,true);
+  line(dc,8,overview.titleH,width-8,overview.titleH,rgb(60,77,84));
+  const char* names[]={"LEVEL","DYNAMICS","PATH","EQ","PLUGINS","AUX","PAN"};
+  const int rack=unitFocused(panel)?g_unitFocus[panel].rack:RackInserts;
+  for(int i=0;i<Count;++i){
+    const auto c=overview.sections[i];
+    if(c.w<12||c.h<24)continue;
+    rect(dc,c.x,c.y,c.w,c.h,rgb(24,33,39));
+    label(dc,names[i],c.x+2,c.y+2,c.w-4,23,12,muted,true,true);
+    line(dc,c.x+4,c.y+25,c.x+c.w-4,c.y+25,rgb(52,66,73));
+  }
+  auto body=[&](Section i){auto c=overview.sections[i];return Rect{c.x+4,c.y+30,std::max(0,c.w-8),std::max(0,c.h-35)};};
+  // Meter retains separate REAPER scale, with bars centred independently.
+  {
+    auto c=body(Meter);const int mh=std::max(1,c.h-32),ch=channelCount(tr);
+    const auto bars=EvoInline::bars(c.x,c.w,ch);
+    const int mt=c.y+5;
+    for(int db:EvoInline::meterTicks){int y=std::clamp(mt+int(std::lround(mh*EvoInline::meterDepth(db))),mt,mt+mh-1);if(mh<150&&db%12)continue;label(dc,std::to_string(db),c.x,y-6,std::max(1,bars.x-c.x-4),12,9,muted,true);line(dc,bars.x-3,y,bars.x-1,y,muted);}
+    auto& m=g_focusMeter[panel];m.track=tr;m.x=bars.x;m.y=mt;m.w=bars.width;m.h=mh;m.bg=well;m.ink=muted;m.font=9;m.evo=true;
+    paintMeterBars(dc,nullptr,tr,m.x,m.y,m.w,m.h,m.bg,m.pixels,true,true,m.ink,m.font,true,true);
+    const double vol=surfaceVolume(tr);char value[40]{};if(vol>0)std::snprintf(value,sizeof(value),"%+.1f dB",ampDB(vol));else std::snprintf(value,sizeof(value),"-inf dB");
+    label(dc,value,c.x,mt+mh+7,c.w,18,11,ink,true,true);
+  }
+  // Dynamics: native full-size frame with a single shared transfer grid and
+  // independent gain-reduction readouts for the actual host processors.
+  {
+    auto c=body(Dynamics);const int graphH=std::min(c.h, std::max(1,c.w*203/292));
+    auto frame=fit({c.x,c.y,c.w,graphH},292,203);
+    const bool art=evoArt(dc,"ILP2 ChannelMode Dynamics Background.png",frame.x,frame.y,frame.w,frame.h);
+    auto plot=sub(frame,292,203,27,19,161,161);
+    if(!evoArt(dc,"ILP2 Dynamics background.png",plot.x,plot.y,plot.w,plot.h)){
+      rect(dc,plot.x,plot.y,plot.w,plot.h,well);
+      for(int j=0;j<6;++j){int a=j*(plot.w-1)/5,b=j*(plot.h-1)/5;line(dc,plot.x+a,plot.y,plot.x+a,plot.y+plot.h-1,rgb(47,61,68));line(dc,plot.x,plot.y+b,plot.x+plot.w-1,plot.y+b,rgb(47,61,68));}
+    }
+    // The old renderer cannot infer arbitrary ReaFX transfer curves.
+    // Do not draw fictitious measured curves for missing or unmapped FX.
+    const int active=evoDynRole(g_evoDynFamily);
+    const int fx=stripModuleFX(tr,active);
+    label(dc,fx>=0?"CURVE UNAVAILABLE":"NO MODULE",plot.x+2,plot.y,plot.w-4,plot.h,10,muted,true);
+    const int roles[]={1,0,4};
+    for(int j=0;j<3;++j){
+      auto bar=sub(frame,292,203,202+j*28,27,13,132);
+      if(bar.w<2||bar.h<3)continue;
+      evoArt(dc,"ILP2 ChannelMode GR Meter Background.png",bar.x,bar.y,bar.w,bar.h);
+      auto tx=sub(frame,292,203,192+j*28,159,32,18);
+      if(!art)label(dc,j==0?"CMP":j==1?"GATE":"LIM",tx.x,tx.y,tx.w,tx.h,9,muted,true);
+      auto v=sub(frame,292,203,190+j*28,181,34,17);
+      LiveGR m{tr,roles[j],bar.x,bar.y,bar.w,bar.h,true,v.x,v.y,v.w,v.h,8,well,rgb(220,178,68),base,muted};
+      // The compact frame has no room for GR text; draw only the bars
+      // here; live status is also shown in the processor list below.
+      m.tw=0;m.th=0;paintLiveGR(dc,m);g_liveGR[panel].push_back(m);
+    }
+    int y=frame.y+frame.h+10;
+    for(int j=0;j<3&&y+24<c.y+c.h;++j,y+=25){
+      int role=roles[j],f=stripModuleFX(tr,role);bool on=stripOn(tr,f,role);
+      label(dc,j==0?"COMP":j==1?"GATE":"LIMIT",c.x+2,y,c.w/2,22,11,ink);
+      label(dc,f<0?"--":on?"IN":"OUT",c.x+c.w/2,y,c.w/2-2,22,11,on?rgb(126,207,150):muted,true);
+    }
+  }
+  {
+    auto c=body(Path);const int trim=trimFX(tr);
+    const std::string values[]={trim>=0?trimRead(tr,trim,"TRIM").value:"--",pathSwitchState(tr,false)?"180 deg":"0 deg",pathSwitchState(tr,true)?"ON":"OFF",vcaGroupName(vcaGroup(tr))};
+    const char* keys[]={"TRIM","PHASE","MAIN","VCA"};
+    int y=c.y+4;
+    for(int j=0;j<4&&y+48<=c.y+c.h;++j,y+=52){
+      label(dc,keys[j],c.x,y,c.w,17,10,muted,true);
+      rect(dc,c.x+2,y+18,c.w-4,25,well);label(dc,values[j],c.x+4,y+18,c.w-8,25,11,ink,true,true);
+    }
+  }
+  {
+    auto c=body(EQ);const int h=std::min(c.h,std::max(1,c.w*203/251));paintNuageEQGraph(dc,tr,channelEQFX(tr),c.x,c.y,c.w,h,false,true,true);
+    label(dc,nuageEQGlobalOn(tr,channelEQFX(tr))?"EQ IN":"EQ OUT",c.x,c.y+h+6,c.w,22,11,nuageEQGlobalOn(tr,channelEQFX(tr))?rgb(240,217,78):muted,true);
+  }
+  // Show all 16 addressable insert slots in one list, current FX or page
+  // highlighted. Reuse a single native slot texture rather than stretching the six-row plate.
+  {
+    auto c=body(Inserts);const int rows=16,rh=std::min(30,std::max(9,(c.h-2)/rows));
+    const int current=edit?PluginEdit::resolve(panel):-1;
+    const int page=unitFocused(panel)&&rack==RackInserts?g_unitFocus[panel].page:0;
+    for(int i=0;i<rows;++i){int y=c.y+i*rh;if(y+rh>c.y+c.h)break;int fx=insertFX(tr,i);bool on=fx>=0&&apiFXGetEnabled&&apiFXGetEnabled(tr,fx);bool active=fx>=0&&fx==current;
+      const COLORREF bg=active?rgb(38,78,89):i%2?rgb(23,31,36):well;
+      rect(dc,c.x,y,c.w,rh-1,bg);
+      if(!active)evoArtRegion(dc,"ILP2 ChannelMode INS Background.png",16,46,77,22,c.x,y,c.w,rh-1);
+      if(fx>=0)rect(dc,c.x+1,y+2,3,std::max(1,rh-5),on?rgb(100,205,165):rgb(120,128,131));
+      if(rack==RackInserts&&!edit&&i/8==page)rect(dc,c.x+c.w-2,y,2,rh-1,rgb(60,163,175));
+      label(dc,std::to_string(i+1),c.x+6,y,17,rh,10,muted);
+      label(dc,fx>=0?insertName(tr,fx):"--",c.x+26,y,c.w-29,rh,11,on?ink:muted);
+    }
+  }
+  {
+    auto c=body(Aux);const int rh=std::min(36,std::max(9,(c.h-2)/12));
+    for(int i=0;i<12;++i){int y=c.y+i*rh;if(y+rh>c.y+c.h)break;const int send=nuageRouteSend(tr,i);const bool valid=auxSendValid(tr,send),on=valid&&auxValue(tr,send,"B_MUTE",0)<.5;
+      const auto p=sendRead(tr,i,false);rect(dc,c.x,y,c.w,rh-1,i%2?rgb(23,31,36):well);
+      evoArtRegion(dc,"ILP2 Aux Background.png",14,13,223,13,c.x+20,y,c.w-20,rh-1);
+      if(on){const int bw=int(clamp01(p.norm)*(c.w-2));if(bw>0)rect(dc,c.x+1,y+rh-4,bw,3,rgb(95,176,120));}
+      label(dc,std::to_string(i+1),c.x+3,y,20,rh,10,muted);
+      label(dc,valid?auxDestinationName(tr,send):"--",c.x+25,y,std::max(1,c.w-93),rh,11,on?ink:muted);
+      if(valid){label(dc,auxValue(tr,send,"I_SENDMODE",0)!=0?"PRE":"POST",c.x+c.w-66,y,27,rh,9,muted,true);label(dc,p.value.substr(0,p.value.find(" dB")),c.x+c.w-39,y,38,rh,10,on?ink:muted,true);}
+    }
+  }
+  {
+    auto c=body(Pan);const int h=std::min(c.w,c.h);paintEvoFocusPan(dc,tr,panel,{c.x,c.y,c.w,h});
   }
   auto pages=activeKnobset(panel);
   std::string title=edit?"PLUGIN":focusModeName(panel);
   if(edit)title+="  "+std::to_string(PluginEdit::current(panel)+1)+"/"+std::to_string(PluginEdit::count(panel));
   else if(pages.page)title+="  "+std::to_string(*pages.page+1)+"/"+std::to_string(pages.count);
-  label(dc,title,8,top-25,width-16,24,12,ink,true,true);
+  label(dc,title,8,overview.modeTop,width-16,24,12,ink,true,true);
   using F=EvoInline::EncoderFamily;
-  const int rack=unitFocused(panel)?g_unitFocus[panel].rack:RackInserts;
   const auto family=edit||rack==RackInserts?F::Other:rack==RackEQ?F::EQ:rack==RackPre?F::Filter:rack==RackStrip?F::Dynamics:rack==RackSends||rack==RackCues?F::Aux:rack==RackRouting?F::Path:F::Pan;
   const auto style=EvoInline::encoderStyle(family);
   for(int i=0;i<8;++i){
@@ -7931,7 +8065,10 @@ static void paintEvoFocus(HDC dc,int panel,int width,int height){
     if(g_flip&&!edit){auto b=flipBinding(panel,i);p=b.valid()?Param{"F: "+b.title,flipValue(b),flipNorm(b)}:Param{"","--",0.};}
     if(p.title.empty())continue;
     label(dc,p.title,x+4,top+3,w-8,19,11,ink,true,true);
-    paintStripKnob(dc,cx,cy,18,p.norm,base,p.value=="--"?muted:rgb(style.r,style.g,style.b));
+    const std::string sprite=std::string("Knob")+style.family+".bmp";
+    const int step=36+(int)std::lround((clamp01(p.norm)-.5)*54.);
+    const bool drawn=p.value=="--"?evoArt(dc,"Knob Disabled.bmp",cx-18,cy-18,37,37,36):evoArt(dc,sprite.c_str(),cx-18,cy-18,37,37,step);
+    if(!drawn)paintStripKnob(dc,cx,cy,18,p.norm,base,p.value=="--"?muted:rgb(style.r,style.g,style.b));
     label(dc,p.value,x+4,top+72,w-8,19,12,ink,true,true);
     if(sw.available&&w>=100){rect(dc,x+5,cy-10,38,20,sw.on?rgb(225,225,140):rgb(45,54,60));label(dc,sw.label,x+6,cy-10,36,20,9,sw.on?rgb(22,28,30):muted,true,true);}
   }

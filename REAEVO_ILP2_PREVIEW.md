@@ -72,3 +72,17 @@ Inline:
   Unsupported native parameters are blank rather than substituted.
 - Existing legacy menu/desktop implementation remains in source but is
   not exposed as a registered desktop mixer action.
+
+## v0.10 Channel Focus overview
+- One horizontal signal-path overview, left to right: live level meter,
+  dynamics/GR, Path, EQ, 16 insert slots, all 12 Aux sends, pan.
+- Dedicated Channel Mode EQ/dynamics frames and full-size graph plates;
+  preserve aspect ratio, match the EQ frequency/dB plot scales, use the
+  161px pan background with live red dots. Artwork remains optional and
+  external. Reuse individual supplied INS/Aux slot textures without
+  stretching the original multi-row plate over a different row count.
+- Native segmented meters use the existing fast GDI/Direct2D paths; monitor
+  actual GR when the host exports it. Static dynamics transfer previews
+  remain unavailable for unmapped native plugins; no invented curves.
+- Keep native-height colored encoder cells and existing v0.9 MIDI mapping.
+- Added portable geometry tests for aspect ratio, bounds and section order.
