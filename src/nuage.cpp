@@ -26,6 +26,7 @@
 #include "display_d2d.h"
 #include "reaper_plugin.h"
 #include "evo_inline_layout.h"
+#include "evo_selectors.h"
 #include "theme_art.h"
 #include "evo_inline_art.h"
 
@@ -264,6 +265,7 @@ static int g_openRack=-1; // shared across both aligned MixConsole banks
 static bool g_stripMode=false;
 static int g_stripPage=0;
 static int g_evoDynPage=0;
+static int g_evoDynFamily=0; // Comp, Lim, Gate; each owns four inline pages
 static int evoDynRole(int page){static constexpr int roles[]={1,4,0};return roles[std::clamp(page,0,2)];}
 static bool g_routingMode=false,g_rackPreviewMode=false,g_insertMode=false,g_vcaMode=false;
 static int g_insertPage=0,g_vcaPage=0;
@@ -390,7 +392,7 @@ struct KnobsetInfo {int* page;int count,selector;};
 // onto a different button when ALT is released.
 static int g_assignmentSelector=0x2A;
 // Shared physical and touchscreen assignment path.
-static void assignSurfaceRack(int rack,int selector,int source=-1){
+static void assignSurfaceRack(int rack,int selector,int source=-1,int dynFamily=0){
   const int editor=PluginEdit::target(source);
   if(editor>=0)PluginEdit::close(editor,true);
   g_routingMode=rack==RackRouting;g_vcaMode=rack==RackVCA;
@@ -402,7 +404,7 @@ static void assignSurfaceRack(int rack,int selector,int source=-1){
   if(rack==RackRouting)g_routingPage=0;
   else if(rack==RackVCA)g_vcaPage=0;
   else if(rack==RackInserts)g_insertPage=0;
-  else if(rack==RackStrip){g_stripPage=0;g_evoDynPage=0;}
+  else if(rack==RackStrip){g_evoDynFamily=std::clamp(dynFamily,0,2);g_stripPage=evoDynRole(g_evoDynFamily);g_evoDynPage=0;}
   else if(g_auxMode)g_auxPage=0;
   else if(rack==RackPre)g_prePage=0;
   else if(rack==RackEQ){g_eqPage=0;std::memset(g_inlineEQQ,0,sizeof(g_inlineEQQ));}
@@ -413,17 +415,33 @@ static void assignSurfaceRack(int rack,int selector,int source=-1){
 static int currentInlineRack(){
   return g_routingMode?RackRouting:g_vcaMode?RackVCA:g_insertMode?RackInserts:g_stripMode?RackStrip:g_auxMode?(g_cueMode?RackCues:RackSends):g_filterMode?RackPre:g_eqMode?RackEQ:-1;
 }
+static EvoSelectors::Mode evoActiveMode(int unit=-1){
+  using M=EvoSelectors::Mode;
+  if(PluginEdit::active(unit))return M::Plugin;
+  const int rack=unitFocused(unit)?g_unitFocus[unit].rack:currentInlineRack();
+  switch(rack){
+    case -1:return M::Pan;
+    case RackRouting:return M::Path;
+    case RackEQ:return M::EQ;
+    case RackPre:return M::Filters;
+    case RackSends:return M::Aux;
+    case RackCues:return M::AuxB;
+    case RackInserts:return M::Plugin;
+    case RackStrip:return g_evoDynFamily==0?M::Comp:g_evoDynFamily==1?M::Lim:M::Gate;
+    default:return M::Other;
+  }
+}
 static KnobsetInfo activeKnobset(int unit=-1){
   if(unitFocused(unit)){
     auto& f=g_unitFocus[unit];const int r=f.rack;
     const int sel=r==RackRouting||r==RackPre?0x28:r==RackVCA||r==RackStrip?0x2D:r==RackInserts?0x2B:r==RackSends||r==RackCues?0x29:r==RackEQ?0x2C:0x2A;
-    const int count=r==RackStrip?3:r<0?3:r==RackInserts?2:1;
+    const int count=r<0?3:r==RackInserts?2:1;
     return {&f.page,count,sel};
   }
   if(g_routingMode)return {&g_routingPage,1,0x28};
   if(g_vcaMode)return {&g_vcaPage,4,0x2D};
   if(g_insertMode)return {&g_insertPage,16,0x2B};
-  if(g_stripMode)return {&g_evoDynPage,12,0x2D};
+  if(g_stripMode)return {&g_evoDynPage,4,0x2D};
   if(g_auxMode)return {&g_auxPage,g_cueMode?4:8,0x29};
   if(g_filterMode)return {&g_prePage,3,0x28};
   if(g_eqMode)return {&g_eqPage,8,0x2C};
@@ -457,7 +475,37 @@ static bool stepKnobsetPage(int delta,int source=-1){
   if(handled)redrawNuageRacks();
   return handled;
 }
+static void pressEvoMode(EvoSelectors::Mode mode,int source){
+  using M=EvoSelectors::Mode;
+  if(mode==M::Other)return;
+  const int editor=PluginEdit::target(source);
+  if(mode==M::Plugin&&editor>=0){
+    PluginEdit::setPage(editor,EvoSelectors::wrapPage(PluginEdit::current(editor),PluginEdit::count(editor),isAltHeld()));
+    redrawNuageRacks();return;
+  }
+  if(editor<0&&mode==evoActiveMode()){
+    auto cycle=[&](KnobsetInfo k){if(k.page)*k.page=EvoSelectors::wrapPage(*k.page,k.count,isAltHeld());};
+    cycle(activeKnobset());
+    if(unitFocused(g_focusOwner))cycle(activeKnobset(g_focusOwner));
+    redrawNuageRacks();return;
+  }
+  int rack=-1,selector=0x2A,family=0;
+  switch(mode){
+    case M::Path:rack=RackRouting;selector=0x28;break;
+    case M::EQ:rack=RackEQ;selector=0x2C;break;
+    case M::Filters:rack=RackPre;selector=0x28;break;
+    case M::Aux:rack=RackSends;selector=0x29;break;
+    case M::AuxB:rack=RackCues;selector=0x29;break;
+    case M::Comp:case M::Lim:case M::Gate:
+      rack=RackStrip;selector=0x2D;family=mode==M::Comp?0:mode==M::Lim?1:2;break;
+    case M::Plugin:rack=RackInserts;selector=0x2B;break;
+    default:break;
+  }
+  if(mode!=M::Plugin)for(int u=0;u<2;++u)if(PluginEdit::active(u))PluginEdit::close(u,true);
+  assignSurfaceRack(rack,selector,source,family);
+}
 static int knobsetLED(int note,int unit){
+  if(note>=0x28&&note<=0x2D)return 0;
   const int editor=PluginEdit::target(unit);
   if(editor>=0&&(PluginEdit::active(unit)||unit<0||note==0x30||note==0x31||(note>=0x36&&note<=0x3D))){
     const int page=PluginEdit::current(editor),count=PluginEdit::count(editor);
@@ -470,14 +518,6 @@ static int knobsetLED(int note,int unit){
   if(note==0x32)return g_flip?127:0;
   if(note==0x33)return unitFocused(unit)?127:0;
   const auto k=activeKnobset(unit);
-  if(note>=0x28&&note<=0x2D){
-    if(!k.page)return 0;
-    const int rack=unitFocused(unit)?g_unitFocus[unit].rack:currentInlineRack();
-    // Full-brightness note velocity works on hardware which does not
-    // implement the MCU velocity-1 flashing convention.
-    const int selector=(rack==currentInlineRack())?g_assignmentSelector:k.selector;
-    return note==selector?127:0;
-  }
   if(note==0x30||note==0x31){
     const auto canStep=[&](KnobsetInfo info){
       return info.page&&(note==0x30?*info.page>0:*info.page+1<info.count);
@@ -4373,14 +4413,14 @@ static const StripXML::Parameter* evoDynProfile(MediaTrack* tr,int role,int inde
   return id?m->param(id):nullptr;
 }
 static Param getInlineStrip(MediaTrack* tr){
-  const int role=evoDynRole(g_evoDynPage/4),fx=stripModuleFX(tr,role);
-  const auto* p=evoDynProfile(tr,role,g_evoDynPage%4,isAltHeld());
+  const int role=evoDynRole(g_evoDynFamily),fx=stripModuleFX(tr,role);
+  const auto* p=evoDynProfile(tr,role,g_evoDynPage,isAltHeld());
   if(!p)return {stripSpecs[role].title,"--",0.};
   return stripMappedRead(tr,fx,p);
 }
 static void changeInlineStrip(MediaTrack* tr,int ticks){
-  const int role=evoDynRole(g_evoDynPage/4),fx=stripModuleFX(tr,role);
-  const auto* profile=evoDynProfile(tr,role,g_evoDynPage%4,isAltHeld());
+  const int role=evoDynRole(g_evoDynFamily),fx=stripModuleFX(tr,role);
+  const auto* profile=evoDynProfile(tr,role,g_evoDynPage,isAltHeld());
   const int p=stripParam(tr,fx,profile);
   if(p>=0&&apiFXNormalized&&apiFXSetNormalized)
     qFXWrite(tr,fx,p,stripStep(apiFXNormalized(tr,fx,p),ticks,profile),false,profile,ticks,isShiftHeld());
@@ -6053,8 +6093,8 @@ static EncoderSwitch encoderSwitch(MediaTrack* tr,int panel,int strip){
     return {"ON",apiFXGetEnabled!=nullptr,apiFXGetEnabled&&apiFXGetEnabled(tr,fx)};
   }
   if(g_stripMode){
-    const int role=evoDynRole(g_evoDynPage/4),fx=stripModuleFX(tr,role);
-    if(g_evoDynPage%4||isAltHeld())return {};
+    const int role=evoDynRole(g_evoDynFamily),fx=stripModuleFX(tr,role);
+    if(g_evoDynPage||isAltHeld())return {};
     return {"IN",stripAvailable(tr,fx,role),stripOn(tr,fx,role)};
   }
   if(g_auxMode){
@@ -6164,7 +6204,7 @@ static FocusCell focusCell(MediaTrack* tr,int unit,int index){
     c.param=nuageEQParam(tr,fx,band,eqFieldSuffix(k));return c;
   }else if(rack==RackStrip){
     if(index>=4)return c;
-    const int role=evoDynRole(f.page);
+    const int role=evoDynRole(g_evoDynFamily);
     c.fx=stripModuleFX(tr,role);c.rack=RackStrip;c.slot=role;
     const auto* p=evoDynProfile(tr,role,index,isAltHeld());
     c.kind=FocusFX;c.title=p?p->label:stripSpecs[role].title;
@@ -6291,8 +6331,8 @@ static FlipBinding flipBinding(int unit,int strip){
   }else if(g_routingMode&&!isAltHeld()){
     b.fx=trimFX(tr);b.param=b.fx>=0?0:-1;b.title="TRIM";
   }else if(g_stripMode){
-    const int role=evoDynRole(g_evoDynPage/4);
-    const auto* p=evoDynProfile(tr,role,g_evoDynPage%4,isAltHeld());
+    const int role=evoDynRole(g_evoDynFamily);
+    const auto* p=evoDynProfile(tr,role,g_evoDynPage,isAltHeld());
     b.fx=stripModuleFX(tr,role);b.param=stripParam(tr,b.fx,p);
     b.title=p?p->label:stripSpecs[role].title;b.responseRole=role;
     if(p){b.steps=p->choices;b.minChoice=p->minChoice;}
@@ -6528,7 +6568,7 @@ static void pressFocus(int panel,int strip){
 }
 static const char* focusModeName(int unit){
   const auto& f=g_unitFocus[unit];
-  if(f.rack==RackStrip)return stripSpecs[evoDynRole(f.page)].title;
+  if(f.rack==RackStrip)return stripSpecs[evoDynRole(g_evoDynFamily)].title;
   return f.rack>=0&&f.rack<RackCount?g_rackNames[f.rack]:"PAN";
 }
 // N8 UserPreferences.xml mixer-racks.* palette. Use actual assignment
@@ -7052,7 +7092,7 @@ static bool beginStripBody(HWND hwnd,int panel,int px,int py,bool focus){
   return false;
 }
 static void paintFocusDynamicsKnobs(HDC dc,MediaTrack* tr,int panel,int x,int y,int w,int h,COLORREF base,COLORREF ink){
-  const int active=evoDynRole(g_unitFocus[panel].page),hh=std::clamp(h/14,12,20);
+  const int active=evoDynRole(g_evoDynFamily),hh=std::clamp(h/14,12,20);
   const auto order=stripOrder(tr);
   for(int j=0;j<6;++j){
     const int m=order[j],left=x+j*w/6,right=x+(j+1)*w/6,cw=right-left;
@@ -7821,7 +7861,7 @@ static void paintEvoInline(HDC dc,int panel,int width,int height,const std::arra
     const int gt=l.graphTop+Y(4),nh=l.nameTop,gh=nh-gt-Y(5);
     const bool eq=g_eqMode||g_filterMode,dyn=g_stripMode;
     if(eq)paintNuageEQGraph(dc,tr,channelEQFX(tr),x+inset+3,gt,inner-6,gh-3,g_filterMode,true);
-    else if(dyn)paintStripResponse(dc,tr,evoDynRole(g_evoDynPage/4),x+inset+3,gt,inner-6,gh-3,base,ink,true);
+    else if(dyn)paintStripResponse(dc,tr,evoDynRole(g_evoDynFamily),x+inset+3,gt,inner-6,gh-3,base,ink,true);
     else {
       // One graph face, coordinate inset and dot renderer for both kinds
       // of panner. Native stereo controls have only a horizontal axis.
@@ -9558,7 +9598,7 @@ static void model(){
    add(204,137,190,40,"PAGES 9 - 16","",pageCount>8?FaderBase+17:0,upperPages&&pageCount>8);
    add(398,137,190,40,"PREVIOUS","",ready&&pg>0?FaderBase+18:0,pg>0);
    add(592,137,198,40,"NEXT","",ready&&pg+1<pageCount?FaderBase+19:0,pg+1<pageCount);
-   const char* labels[]={"METER","VCA","PRE","ROUTING","PAN","SENDS","CUES","INSERT","DYN","EQ","QUICK CTRL","EDIT"};
+   const char* labels[]={"METER","VCA","FILTERS","PATH","PAN","AUX 1-8","AUX 9-12","PLUGIN","DYN","EQ","QUICK CTRL","EDIT"};
    const int racks[]={-99,RackVCA,RackPre,RackRouting,-1,RackSends,RackCues,RackInserts,RackStrip,RackEQ,-98,-97};
    const COLORREF colors[]={rgb(100,112,120),rgb(133,171,191),rgb(47,191,47),rgb(133,171,191),rgb(191,47,47),rgb(47,119,191),rgb(47,191,167),rgb(47,191,191),rgb(191,95,47),rgb(35,140,35),rgb(100,112,120),rgb(133,171,191)};
    for(int i=0;i<12;++i){
@@ -10215,6 +10255,7 @@ class ILP2Surface final:public IReaperControlSurface{
   int lastSelectUnit=-1,lastSelectStrip=-1;
   DWORD lastSelectAt=0;
   bool selectHeld[2][8]{};
+  EvoSelectors::Buttons evoButtons;
   static constexpr DWORD SelectDoublePressMs=350;
   void resetSelectDoublePress(){lastSelectPress.set(nullptr);lastSelectUnit=lastSelectStrip=-1;lastSelectAt=0;}
   int transportLastCtrl=-1,transportLastShift=-1;
@@ -10525,12 +10566,15 @@ class ILP2Surface final:public IReaperControlSurface{
       const int ctrl=isCtrlHeld()?127:0;
       if(u.lastCtrl!=ctrl){u.output->Send(0x90,0x48,(unsigned char)ctrl,-1);u.lastCtrl=ctrl;}
       for(int strip=0;strip<8;++strip){
+        const auto selectorMode=evoActiveMode(unit);
+        const bool selectorOn=strip==0?evoButtons.blue():strip==7?isAltHeld():EvoSelectors::buttonForMode(selectorMode)==strip;
+        light(unit,strip,0,strip,selectorOn);
         MediaTrack* t=trackAt(g_bank+unit*8+strip);
         const auto binding=g_flip?flipBinding(unit,strip):FlipBinding{};
         if(!t){
           sendLCD(unit,0,strip,g_flip&&binding.valid()?"FLIP":"");
           sendLCD(unit,1,strip,g_flip&&binding.valid()?(u.touched[strip]?flipValue(binding):binding.title):"");
-          for(int c=0;c<4;++c)light(unit,strip,c,
+          for(int c=1;c<4;++c)light(unit,strip,c,
               (c==0?0:c==1?8:c==2?16:24)+strip,false);
           // Explicitly park a banked-out QCon fader at the bottom.
           // Send only on transition, so we do not flood the MIDI port.
@@ -10547,7 +10591,6 @@ class ILP2Surface final:public IReaperControlSurface{
         const double vol=surfaceVolume(t);
         sendLCD(unit,0,strip,g_flip?"FLIP":bypass?"Bypass":modeText(mode));
         sendLCD(unit,1,strip,g_flip?(u.touched[strip]?flipValue(binding):binding.valid()?binding.title:"--"):u.touched[strip]?levelText(vol):trackName(t,g_bank+unit*8+strip));
-        light(unit,strip,0,strip,!bypass&&(mode==2||mode==3||mode==4||mode==5));
         light(unit,strip,1,8+strip,apiGetVal&&apiGetVal(t,"I_SOLO")>0.5);
         light(unit,strip,2,16+strip,apiGetVal&&apiGetVal(t,"B_MUTE")>0.5);
         light(unit,strip,3,24+strip,apiGetVal&&apiGetVal(t,"I_SELECTED")>0.5);
@@ -10812,14 +10855,10 @@ class ILP2Surface final:public IReaperControlSurface{
       }
       return true;
     }
-    if(down&&note>=0x28&&note<=0x31&&g_eqDrag.hwnd)finishEQDrag();
-    if(down&&g_routeMenu.open&&((note>=0x28&&note<=0x31)))closeRouteMenu();
+    if(down&&note>=0x2E&&note<=0x31&&g_eqDrag.hwnd)finishEQDrag();
+    if(down&&g_routeMenu.open&&((note>=0x2E&&note<=0x31)))closeRouteMenu();
     if(note>=0x28&&note<=0x2D){
-      if(down){
-        const bool alt=isAltMomentary();
-        const int rack=note==0x28?(alt?RackPre:RackRouting):note==0x29?(alt?RackCues:RackSends):note==0x2A?-1:note==0x2B?(alt?RackStrip:RackInserts):note==0x2C?(alt?RackPre:RackEQ):(alt?RackVCA:RackStrip);
-        if(!RackBypass::shortcut(rack))assignSurfaceRack(rack,note,source);
-      }
+      return true; // EVO assignment lives on the REC row.
     }else if(note==0x30||note==0x31){
       if(down){const int delta=note==0x30?-1:1;if(!stepKnobsetPage(delta,source)&&!g_rackPreviewMode)bankBy(delta);}
     }else if(note==0x2E||note==0x2F){
@@ -11113,6 +11152,19 @@ class ILP2Surface final:public IReaperControlSurface{
     if(!event || event->size<3)return;
     const unsigned char *m=event->midi_message;
     const int status=m[0]&0xF0;
+    if(EvoSelectors::isRecordNote(m[0],m[1])){
+      const int button=m[1];
+      const bool down=status==0x90&&m[2]!=0;
+      const bool rising=evoButtons.update(unit,button,down);
+      if(rising&&button!=0){
+        markAltUsed();
+        finishEQDrag();closeRouteMenu();
+        if(button==7)g_altLatched=!g_altLatched;
+        else pressEvoMode(EvoSelectors::modeForButton(button,evoButtons.blue()),unit);
+      }
+      redrawNuageRacks();
+      return;
+    }
     if(processGlobalMCU(unit,event))return;
     // Standard MCU VPOT encoders: relative CC 0x10..0x17.
     if(status==0xB0&&(m[0]&0x0F)==0&&m[1]>=0x10&&m[1]<=0x17){
@@ -11156,7 +11208,7 @@ class ILP2Surface final:public IReaperControlSurface{
       if(g_rackPreviewMode)return;
       if(status==0x90&&m[2]!=0&&g_stripMode){
         auto* tr=trackAt(g_bank+unit*8+strip);
-        if(g_evoDynPage%4==0&&!isAltHeld())toggleStrip(tr,evoDynRole(g_evoDynPage/4));
+        if(g_evoDynPage==0&&!isAltHeld())toggleStrip(tr,evoDynRole(g_evoDynFamily));
         redrawNuageRacks();
       }else if(status==0x90&&m[2]!=0&&g_auxMode){
         MediaTrack* track=trackAt(g_bank+unit*8+strip);
@@ -11248,14 +11300,7 @@ class ILP2Surface final:public IReaperControlSurface{
     if(group>0x18)return;
     MediaTrack* t=trackAt(g_bank+unit*8+strip);
     if(!t)return;
-    if(group==0){
-      if(apiSetAutoMode){
-        const int cycle[]{0,1,2,4,5,3};
-        int old=apiGetAutoMode?apiGetAutoMode(t):0;
-        int next=0;
-        for(int k=0;k<6;++k)if(cycle[k]==old){next=cycle[(k+1)%6];break;}
-        qAuto(t,next);
-      }
+    if(group==0){return; // REC notes never write a track or automation state.
     }else if(group==8){
       if(apiSoloChange)qSolo(t,apiGetVal&&apiGetVal(t,"I_SOLO")>0.5?0:1);
     }else if(group==16){

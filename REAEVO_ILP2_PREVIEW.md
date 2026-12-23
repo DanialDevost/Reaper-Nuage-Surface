@@ -46,3 +46,10 @@ Inline:
 - Standalone top-level six-band ReaEQ renamed `Evo EQ` (bands 1–4 EQ, 5–6 low/high cut). The EQ graph is yellow. Inline pages 1–4 gain/Alt frequency, 5–8 gain/Alt Q, with supported XML switch equivalents.
 - Named top-level `Evo Dynamics` container with ReaComp, ReaLimit, ReaGate. Inline pages 1–4 compressor, 5–8 limiter, 9–12 gate (Shift+F1–F4 for the last four); focus pages use the corresponding four physical encoders. Supported native parameters use the existing validated host-ID maps and response curves. Unavailable EVO-only controls are blank; no unrelated plug-in is substituted. ReaLimit release is a rate, not a time.
 - FX instances are user-provisioned; the surface does not create them. The inherited desktop mixer and separate touchscreen panels are not fully migrated in this pass.
+
+## v0.8 EVO selector row
+- The eight MCU channel REC buttons are physical Blue, Path/Pan, EQ/Filt, Aux, Comp, Lim, Gate and Alt respectively, on both units.
+- Hold Blue for Path, Filters, Aux B (9–12) and Plugin (insert selection/edit); otherwise the paired buttons select Pan, EQ, Aux A and Comp. Alt latches independently; encoder controls use its existing alternate parameter layer.
+- Press an active selector again to cycle its pages; Alt+active selector cycles backwards, wrapping in both directions. Blue must be held when addressing an alternate knobset. In an active plug-in editor, Blue+Comp cycles the editor pages. F-key and previous/next commands remain available.
+- Comp, Lim and Gate each have four inline pages and one focused page, rather than a combined twelve-page sequence.
+- REC-row LEDs display selector/modifier state even on empty banks, not track automation state. The old MCU assignment buttons are inactive. Recording and automation remain accessible via REAPER and the separate touchscreen controls.
