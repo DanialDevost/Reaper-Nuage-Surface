@@ -71,7 +71,11 @@ inline std::array<int,10> buttons(Page page,int bank=0){
  case Page::Mix:return {305,306,307,308,309,314,408,409,414,507};
  case Page::Automation:return {305,306,307,308,309,513,514,311,312,304};
  case Page::Routing:return {305,306,307,308,309,412,508,509,510,605};
- case Page::Faders:return {305,306,307,308,309,-(1+bank*5),-(2+bank*5),-(3+bank*5),-(4+bank*5),-(5+bank*5)};
+ case Page::Faders:{
+  std::array<int,10> out={305,306,307,308,309,0,0,0,0,0};
+  for(int i=0;i<5;++i){int aux=bank*5+i+1;if(aux<=12)out[i+5]=-aux;}
+  return out;
+ }
  }
  return {};
 }
@@ -85,5 +89,5 @@ inline std::string fallback(int id){
 }
 inline bool isMode(int id){return id>=305&&id<=309;}
 inline int modeIndex(int id){switch(id){case 305:return 0;case 306:return 1;case 307:return 2;case 308:return 3;case 309:return 5;default:return -1;}}
-inline bool isSupported(int id){return isMode(id)||id==606||id==607||id==410||id==411||id==506||id==513||id==514||id==409||id==508||id==314||id==414||id==507||id<0;}
+inline bool isSupported(int id){return isMode(id)||id==606||id==607||id==410||id==411||id==506||id==513||id==514||id==409||id==508||id<0;}
 }
