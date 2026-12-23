@@ -4,7 +4,7 @@
 namespace ReaVoPadWindow {
 struct Result {HWND frame=nullptr,canvas=nullptr;const char* stage="not started";DWORD error=0;};
 inline bool registerClass(HINSTANCE module,const wchar_t* name,WNDPROC proc,bool frame,DWORD& error){
- WNDCLASSW wc{};wc.hInstance=module;wc.lpfnWndProc=proc;wc.lpszClassName=name;
+ WNDCLASSW wc{};wc.style=CS_DBLCLKS;wc.hInstance=module;wc.lpfnWndProc=proc;wc.lpszClassName=name;
  wc.hCursor=LoadCursorW(nullptr,MAKEINTRESOURCEW(32512));
  if(frame)wc.hbrBackground=(HBRUSH)GetStockObject(BLACK_BRUSH);
  if(RegisterClassW(&wc))return true;
@@ -14,7 +14,7 @@ inline bool registerClass(HINSTANCE module,const wchar_t* name,WNDPROC proc,bool
  error=0;return true;
 }
 inline RECT defaultBounds(HWND host,int w,int h){
- RECT outer{0,0,w,h};AdjustWindowRectEx(&outer,WS_OVERLAPPEDWINDOW,FALSE,WS_EX_APPWINDOW);
+ RECT outer{0,0,w,h};AdjustWindowRectEx(&outer,(WS_POPUP|WS_THICKFRAME|WS_MAXIMIZEBOX|WS_SYSMENU),FALSE,WS_EX_APPWINDOW);
  const int ow=outer.right-outer.left,oh=outer.bottom-outer.top;
  HMONITOR mon=MonitorFromWindow(host,MONITOR_DEFAULTTOPRIMARY);MONITORINFO info{};info.cbSize=sizeof(info);
  if(!GetMonitorInfoW(mon,&info))return {100,100,100+ow,100+oh};
@@ -40,7 +40,7 @@ inline Result create(HINSTANCE module,const wchar_t* frameClass,const wchar_t* c
  v.stage="register canvas";if(!registerClass(module,canvasClass,canvasProc,false,v.error))return v;
  v.stage="register frame";if(!registerClass(module,frameClass,frameProc,true,v.error))return v;
  v.stage="create frame";SetLastError(0);
- v.frame=CreateWindowExW(WS_EX_APPWINDOW,frameClass,L"ReaVo Pad",WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,
+ v.frame=CreateWindowExW(WS_EX_APPWINDOW,frameClass,L"ReaVo Pad",(WS_POPUP|WS_THICKFRAME|WS_MAXIMIZEBOX|WS_SYSMENU)|WS_CLIPCHILDREN,
    r.left,r.top,r.right-r.left,r.bottom-r.top,nullptr,nullptr,module,nullptr);
  if(!v.frame){v.error=GetLastError();return v;}
  v.stage="create canvas";SetLastError(0);
