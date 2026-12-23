@@ -26,3 +26,9 @@ add_test(NAME control_room_persistence COMMAND control_room_persistence_test)
 # Pure desktop viewport geometry test, no host runtime required.
 add_executable(desktop_mixer_layout_test tests/desktop_mixer_layout_test.cpp)
 add_test(NAME desktop_mixer_layout COMMAND desktop_mixer_layout_test)
+
+add_executable(evo_inline_layout_test tests/evo_inline_layout_test.cpp)
+add_test(NAME evo_inline_layout COMMAND evo_inline_layout_test)
+
+add_executable(evo_selectors_test tests/evo_selectors_test.cpp)
+add_test(NAME evo_selectors COMMAND evo_selectors_test)
