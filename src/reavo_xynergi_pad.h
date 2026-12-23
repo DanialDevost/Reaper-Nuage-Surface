@@ -179,12 +179,12 @@ static void peakBar(HDC dc,int x,int y,int w,int h,double amp){
 static void draw(HDC dc){
  fillBox(dc,{0,0,W,H},background);
  art(dc,"Dream II/Marquee.bmp",marquee);
- for(int i=0;i<7;++i)keyFace(dc,mode(i),modeNames[i],modeIndex==i);
- keyFace(dc,previous,"<",false,bank>0);keyFace(dc,next,">",false,bank+1<bankCount());
- keyFace(dc,alt,"ALT",alternate,modeIndex==1||modeIndex==2||modeIndex==3);
- keyFace(dc,page,std::to_string(bank+1)+" / "+std::to_string(bankCount()),false);
- keyFace(dc,reload,"Reload Art",false);
  MediaTrack* tr=trackSelected();const bool ready=routeValid(tr)&&apiGetVal;
+ for(int i=0;i<10;++i)paintMixerKey(dc,i,tr);
+ keyFace(dc,mode(5),mixPage==ReaVoMixKeys::Page::Faders?"NEXT AUX":(panPreToggle?"PRE":"PAN"),
+  mixPage==ReaVoMixKeys::Page::Faders||modeIndex==4||modeIndex==6);
+ keyFace(dc,reload,mixPage==ReaVoMixKeys::Page::Root?"MORE":"BACK",
+  mixPage!=ReaVoMixKeys::Page::Root);
  graphFace(dc,tr);
  if(!art(dc,"MFX4/Signal path background.bmp",path)){
   fillBox(dc,path,surface);fillBox(dc,track,RGB(14,18,18));fillBox(dc,routing,RGB(14,18,18));
@@ -236,6 +236,7 @@ static void draw(HDC dc){
  darkField(dc,in,ready?nuageInputRoute(tr):"",11);darkField(dc,out,ready?std::to_string(channelCount(tr))+" CH":"",11);
  Box help{info.x+8,info.y+103,info.w-16,60};if(!art(dc,"MFX4/Help Background.bmp",help))fillBox(dc,help,RGB(235,235,235));
  if(!ReaVoPadArt::available())txt(dc,help,"Install Pad assets",12,ink);
+ else if(!mixMessage.empty())txt(dc,{help.x+4,help.y+2,help.w-8,help.h-4},mixMessage,10,ink);
  for(int i=0;i<8;++i){auto b=encoder(i);auto& c=controls[i];
   fillBox(dc,b,edge);fillBox(dc,{b.x+2,b.y+2,b.w-4,b.h-4},RGB(195,195,218));
   bool has=MasterMFD::valid(c.value);
@@ -264,8 +265,9 @@ static void paint(HWND hwnd){
  EndPaint(hwnd,&ps);
 }
 static int hit(int x,int y){
- for(int i=0;i<7;++i)if(contains(mode(i),x,y))return 100+i;
- if(contains(previous,x,y))return 110;if(contains(next,x,y))return 111;if(contains(alt,x,y))return 112;if(contains(reload,x,y))return 113;
+ for(int i=0;i<10;++i)if(contains(mixerSoftBox(i),x,y))return i<5?200+i:210+i-5;
+ if(contains(mode(5),x,y))return 220;
+ if(contains(reload,x,y))return 221;
  for(int i=0;i<8;++i){if(contains(encoder(i),x,y))return i;if(contains(key(i),x,y))return 20+i;if(contains(bus(i),x,y))return 40+i;}
  if(contains(mainBus,x,y))return 50;
  if(contains(state(0),x,y))return 61;if(contains(state(1),x,y))return 60;if(contains(state(4),x,y))return 62;if(contains(fader,x,y))return 80;
@@ -338,7 +340,7 @@ static bool open(bool resetPosition=false){
   resize();InvalidateRect(canvas,nullptr,FALSE);startupStatus("existing Pad shown",0);return IsWindowVisible(window)!=FALSE;
  }
  getCursor=(decltype(getCursor))g_host->GetFunc("GetCursorPositionEx");getPlay=(decltype(getPlay))g_host->GetFunc("GetPlayPositionEx");formatPos=(decltype(formatPos))g_host->GetFunc("format_timestr_pos");
- inspectReference();modeIndex=1;bank=0;alternate=false;gpuFailed=false;
+ inspectReference();modeIndex=1;bank=0;alternate=false;mixPage=ReaVoMixKeys::Page::Root;faderPage=0;panPreToggle=false;gpuFailed=false;
  auto ini=windowSettingsPath();const RECT fallback=ReaVoPadWindow::defaultBounds(g_host->hwnd_main,W,H);
  RECT bounds{(LONG)GetPrivateProfileIntA("XynergiPad","Left",fallback.left,ini.c_str()),(LONG)GetPrivateProfileIntA("XynergiPad","Top",fallback.top,ini.c_str()),(LONG)GetPrivateProfileIntA("XynergiPad","Right",fallback.right,ini.c_str()),(LONG)GetPrivateProfileIntA("XynergiPad","Bottom",fallback.bottom,ini.c_str())};
  if(resetPosition||!ReaVoPadWindow::usableBounds(bounds))bounds=fallback;
@@ -376,5 +378,5 @@ static void unregisterAction(){
  if(g_host&&actionRegistered)g_host->Register("-gaccel",&showAccel);
  hookRegistered=actionRegistered=false;showCommand=0;
 }
-static void close(){retryPending=false;cancel();if(window&&IsWindow(window)){save();DestroyWindow(window);}window=canvas=nullptr;g_gpu[2].reset();g_gpuActive[2]=false;controls={};buses={};ReaVoPadArt::clear();UnregisterClassW(L"ReaVoWidePadCanvasV15",g_dll);UnregisterClassW(L"ReaVoWidePadFrameV15",g_dll);}
+static void close(){retryPending=false;cancel();if(window&&IsWindow(window)){save();DestroyWindow(window);}window=canvas=nullptr;g_gpu[2].reset();g_gpuActive[2]=false;controls={};buses={};mixBindings.clear();mixArt.clear();ReaVoPadArt::clear();UnregisterClassW(L"ReaVoWidePadCanvasV15",g_dll);UnregisterClassW(L"ReaVoWidePadFrameV15",g_dll);}
 }
