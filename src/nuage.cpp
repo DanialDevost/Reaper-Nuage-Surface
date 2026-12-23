@@ -29,6 +29,7 @@
 #include "evo_channel_layout.h"
 #include "evo_selectors.h"
 #include "evo_master_bank.h"
+#include "reavo_pad_layout.h"
 #include "theme_art.h"
 #include "evo_inline_art.h"
 
@@ -9291,7 +9292,7 @@ static void clickBinding(const Binding& b){
  else if(b.kind==BModule)toggleStrip(b.track,b.logical);
  else if(b.kind==BFX&&b.sw&&b.param==reaGlobal&&surfaceReaEQ(b.track,b.fx))RackBypass::toggle(b.track,RackEQ);
  else if(b.kind==BFX&&b.sw)write(b,active(b)?0.:1.);
- else if(b.kind==BSend&&b.sw){if(b.preSwitch||isShiftHeld()||(GetKeyState(VK_SHIFT)&0x8000))toggleSendPre(b.track,b.logical);else toggleRouteMute(b.track,b.logical);}
+ else if(b.kind==BSend&&b.sw){if(b.preSwitch||(b.logical<12&&(isShiftHeld()||(GetKeyState(VK_SHIFT)&0x8000))))toggleSendPre(b.track,b.logical);else toggleRouteMute(b.track,b.logical);}
  else if(b.kind==BInsert){if(b.sw)toggleInsert(b.track,b.logical);else openInsertEditor(b.track,b.logical);}
 }
 static bool graphPage(){return page==0&&(sub==1||sub==2||sub==5);}
@@ -9312,7 +9313,7 @@ static bool beginPanJoystick(int x,int y){
  if(page!=0||sub!=5)return false;
  MediaTrack* tr=selected();const int fx=surroundPanFX(tr);if(fx<0||!routeValid(tr))return false;
  for(int view=0;view<2;++view){
-  const int left=17+view*334,side=188,gx=left+(323-side)/2,gy=163+(196-side)/2;
+  const int left=14+view*192,side=152,gx=left+(186-side)/2,gy=128+(160-side)/2;
   if(x<gx||x>=gx+side||y<gy||y>=gy+side)continue;
   const bool mono=nuagePanInputCount(tr,fx)==1;
   const int px=mono?exactPanParam(tr,fx,"in 1 X"):panParameter(tr,fx,0,0);
@@ -9502,7 +9503,7 @@ static void clickModel(){
 #include "control_room_mfd.h"
 static void refresh(bool force);
 #include "soft_keys_mfd.h"
-static void model(){
+static void legacyModel(){
  RenderCacheScope cache;
  bindings.clear();
  cells.clear();
@@ -9811,6 +9812,8 @@ static void model(){
  }
 }
 
+#include "reavo_pad_model.h"
+
 // Include the graph's complete live state, not just the currently visible
 // parameter bank. A change on a QCon or plug-in GUI must refresh the MFD
 // even when its corresponding parameter is not in the bottom eight cells.
@@ -9819,22 +9822,22 @@ static void graphSignature(std::string& sig){
    for(int d=0;d<2;++d){auto it=bindings.find(600+d);if(it!=bindings.end()&&routeValid(it->second.track))sig+="|crmeter:"+it->second.trackGuid+":"+std::to_string(channelCount(it->second.track));}
  }
 
- if(page==0&&(graphPage()||sub==0)){MediaTrack* t=selected();if(routeValid(t))sig+="|meter:"+focusGuid(t)+":"+std::to_string(channelCount(t));}
- if(!graphPage())return;
+ if(page==0){MediaTrack* t=selected();if(routeValid(t))sig+="|meter:"+focusGuid(t)+":"+std::to_string(channelCount(t));}
+ if(page!=0||!(graphPage()||sub==0||sub==7))return;
  RenderCacheScope cache;
  MediaTrack* tr=selected();sig+="|graph:"+std::to_string(sub)+":"+std::to_string(processingPage)+":"+focusGuid(tr);
  if(!routeValid(tr)||!apiFXNormalized)return;
- const int fx=sub==5?surroundPanFX(tr):sub==1?channelEQFX(tr):stripModuleFX(tr,std::clamp(processingPage,0,4));
+ const int fx=(sub==5||sub==0)?surroundPanFX(tr):(sub==1||sub==7)?channelEQFX(tr):stripModuleFX(tr,std::clamp(processingPage,0,4));
  sig+=":"+std::to_string(fx);
  if(sub==2){for(int m:stripOrder(tr)){sig+=":"+std::to_string(m);if(m==5)continue;const int f=stripModuleFX(tr,m);sig+=":"+std::to_string(f)+":"+stripTitle(tr,m)+":"+std::to_string(stripOn(tr,f,m));if(f>=0&&apiFXNumParams)for(int p=0;p<apiFXNumParams(tr,f);++p)sig+=":"+std::to_string(apiFXNormalized(tr,f,p));}return;}
  if(fx<0){
-   if(sub==5){const auto p=nativePanState(tr);sig+=":"+std::to_string(p.mode)+":"+std::to_string(p.first)+":"+std::to_string(p.second);}
+   if(sub==5||sub==0){const auto p=nativePanState(tr);sig+=":"+std::to_string(p.mode)+":"+std::to_string(p.first)+":"+std::to_string(p.second);}
    return;
  }
  if(apiFXGUID){if(const GUID* id=apiFXGUID(tr,fx))sig.append(reinterpret_cast<const char*>(id),sizeof(GUID));}
  sig+=apiFXGetEnabled&&!apiFXGetEnabled(tr,fx)?"off":"on";
  auto append=[&](int p){if(p>=0){sig+=":"+std::to_string(apiFXNormalized(tr,fx,p));}};
- if(sub==1){
+ if(sub==1||sub==7){
   append(preParam(tr,fx,"EQ Enabled"));
    const int pf=channelPreFX(tr);sig+="|pre:"+std::to_string(pf);
    if(pf>=0){if(apiFXGUID){if(const GUID* id=apiFXGUID(tr,pf))sig.append(reinterpret_cast<const char*>(id),sizeof(GUID));}
@@ -9860,7 +9863,7 @@ static void refresh(bool force=false){
  if(!window||!IsWindowVisible(window)||IsIconic(window))return;
  if(pickerOpen()&&!pickerValid())closePicker();
  refreshRackPalette();
- model();std::string sig=std::to_string(g_rackTintRevision)+"|";if(page==2){const auto p=AutomationPanel::palette();sig+=std::to_string(p.bg)+":"+std::to_string(p.ink)+"|";}if(page==4&&sub==1&&cursor)sig+=std::to_string(cursor(nullptr));if(page==1)for(const auto& id:gridGUIDs){sig+=id;sig+='|';}for(const auto& c:cells){sig+=c.name;sig+='|';sig+=c.value;sig+=c.on?'1':'0';sig+=std::to_string(c.action);sig+=std::to_string(c.color);}
+ padModel();std::string sig=std::to_string(g_rackTintRevision)+"|"+std::to_string(page)+":"+std::to_string(sub)+":"+std::to_string(processingPage)+"|"+focusGuid(selected());if(page==2){const auto p=AutomationPanel::palette();sig+=std::to_string(p.bg)+":"+std::to_string(p.ink)+"|";}if(page==4&&sub==1&&cursor)sig+=std::to_string(cursor(nullptr));if(page==1)for(const auto& id:gridGUIDs){sig+=id;sig+='|';}for(const auto& c:cells){sig+=c.name;sig+='|';sig+=c.value;sig+=c.on?'1':'0';sig+=std::to_string(c.action);sig+=std::to_string(c.color);}
  graphSignature(sig);
  if(!g_routeNotice.empty()&&(LONG)(g_routeNoticeUntil-GetTickCount())>0)sig+="|notice:"+g_routeNotice;
  if(force||sig!=fingerprint){fingerprint=std::move(sig);meterOnlyPaint=false;InvalidateRect(window,nullptr,FALSE);}
@@ -9885,7 +9888,9 @@ static void invoke(int a){
  else if(SoftKeys::activePage()&&SoftKeys::pad(a)){if(selectionCtrl())SoftKeys::open(SoftKeys::group(),SoftKeys::bank(),a-SoftKeys::Base);else SoftKeys::run(a);}
  else if(crAction(a))crInvoke(a);
  else if(page==0&&sub==5&&(a==29303||a==29304)&&pressedTrack==focusGuid(selected())){auto* t=selected();if(nativePanModeAvailable(t)&&((nativePanState(t).mode==6)!=(a==29303)))toggleNativePanMode(t);}
- else if(page==0&&sub==0&&a==29302&&pressedTrack==focusGuid(selected()))trackModeMenu();
+ else if(page==0&&a==29302&&pressedTrack==focusGuid(selected()))trackModeMenu();
+ else if(page==0&&sub==6&&padPluginAction(a))padPluginInvoke(a);
+ else if(page==0&&(a==PadMain||a==PadPhase)&&pressedTrack==focusGuid(selected()))pressPath(selected(),a==PadMain);
  else if(page==2&&a==29300)AutomationPanel::operationsMenu(window);
  else if(page==2&&a==29301)AutomationPanel::show();
  else if(page==2&&a>=AutomationBase&&a<AutomationBase+AutomationPanel::count)AutomationPanel::execute(a-AutomationBase);
@@ -10087,10 +10092,12 @@ static void masterKey(HDC dc,const Cell& c,bool enabled,bool tab=false){
   const COLORREF fg=!enabled?rgb(94,96,98):tab&&!c.on?rgb(211,213,214):contrastInk(mixColor(top,bot,.42));
   label(dc,c.name,c.x+3,c.y,c.w-6,c.h,tab?11:12,fg,true,true);
 }
+#include "reavo_pad_paint.h"
 static void paint(HDC dc,int w,int h){
  g_masterLiveGR.clear();for(auto& m:masterMeters)m.track=nullptr;meterPage=page;meterSub=sub;meterModule=processingPage;
  if(g_gpuPaintPanel==2){g_gpu[2].clearCurves();g_gpu[2].setSceneScale(w/800.f,h/480.f);}
  const int saved=SaveDC(dc);SetMapMode(dc,MM_ANISOTROPIC);SetWindowExtEx(dc,800,480,nullptr);SetViewportExtEx(dc,w,h,nullptr);
+ if(page==0){padPaint(dc);RestoreDC(dc,saved);return;}
  rect(dc,0,0,800,480,rgb(0,0,0));rect(dc,5,36,790,358,rgb(91,91,91));line(dc,5,36,795,36,rgb(149,149,149));rect(dc,3,397,794,83,rgb(46,47,46));line(dc,4,397,796,397,rgb(160,160,160),2);
  const bool crOverview=page==3&&sub==0&&CRNative::present();
  paintGraphs(dc);paintMarkerOverview(dc);
@@ -10276,7 +10283,7 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
   if(pressedAction==90){pressedAction=0;if(IsZoomed(hwnd))ShowWindow(hwnd,SW_RESTORE);GetCursorPos(&moveOrigin);GetWindowRect(hwnd,&moveBounds);moving=true;SetCapture(hwnd);return 0;}
   auto it=bindings.find(pressedAction);
   if(it!=bindings.end()&&valid(it->second)&&!it->second.sw&&it->second.kind!=BInsert){
-   dragBinding=it->second;dragAction=pressedAction;horizontalDrag=y>=397||(page==0&&(sub==3||sub==4));dragY=horizontalDrag?x:y;dragNorm=norm(dragBinding);editing=true;changed=false;
+   dragBinding=it->second;dragAction=pressedAction;horizontalDrag=page==0?false:y>=397;dragY=horizontalDrag?x:y;dragNorm=norm(dragBinding);editing=true;changed=false;
   }
   if(pressedAction)SetCapture(hwnd);return 0;}
  case WM_MOUSEMOVE:{
@@ -10299,7 +10306,7 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
   if(pickerAction(a)){if(pressedTrack==focusGuid(selected()))for(const auto& c:cells)if(c.action==a&&x>=c.x&&x<c.x+c.w&&y>=c.y&&y<c.y+c.h){Cell anchor=c;openPicker(a,anchor);break;}refresh(true);return 0;}
   bool hit=false;for(const auto& c:cells)if(c.action==a&&x>=c.x&&x<c.x+c.w&&y>=c.y&&y<c.y+c.h){hit=true;break;}
   if(a&&hit){auto it=bindings.find(a);if(it!=bindings.end()){if(pressedTrack==focusGuid(selected()))clickBinding(it->second);refresh(true);}
-   else if(!(page==0&&a>=41&&a<=45)||pressedTrack==focusGuid(selected()))invoke(a);}
+   else if(!(page==0&&((a>=41&&a<=45)||a==PadMain||a==PadPhase||a==29302||a==29100))||pressedTrack==focusGuid(selected()))invoke(a);}
   return 0;}
  case WM_MOUSEWHEEL:{
   if(pickerOpen()){pickerScroll(-(short)HIWORD(wp)/120*3);return 0;}
@@ -10328,15 +10335,15 @@ static void open(){
  itemCount=(decltype(itemCount))load("CountSelectedMediaItems");itemAt=(decltype(itemAt))load("GetSelectedMediaItem");itemValue=(decltype(itemValue))load("GetMediaItemInfo_Value");
  WNDCLASSA wc{};wc.hInstance=g_dll;wc.lpfnWndProc=proc;wc.lpszClassName="ReaNuageMasterMFD";wc.hCursor=LoadCursor(nullptr,IDC_ARROW);wc.style=CS_DBLCLKS;
  if(!RegisterClassA(&wc)&&GetLastError()!=ERROR_CLASS_ALREADY_EXISTS)return;
- page=4;sub=offset=processingPage=0;dynAlt=false;moving=editing=false;pressedAction=0;
- window=CreateWindowExA(WS_EX_APPWINDOW,wc.lpszClassName,"ReaNuage Master",WS_POPUP|WS_THICKFRAME|WS_MAXIMIZEBOX|WS_MINIMIZEBOX,160,120,800,480,nullptr,nullptr,g_dll,nullptr);
+ page=0;sub=offset=processingPage=0;dynAlt=false;moving=editing=false;pressedAction=0;
+ window=CreateWindowExA(WS_EX_APPWINDOW,wc.lpszClassName,"ReaVo Pad",WS_POPUP|WS_THICKFRAME|WS_MAXIMIZEBOX|WS_MINIMIZEBOX,160,120,800,480,nullptr,nullptr,g_dll,nullptr);
  if(!window)return;
  auto ini=windowSettingsPath();RECT r{(LONG)GetPrivateProfileIntA("Master","Left",160,ini.c_str()),(LONG)GetPrivateProfileIntA("Master","Top",120,ini.c_str()),(LONG)GetPrivateProfileIntA("Master","Right",960,ini.c_str()),(LONG)GetPrivateProfileIntA("Master","Bottom",600,ini.c_str())};
  if(r.right-r.left>=400&&r.bottom-r.top>=240&&r.right-r.left<16000&&r.bottom-r.top<16000&&MonitorFromRect(&r,MONITOR_DEFAULTTONULL))SetWindowPos(window,nullptr,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOZORDER|SWP_NOACTIVATE);
  ShowWindow(window,GetPrivateProfileIntA("Master","Maximized",0,ini.c_str())?SW_SHOWMAXIMIZED:SW_SHOWNORMAL);
  lastModelRefresh=0;refresh(true);SetTimer(window,1,16,nullptr);
 }
-static void close(){endPanJoystick();SoftKeys::close();releaseCRTalk();CRTalk::release();closePicker();if(window){save();DestroyWindow(window);window=nullptr;}cells.clear();bindings.clear();fingerprint.clear();moving=editing=false;pressedAction=0;}
+static void close(){padPluginClear();endPanJoystick();SoftKeys::close();releaseCRTalk();CRTalk::release();closePicker();if(window){save();DestroyWindow(window);window=nullptr;}cells.clear();bindings.clear();fingerprint.clear();moving=editing=false;pressedAction=0;}
 }
 
 #include "control_room_persistence.h"
