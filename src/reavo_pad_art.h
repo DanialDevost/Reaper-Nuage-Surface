@@ -3,7 +3,7 @@
 namespace ReaVoPadArt {
 using Key=std::tuple<std::string,int,int>;
 static std::vector<std::filesystem::path> roots;
-static std::array<ThemeZip::Archive,2> archives;
+static std::array<ThemeZip::Archive,4> archives;
 static std::map<std::string,ThemeArt::Image> images;
 static std::map<Key,ThemeArt::Raster> rasters;
 static std::map<Key,std::unique_ptr<ThemeArt::Render>> renders;
@@ -17,13 +17,15 @@ static void initialize(){
  if(*configured)roots.push_back(std::filesystem::u8path(configured));
  wchar_t module[32768]{};const auto len=GetModuleFileNameW(g_dll,module,(DWORD)std::size(module));
  if(len&&len<std::size(module)){auto parent=std::filesystem::path(module).parent_path();roots.push_back(parent/L"ReaNuage_Assets");roots.push_back(parent);}
- const char* names[]={"Dream II.zip","MFX4.zip"};
- for(int i=0;i<2;++i)for(const auto& root:roots)if(archives[i].parse(ThemeArt::read(root/names[i],16*1024*1024)))break;
+ const char* names[]={"Dream II.zip","MFX4.zip","Xynergi.zip","MFX4Layouts.zip"};
+ for(int i=0;i<4;++i)for(const auto& root:roots)if(archives[i].parse(ThemeArt::read(root/names[i],16*1024*1024)))break;
 }
 static const ThemeArt::Image* get(const char* name){
  initialize();auto found=images.find(name);if(found!=images.end())return found->second.w?&found->second:nullptr;
  std::string full=name;const auto slash=full.find('/');if(slash==std::string::npos)return nullptr;
- const int i=full.substr(0,slash)=="Dream II"?0:1;
+ const std::string prefix=full.substr(0,slash);
+ const int i=prefix=="Dream II"?0:prefix=="MFX4"?1:prefix=="Xynergi"?2:prefix=="MFX4Layouts"?3:-1;
+ if(i<0)return nullptr;
  auto bytes=archives[i].get(full);if(bytes.empty())bytes=archives[i].get(full.substr(slash+1));
  if(bytes.empty())for(const auto& root:roots){bytes=ThemeArt::read(root/std::filesystem::u8path(full),16*1024*1024);if(!bytes.empty())break;}
  auto im=ThemeArt::decode(bytes,false,false);const auto& saved=images.emplace(name,std::move(im)).first->second;
@@ -48,6 +50,17 @@ static bool draw(HDC dc,const char* name,int x,int y,int w,int h){
   cached=renders.emplace(k,std::move(e)).first;
  }
  BLENDFUNCTION blend{AC_SRC_OVER,0,255,AC_SRC_ALPHA};return AlphaBlend(dc,x,y,w,h,cached->second->dc,0,0,w,h,blend)!=0;
+}
+// Raw layout definitions are loaded from the same private ZIPs as the bitmaps.
+static std::string layoutText(const char* name){
+ initialize();std::string full=name;
+ const auto slash=full.find('/');if(slash==std::string::npos)return {};
+ const int which=full.substr(0,slash)=="Xynergi"?2:full.substr(0,slash)=="MFX4Layouts"?3:-1;
+ if(which<0)return {};
+ auto bytes=archives[which].get(full);
+ if(bytes.empty())bytes=archives[which].get(full.substr(slash+1));
+ if(bytes.empty())for(const auto& root:roots){bytes=ThemeArt::read(root/std::filesystem::u8path(full),4*1024*1024);if(!bytes.empty())break;}
+ return std::string(bytes.begin(),bytes.end());
 }
 static bool available(){for(const char* n:{"MFX4/Signal path background.bmp","MFX4/Fader Knob.bmp","Dream II/SoftKeyBackGround Off.BMP","Dream II/softkeybackground.bmp","Dream II/Marquee.bmp","MFX4/XYN - EQ.BMP","MFX4/XYN - AUX.bmp","MFX4/XYN - DYN.BMP","MFX4/XYN - PAN.BMP","MFX4/XYN - BLANK.bmp","MFX4/XYN - METERS.bmp","MFX4/Timecode background.bmp","MFX4/Range.bmp","MFX4/Info.bmp","MFX4/Help Background.bmp"})if(!get(n))return false;return true;}
 }
