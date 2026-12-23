@@ -2,6 +2,7 @@
 // validated host bindings, but never its window, model, cells or page state.
 #include "reavo_xynergi_layout.h"
 #include "reavo_pad_window.h"
+#include "reavo_pad_art.h"
 namespace ReaVoPad {
 using namespace ReaVoWideLayout;
 using MasterMFD::Binding;
@@ -23,19 +24,11 @@ static double (*getCursor)(ReaProject*)=nullptr;
 static double (*getPlay)(ReaProject*)=nullptr;
 static void (*formatPos)(double,char*,int,int)=nullptr;
 static const char* modeNames[]={"PATH","EQ","DYN","AUX","PAN","FX","PRE"};
-static COLORREF background=RGB(21,25,34),surface=RGB(33,41,54),edge=RGB(66,77,90),ink=RGB(235,241,246),muted=RGB(150,166,181),accent=RGB(244,174,83),green=RGB(104,200,162);
-static bool referenceGeometry=false;
-static void inspectReference(){
- // Optional local user-supplied reference files. Only bitmap dimensions are
- // inspected; proprietary artwork is not copied into or rendered by ReaVo.
- const char* resource=apiResourcePath?apiResourcePath():nullptr;
- if(!resource)return;
- const std::string fallback=std::string(resource)+"\\ReaVo\\PadAssets";
- char path[MAX_PATH]{};GetPrivateProfileStringA("XynergiPad","AssetDirectory",fallback.c_str(),path,sizeof(path),windowSettingsPath().c_str());
- const std::string file=std::string(path)+"\\Dream II\\Xynergi Splash Screen.bmp";
- HBITMAP bm=static_cast<HBITMAP>(LoadImageA(nullptr,file.c_str(),IMAGE_BITMAP,0,0,LR_LOADFROMFILE|LR_CREATEDIBSECTION));
- if(!bm)return;BITMAP info{};referenceGeometry=GetObject(bm,sizeof(info),&info)==sizeof(info)&&info.bmWidth==W&&info.bmHeight==H;DeleteObject(bm);
-}
+static COLORREF background=RGB(166,165,164),surface=RGB(205,208,216),edge=RGB(105,106,118),ink=RGB(28,29,38),muted=RGB(106,108,116),accent=RGB(239,225,93),green=RGB(65,91,72);
+static bool art(HDC dc,const char* name,Box b){return ReaVoPadArt::draw(dc,name,b.x,b.y,b.w,b.h);}
+static void inspectReference(){ReaVoPadArt::clear();ReaVoPadArt::initialize();
+ const auto status=ReaVoPadArt::available()?"Original Pad artwork loaded":"Pad artwork missing or incomplete";
+ WritePrivateProfileStringA("XynergiPad","AssetStatus",status,windowSettingsPath().c_str());}
 static MediaTrack* trackSelected(){return channelSettingsSelection();}
 static int bankCount(){return modeIndex==2?5:modeIndex==3||modeIndex==5?2:modeIndex==4?3:1;}
 static std::string number(double d){char b[40]{};std::snprintf(b,sizeof(b),"%+.1f",d);return b;}
@@ -58,7 +51,7 @@ static void model(){
   put(7,{"Input",nuageInputRoute(tr),0});
  }else if(modeIndex==1){
   int fx=channelEQFX(tr);
-  for(int i=0;i<8;++i){int band=i/2,k=i%2+(alternate?2:0);const char* suffix[]={"Gain","Frequency","Type","Q"};
+  for(int i=0;i<8;++i){int band=3-(i%4),k=(i<4?1:0)+(alternate?2:0);const char* suffix[]={"Gain","Frequency","Type","Q"};
    int p=nuageEQParam(tr,fx,band,suffix[k]);auto b=MasterMFD::fxBind(tr,fx,p,k==2?3:0);
    auto sw=MasterMFD::fxBind(tr,fx,nuageEQParam(tr,fx,band,"Enabled"),2,1,true);
    auto v=k<2?nuageEQRead(tr,fx,band,k==1):inlinePanParam(tr,fx,p,(std::string(nuageEQShort[band])+" "+suffix[k]).c_str());
@@ -100,54 +93,113 @@ static void model(){
 static void fillBox(HDC dc,Box b,COLORREF c){rect(dc,b.x,b.y,b.w,b.h,c);}
 static void txt(HDC dc,Box b,const std::string& v,int size,COLORREF c,bool centered=true,bool bold=false){label(dc,v,b.x,b.y,b.w,b.h,size,c,centered,bold);}
 static void keyFace(HDC dc,Box b,const std::string& name,bool on,bool enabled=true){
- fillBox(dc,b,on?RGB(86,67,43):surface);if(on)rect(dc,b.x,b.y+b.h-3,b.w,3,accent);
- txt(dc,b,name,12,enabled?ink:muted,true,true);
+ if(!art(dc,on?"Dream II/softkeybackground.bmp":"Dream II/SoftKeyBackGround Off.BMP",b)){
+  fillBox(dc,b,edge);fillBox(dc,{b.x+3,b.y+3,b.w-6,b.h-6},on?RGB(75,135,201):surface);
+ }
+ txt(dc,b,name,13,enabled?(on?RGB(250,250,250):ink):muted,true,false);
+}
+static void darkField(HDC dc,Box b,const std::string& value,int px,COLORREF c=RGB(232,236,231)){
+ txt(dc,b,value,px,c,true,true);
 }
 static void graphFace(HDC dc,MediaTrack* tr){
- fillBox(dc,graph,surface);
- if(!routeValid(tr)){txt(dc,graph,"Select a channel",16,muted);return;}
+ const char* file=modeIndex==2?"MFX4/XYN - DYN.BMP":modeIndex==3?"MFX4/XYN - AUX.bmp":modeIndex==4?"MFX4/XYN - PAN.BMP":modeIndex==5?"MFX4/XYN - BLANK.bmp":"MFX4/XYN - EQ.BMP";
+ const bool original=art(dc,file,graph);
+ const Box plot{graph.x+7,graph.y+37,graph.w-14,123};
+ if(!original){fillBox(dc,graph,surface);fillBox(dc,plot,RGB(44,67,112));}
+ const char* title=modeIndex==2?"Dynamics":modeIndex==3?"Auxiliary":modeIndex==4?"Panner":modeIndex==5?"Inserts":modeIndex==6?"Filters":"Equaliser";
+ txt(dc,{graph.x+7,graph.y+3,graph.w-14,29},title,13,ink,false);
+ if(!routeValid(tr)){txt(dc,plot,"No channel",12,RGB(235,235,235));return;}
  RenderCacheScope cache;
- if(modeIndex==1||modeIndex==6){paintNuageEQGraph(dc,tr,channelEQFX(tr),graph.x+4,graph.y+4,graph.w-8,graph.h-8,modeIndex==6);}
- else if(modeIndex==0||modeIndex==4){if(surroundPanFX(tr)>=0){paintChannelPanView(dc,tr,2,graph.x+4,graph.y+3,184,99,false,ink);paintChannelPanView(dc,tr,2,graph.x+190,graph.y+3,184,99,true,ink);}else paintNativePanInstrument(dc,tr,graph.x+4,graph.y+4,graph.w-8,graph.h-8,false,ink);}
- else if(modeIndex==2){txt(dc,{graph.x+8,graph.y+5,graph.w-16,28},stripTitle(tr,bank),17,ink,false,true);const double gr=meterGR(tr,bank);
-  txt(dc,{graph.x+8,graph.y+37,graph.w-16,25},gr>=0?number(-gr)+" dB GR":"Gain reduction unavailable",15,muted,false);
-  if(gr>=0){rect(dc,graph.x+8,graph.y+73,graph.w-16,10,background);rect(dc,graph.x+8,graph.y+73,int((graph.w-16)*clamp01(gr/24)),10,accent);}}
- else if(modeIndex==3){for(int i=0;i<(bank?4:8);++i){auto p=sendRead(tr,i+bank*8,false);int x=graph.x+8+i*45;rect(dc,x,graph.y+8,37,70,background);int h=int(70*clamp01(p.norm));rect(dc,x+4,graph.y+78-h,29,h,green);txt(dc,{x,graph.y+80,37,20},"A"+std::to_string(i+bank*8+1),12,muted);}}
- else {txt(dc,{graph.x+8,graph.y+8,graph.w-16,26},"Insert slots "+std::to_string(bank*8+1)+"–"+std::to_string(bank*8+8),17,ink,false,true);txt(dc,{graph.x+8,graph.y+44,graph.w-16,28},"Touch an occupied slot to open its editor",12,muted,false);}
+ if(modeIndex==0||modeIndex==1||modeIndex==6)paintNuageEQGraph(dc,tr,channelEQFX(tr),plot.x,plot.y,plot.w,plot.h,modeIndex==6,false,false,true);
+ else if(modeIndex==4){
+  int fx=surroundPanFX(tr);
+  double n=.5;
+  if(fx>=0){auto b=MasterMFD::fxBind(tr,fx,panParameter(tr,fx,0,0));if(MasterMFD::valid(b))n=MasterMFD::norm(b);}
+  else {auto b=MasterMFD::nativePanBind(tr,nativePanControl(tr,0,0));if(MasterMFD::valid(b))n=MasterMFD::norm(b);}
+  int x=plot.x+4+int(clamp01(n)*(plot.w-8)),y=plot.y+plot.h/2;
+  rect(dc,x-3,y-3,7,7,accent);
+ }else if(modeIndex==2){
+  txt(dc,{plot.x+3,plot.y+6,plot.w-6,23},stripTitle(tr,bank),13,RGB(244,244,244));
+  const double gr=meterGR(tr,bank);
+  txt(dc,{plot.x+3,plot.y+40,plot.w-6,24},gr>=0?number(-gr)+" dB GR":"No GR data",13,RGB(244,244,244));
+  if(gr>=0)rect(dc,plot.x+5,plot.y+78,int((plot.w-10)*clamp01(gr/24)),8,accent);
+ }else if(modeIndex==3){
+  for(int i=0;i<(bank?4:8);++i){auto p=sendRead(tr,i+bank*8,false);int x=plot.x+4+i*14;int h=int(88*clamp01(p.norm));rect(dc,x,plot.y+94-h,9,h,accent);txt(dc,{x-2,plot.y+96,14,20},std::to_string(i+bank*8+1),9,RGB(245,245,245));}
+ }else{txt(dc,{graph.x+4,graph.y+52,graph.w-8,50},"FX "+std::to_string(bank*8+1)+"–"+std::to_string(bank*8+8),13,ink);}
+}
+static void peakBar(HDC dc,int x,int y,int w,int h,double amp){
+ fillBox(dc,{x,y,w,h},RGB(66,69,77));
+ int length=int(h*clamp01((ampDB(amp)+50)/50));
+ if(length>0)rect(dc,x,y+h-length,w,length,amp>=1?RGB(185,56,43):green);
 }
 static void draw(HDC dc){
  fillBox(dc,{0,0,W,H},background);
+ art(dc,"Dream II/Marquee.bmp",marquee);
  for(int i=0;i<7;++i)keyFace(dc,mode(i),modeNames[i],modeIndex==i);
  keyFace(dc,previous,"<",false,bank>0);keyFace(dc,next,">",false,bank+1<bankCount());
  keyFace(dc,alt,"ALT",alternate,modeIndex==1||modeIndex==2||modeIndex==3);
- txt(dc,page,std::to_string(bank+1)+" / "+std::to_string(bankCount()),13,muted);
+ keyFace(dc,page,std::to_string(bank+1)+" / "+std::to_string(bankCount()),false);
+ keyFace(dc,reload,"Reload Art",false);
  MediaTrack* tr=trackSelected();const bool ready=routeValid(tr)&&apiGetVal;
- fillBox(dc,track,surface);fillBox(dc,meter,surface);fillBox(dc,routing,surface);
- txt(dc,{track.x+7,track.y+4,track.w-14,27},ready?trackName(tr,0):"No selected channel",17,ink,false,true);
- if(ready){
-  keyFace(dc,{track.x+6,track.y+34,63,26},"MUTE",apiGetVal(tr,"B_MUTE")>.5,apiMuteChange!=nullptr);
-  keyFace(dc,{track.x+72,track.y+34,63,26},"SOLO",apiGetVal(tr,"I_SOLO")>.5,apiSoloChange!=nullptr);
-  keyFace(dc,{track.x+138,track.y+34,64,26},"ARM",apiGetVal(tr,"I_RECARM")>.5,apiSetVal!=nullptr);
+ graphFace(dc,tr);
+ if(!art(dc,"MFX4/Signal path background.bmp",path)){
+  fillBox(dc,path,surface);fillBox(dc,track,RGB(14,18,18));fillBox(dc,routing,RGB(14,18,18));
+  fillBox(dc,{path.x+146,path.y+43,39,120},RGB(14,18,18));fillBox(dc,{path.x+247,path.y+43,35,120},RGB(14,18,18));
+  art(dc,"MFX4/Fader Background.bmp",fader);
  }
+ darkField(dc,track,ready?trackName(tr,0):"No channel",21);
+ const char* stateNames[]={"Solo","Mute","Insert","Safe","ARM","Auto"};
+ for(int i=0;i<6;++i){
+  bool active=ready&&(i==0?apiGetVal(tr,"I_SOLO")>.5:i==1?apiGetVal(tr,"B_MUTE")>.5:i==4?apiGetVal(tr,"I_RECARM")>.5:i==5?apiGetVal(tr,"I_AUTOMODE")!=0:false);
+  txt(dc,state(i),stateNames[i],12,active?accent:RGB(128,135,133));
+ }
+ for(int i=0;i<8;++i){bool has=MasterMFD::valid(buses[i]);txt(dc,bus(i),"B"+std::to_string(i+1),12,has&&MasterMFD::active(buses[i])?accent:RGB(125,132,130));}
+ darkField(dc,mainBus,"MAIN",13,ready&&pathSwitchState(tr,true)?accent:RGB(125,132,130));
+ const char* proc[]={"EQ","Cmp","Exp","Lim"};
+ for(int i=0;i<4;++i)txt(dc,{path.x+248,path.y+45+i*29,32,25},proc[i],12,RGB(130,138,135));
+ if(ready){
+  const double db=ampDB(surfaceVolume(tr));
+  // Artwork's fader scale is piecewise, with increased resolution near unity.
+  const std::array<double,8> dbs{{12,0,-10,-20,-40,-70,-90,-100}};
+  const std::array<int,8> ys{{14,56,87,103,119,137,153,163}};
+  double py=ys.back();
+  for(size_t i=1;i<dbs.size();++i)if(db>=dbs[i]){double t=clamp01((dbs[i-1]-db)/(dbs[i-1]-dbs[i]));py=ys[i-1]+t*(ys[i]-ys[i-1]);break;}
+  const int knobY=path.y+std::clamp(int(py)-16,0,139);
+  if(!art(dc,"MFX4/Fader Knob.bmp",{path.x+26,knobY,16,32}))fillBox(dc,{path.x+25,knobY,18,24},edge);
+  double a=apiGetTrackUIPeak?apiGetTrackUIPeak(tr,0):0,b=apiGetTrackUIPeak?apiGetTrackUIPeak(tr,1):0;
+  peakBar(dc,path.x+91,path.y+46,25,107,std::max(a,b));
+  darkField(dc,{path.x+57,path.y+7,81,26},number(ampDB(surfaceVolume(tr)))+" dB",13);
+ }
+ if(!art(dc,"MFX4/XYN - METERS.bmp",meter))fillBox(dc,meter,surface);
+ if(ready){const int count=std::clamp(channelCount(tr),1,16),bw=std::max(2,113/count);
+  for(int i=0;i<count;++i){int x=meter.x+23+i*bw;double a=apiGetTrackUIPeak?apiGetTrackUIPeak(tr,i):0;
+   peakBar(dc,x,meter.y+31,std::max(1,bw-3),118,a);
+   txt(dc,{x-1,meter.y+149,bw,16},count==2?(i?"R":"L"):std::to_string(i+1),10,ink);
+  }
+ }
+ fillBox(dc,info,surface);
+ const Box tc{info.x+8,info.y+5,info.w-16,29};
+ if(!art(dc,"MFX4/Timecode background.bmp",tc))fillBox(dc,tc,RGB(12,18,18));
  const bool playing=apiPlayState&&(apiPlayState()&1);const double pos=playing&&getPlay?getPlay(nullptr):getCursor?getCursor(nullptr):0;
  char time[96]{};if(formatPos)formatPos(pos,time,sizeof(time),5);else std::snprintf(time,sizeof(time),"%.03f s",pos);
- txt(dc,{track.x+6,track.y+66,track.w-12,32},time,19,ink,false,true);
- graphFace(dc,tr);
- if(ready){const int count=std::clamp(channelCount(tr),1,16),w=std::max(2,92/count);
-  for(int i=0;i<count;++i){int x=meter.x+5+i*w;rect(dc,x,meter.y+4,w-1,78,background);
-   const double p=apiGetTrackUIPeak?apiGetTrackUIPeak(tr,i):0;const int len=int(78*clamp01((ampDB(p)+60)/60));
-   rect(dc,x,meter.y+82-len,w-1,len,p>=1?RGB(225,79,63):green);}
-  txt(dc,{meter.x+4,meter.y+85,meter.w-8,17},"LEVEL",11,muted);}
- txt(dc,{routing.x+5,routing.y+3,115,27},"SUB BUSES",12,muted,false,true);
- keyFace(dc,mainBus,"MAIN",ready&&pathSwitchState(tr,true),ready&&pathSwitchAvailable(tr));
- for(int i=0;i<8;++i){bool has=MasterMFD::valid(buses[i]);keyFace(dc,bus(i),"B"+std::to_string(i+1),has&&MasterMFD::active(buses[i]),has);}
- for(int i=0;i<8;++i){auto b=encoder(i);auto& c=controls[i];fillBox(dc,b,surface);
-  bool has=MasterMFD::valid(c.value),continuous=has&&!c.value.sw&&c.value.kind!=MasterMFD::BInsert;
-  txt(dc,{b.x+5,b.y+3,b.w-10,18},c.read.title,11,muted,false,true);
-  txt(dc,{b.x+5,b.y+22,b.w-10,26},c.read.value,16,ink,false,true);
-  if(continuous){rect(dc,b.x+5,b.y+52,b.w-10,5,background);rect(dc,b.x+5,b.y+52,int((b.w-10)*MasterMFD::norm(c.value)),5,accent);}
+ darkField(dc,tc,time,23);
+ txt(dc,{info.x+8,info.y+38,99,23},"Range Length:",12,ink);
+ double ts=0,te=0;if(channelViewLoop)channelViewLoop(nullptr,false,false,&ts,&te,false);
+ char range[80]{};if(formatPos)formatPos(std::max(0.,te-ts),range,sizeof(range),5);
+ Box rangeBox{info.x+108,info.y+38,95,22};if(!art(dc,"MFX4/Range.bmp",rangeBox))fillBox(dc,rangeBox,RGB(15,17,20));darkField(dc,rangeBox,range,12);
+ Box in{info.x+8,info.y+72,95,22},out{info.x+108,info.y+72,95,22};
+ for(auto b:{in,out})if(!art(dc,"MFX4/Info.bmp",b))fillBox(dc,b,RGB(49,93,152));
+ darkField(dc,in,ready?nuageInputRoute(tr):"",11);darkField(dc,out,ready?std::to_string(channelCount(tr))+" CH":"",11);
+ Box help{info.x+8,info.y+103,info.w-16,60};if(!art(dc,"MFX4/Help Background.bmp",help))fillBox(dc,help,RGB(235,235,235));
+ if(!ReaVoPadArt::available())txt(dc,help,"Install Pad assets",12,ink);
+ for(int i=0;i<8;++i){auto b=encoder(i);auto& c=controls[i];
+  fillBox(dc,b,edge);fillBox(dc,{b.x+2,b.y+2,b.w-4,b.h-4},RGB(195,195,218));
+  bool has=MasterMFD::valid(c.value);
+  txt(dc,{b.x+2,b.y+2,b.w-4,17},c.read.title,11,ink);
+  txt(dc,{b.x+2,b.y+19,b.w-4,20},c.read.value,14,ink);
   if(MasterMFD::valid(c.sw))keyFace(dc,key(i),c.switchName,MasterMFD::active(c.sw));
   else if(modeIndex==0&&(i==4||i==5))keyFace(dc,key(i),"Toggle",ready&&pathSwitchState(tr,i==5),ready&&pathSwitchAvailable(tr));
+  else fillBox(dc,key(i),has?RGB(245,245,245):surface);
  }
 }
 static void paint(HWND hwnd){
@@ -169,10 +221,10 @@ static void paint(HWND hwnd){
 }
 static int hit(int x,int y){
  for(int i=0;i<7;++i)if(contains(mode(i),x,y))return 100+i;
- if(contains(previous,x,y))return 110;if(contains(next,x,y))return 111;if(contains(alt,x,y))return 112;
+ if(contains(previous,x,y))return 110;if(contains(next,x,y))return 111;if(contains(alt,x,y))return 112;if(contains(reload,x,y))return 113;
  for(int i=0;i<8;++i){if(contains(encoder(i),x,y))return i;if(contains(key(i),x,y))return 20+i;if(contains(bus(i),x,y))return 40+i;}
  if(contains(mainBus,x,y))return 50;
- for(int i=0;i<3;++i)if(contains({track.x+6+i*66,track.y+34,63,26},x,y))return 60+i;
+ if(contains(state(0),x,y))return 61;if(contains(state(1),x,y))return 60;if(contains(state(4),x,y))return 62;if(contains(fader,x,y))return 80;
  return -1;
 }
 static void point(HWND h,LPARAM lp,int& x,int& y){RECT r{};GetClientRect(h,&r);x=logicalX((short)LOWORD(lp),r.right);y=logicalY((short)HIWORD(lp),r.bottom);}
@@ -180,6 +232,7 @@ static void cancel(){press=-1;dragging=dragMoved=false;drag={};pressedBinding={}
 static void click(int id){
  if(id>=100&&id<107){modeIndex=id-100;bank=0;alternate=false;return;}
  if(id==110){bank=std::max(0,bank-1);return;}if(id==111){bank=std::min(bankCount()-1,bank+1);return;}
+ if(id==113){inspectReference();return;}
  if(id==112){if(modeIndex==1||modeIndex==2||modeIndex==3)alternate=!alternate;return;}
  auto* tr=trackSelected();if(!routeValid(tr)||pressTrack!=focusGuid(tr)||!apiGetVal)return;
  if(id>=0&&id<8){auto b=pressedBinding;if(MasterMFD::valid(b)&&(b.sw||b.kind==MasterMFD::BInsert))MasterMFD::clickBinding(b);}
@@ -196,7 +249,8 @@ static LRESULT CALLBACK canvasProc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
  case WM_PAINT:paint(h);return 0;
  case WM_LBUTTONDOWN:{int x,y;point(h,lp,x,y);model();press=hit(x,y);pressTrack=focusGuid(trackSelected());
   pressedBinding={};if(press>=0&&press<8)pressedBinding=controls[press].value;else if(press>=20&&press<28)pressedBinding=controls[press-20].sw;else if(press>=40&&press<48)pressedBinding=buses[press-40];
-  if(press>=0&&press<8){drag=pressedBinding;dragging=MasterMFD::valid(drag)&&!drag.sw&&drag.kind!=MasterMFD::BInsert;if(dragging){dragStart=y;dragNorm=MasterMFD::norm(drag);dragMoved=false;}}
+  if(press==80&&routeValid(trackSelected()))pressedBinding=MasterMFD::base(trackSelected(),MasterMFD::BVolume);
+  if((press>=0&&press<8)||press==80){drag=pressedBinding;dragging=MasterMFD::valid(drag)&&!drag.sw&&drag.kind!=MasterMFD::BInsert;if(dragging){dragStart=y;dragNorm=MasterMFD::norm(drag);dragMoved=false;}}
   if(press>=0)SetCapture(h);return 0;}
  case WM_MOUSEMOVE:if(dragging){int x,y;point(h,lp,x,y);const int dy=dragStart-y;
   if(std::abs(dy)>=2||dragMoved){dragMoved=true;MasterMFD::write(drag,dragNorm+dy*drag.dir*((wp&MK_SHIFT)?.001:.006));InvalidateRect(h,nullptr,FALSE);}return 0;}break;
@@ -240,11 +294,11 @@ static bool open(bool resetPosition=false){
   resize();InvalidateRect(canvas,nullptr,FALSE);startupStatus("existing Pad shown",0);return IsWindowVisible(window)!=FALSE;
  }
  getCursor=(decltype(getCursor))g_host->GetFunc("GetCursorPositionEx");getPlay=(decltype(getPlay))g_host->GetFunc("GetPlayPositionEx");formatPos=(decltype(formatPos))g_host->GetFunc("format_timestr_pos");
- inspectReference();modeIndex=bank=0;alternate=false;gpuFailed=false;
+ inspectReference();modeIndex=1;bank=0;alternate=false;gpuFailed=false;
  auto ini=windowSettingsPath();const RECT fallback=ReaVoPadWindow::defaultBounds(g_host->hwnd_main,W,H);
  RECT bounds{(LONG)GetPrivateProfileIntA("XynergiPad","Left",fallback.left,ini.c_str()),(LONG)GetPrivateProfileIntA("XynergiPad","Top",fallback.top,ini.c_str()),(LONG)GetPrivateProfileIntA("XynergiPad","Right",fallback.right,ini.c_str()),(LONG)GetPrivateProfileIntA("XynergiPad","Bottom",fallback.bottom,ini.c_str())};
  if(resetPosition||!ReaVoPadWindow::usableBounds(bounds))bounds=fallback;
- auto result=ReaVoPadWindow::create(g_dll,L"ReaVoWidePadFrameV14",L"ReaVoWidePadCanvasV14",frameProc,canvasProc,bounds,W,H);
+ auto result=ReaVoPadWindow::create(g_dll,L"ReaVoWidePadFrameV15",L"ReaVoWidePadCanvasV15",frameProc,canvasProc,bounds,W,H);
  if(!result.frame||!result.canvas){startupStatus(result.stage,result.error);return false;}
  window=result.frame;canvas=result.canvas;
  resize();
@@ -278,5 +332,5 @@ static void unregisterAction(){
  if(g_host&&actionRegistered)g_host->Register("-gaccel",&showAccel);
  hookRegistered=actionRegistered=false;showCommand=0;
 }
-static void close(){retryPending=false;cancel();if(window&&IsWindow(window)){save();DestroyWindow(window);}window=canvas=nullptr;g_gpu[2].reset();g_gpuActive[2]=false;controls={};buses={};UnregisterClassW(L"ReaVoWidePadCanvasV14",g_dll);UnregisterClassW(L"ReaVoWidePadFrameV14",g_dll);}
+static void close(){retryPending=false;cancel();if(window&&IsWindow(window)){save();DestroyWindow(window);}window=canvas=nullptr;g_gpu[2].reset();g_gpuActive[2]=false;controls={};buses={};ReaVoPadArt::clear();UnregisterClassW(L"ReaVoWidePadCanvasV15",g_dll);UnregisterClassW(L"ReaVoWidePadFrameV15",g_dll);}
 }

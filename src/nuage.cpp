@@ -5762,10 +5762,10 @@ static bool evoArtRegion(HDC dc,const char* name,int sx,int sy,int sw,int sh,int
   BITMAPINFO info{};info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);info.bmiHeader.biWidth=w;info.bmiHeader.biHeight=-h;info.bmiHeader.biPlanes=1;info.bmiHeader.biBitCount=32;info.bmiHeader.biCompression=BI_RGB;
   return StretchDIBits(dc,x,y,w,h,0,0,w,h,it->second->data(),&info,DIB_RGB_COLORS,SRCCOPY)!=GDI_ERROR;
 }
-static void paintNuageEQGraph(HDC dc,MediaTrack* tr,int fx,int x,int y,int w,int h,bool preOnly=false,bool evoSkin=false,bool channelMode=false){
+static void paintNuageEQGraph(HDC dc,MediaTrack* tr,int fx,int x,int y,int w,int h,bool preOnly=false,bool evoSkin=false,bool channelMode=false,bool externalPlot=false){
   if(w<8||h<8)return;
   const COLORREF bg=rgb(17,21,24),grid=rgb(43,51,56),zero=rgb(65,78,70);
-  rect(dc,x,y,w,h,bg);
+  if(!externalPlot)rect(dc,x,y,w,h,bg);
   int gx=x+3,gy=y+3,gw=w-6,gh=h-6;
   const double range=channelMode?20.:24.;
   auto hzToX=[&](double hz){return channelMode?clamp01(std::log(std::max(10.,hz)/10.)/std::log(2000.)):nuageCurve::hzToX(hz);};
@@ -5778,11 +5778,11 @@ static void paintNuageEQGraph(HDC dc,MediaTrack* tr,int fx,int x,int y,int w,int
   }
   if(gw<2||gh<2)return;
   const bool skinned=channelMode?evoArt(dc,"ILP2 EQ background.png",gx,gy,gw,gh):evoSkin&&evoArt(dc,"ILP2 EQ background small.bmp",gx,gy,gw,gh);
-  if(!skinned)for(double hz:{20.,100.,1000.,10000.,20000.}){
+  if(!skinned&&!externalPlot)for(double hz:{20.,100.,1000.,10000.,20000.}){
     const int xx=gx+(int)std::lround(hzToX(hz)*(gw-1));
     line(dc,xx,gy,xx,gy+gh-1,grid);
   }
-  if(!skinned)for(int db=-int(range);db<=int(range);db+=channelMode?5:12){
+  if(!skinned&&!externalPlot)for(int db=-int(range);db<=int(range);db+=channelMode?5:12){
     const int yy=gy+(int)std::lround((.5-db/(range*2.))*(gh-1));
     line(dc,gx,yy,gx+gw-1,yy,db==0?zero:grid);
   }
@@ -5860,7 +5860,7 @@ static void paintNuageEQGraph(HDC dc,MediaTrack* tr,int fx,int x,int y,int w,int
     for(int i=0;i<n;++i)path.push_back(D2D1::Point2F(float(gx+i*(gw-1.)/(n-1)),float(gy+cache.samples[i]*(gh-1))));
     const COLORREF accent=rgb(255,224,55);
     if(g_gpu[g_gpuPaintPanel].addCurve(path,NuageGPU::bounds(gx,gy,gw,gh),
-        mixColor(accent,rgb(240,240,240),.25),1.2f,true,mixColor(bg,accent,.34),float(gy+gh/2)))return;
+        mixColor(accent,rgb(240,240,240),.25),1.2f,!externalPlot,mixColor(bg,accent,.34),float(gy+gh/2)))return;
     // Allocation/geometry failure: draw the same graph into the GDI backdrop.
   }
   std::vector<POINT> points;points.reserve(n+2);
@@ -5870,7 +5870,7 @@ static void paintNuageEQGraph(HDC dc,MediaTrack* tr,int fx,int x,int y,int w,int
   const COLORREF accent=rgb(255,224,55);
   auto oldBrush=SelectObject(dc,cachedBrush(mixColor(bg,accent,.34)));
   auto oldPen=SelectObject(dc,GetStockObject(NULL_PEN));
-  Polygon(dc,points.data(),(int)points.size());
+  if(!externalPlot)Polygon(dc,points.data(),(int)points.size());
   SelectObject(dc,oldBrush);SelectObject(dc,cachedPen(mixColor(accent,rgb(240,240,240),.25),1));
   Polyline(dc,points.data(),n);SelectObject(dc,oldPen);
 }
