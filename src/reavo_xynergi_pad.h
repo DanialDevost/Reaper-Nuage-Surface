@@ -16,9 +16,10 @@ static void (*padSelect)(MediaTrack*,bool)=nullptr;
 static void (*padOnly)(MediaTrack*)=nullptr;
 static int (*padColor)(MediaTrack*)=nullptr;
 static Box selector(int i){return {4+i*64,245,61,72};}
-static int trackTotal(){return padCount?padCount(nullptr):0;}
+static bool padEligible(MediaTrack* t){return t&&!isControlRoomTrack(t);}
+static int trackTotal(){int n=0;if(padCount&&padTrack)for(int i=0;i<padCount(nullptr);++i)if(padEligible(padTrack(nullptr,i)))++n;return n;}
 static void clampBank(){trackBank=std::clamp(trackBank,0,std::max(0,(trackTotal()-1)/12));}
-static MediaTrack* bankTrack(int i){int n=trackBank*12+i;return padTrack&&n<trackTotal()?padTrack(nullptr,n):nullptr;}
+static MediaTrack* bankTrack(int i){int n=trackBank*12+i;if(padCount&&padTrack)for(int j=0;j<padCount(nullptr);++j){auto* t=padTrack(nullptr,j);if(padEligible(t)&&n--==0)return t;}return nullptr;}
 static bool alternate=false;
 static bool gpuFailed=false;
 static bool retryPending=false;static ULONGLONG retryAt=0;
@@ -216,7 +217,7 @@ static void draw(HDC dc){
  }
 }
 static void drawAll(HDC dc){draw(dc);fillBox(dc,{0,H,W,totalH-H},RGB(32,39,46));clampBank();
- for(int i=0;i<12;++i){auto b=selector(i);auto* t=bankTrack(i);bool sel=t&&apiGetVal&&apiGetVal(t,"I_SELECTED")>.5;int c=t&&padColor?padColor(t):0;COLORREF col=c?COLORREF(c&0xffffff):RGB(74,83,94);fillBox(dc,b,sel?RGB(255,255,255):edge);fillBox(dc,{b.x+3,b.y+3,b.w-6,b.h-6},t?col:RGB(45,49,54));if(t){COLORREF fg=(GetRValue(col)*299+GetGValue(col)*587+GetBValue(col)*114>150000)?RGB(15,15,15):RGB(255,255,255);txt(dc,{b.x,b.y+4,b.w,32},std::to_string(trackBank*12+i+1),22,fg,true,true);txt(dc,{b.x+2,b.y+38,b.w-4,24},trackName(t,trackBank*12+i),10,fg);}}
+ for(int i=0;i<12;++i){auto b=selector(i);auto* t=bankTrack(i);bool sel=t&&apiGetVal&&apiGetVal(t,"I_SELECTED")>.5;int c=t&&padColor?padColor(t):0;COLORREF col=c?COLORREF(c&0xffffff):RGB(74,83,94);fillBox(dc,b,sel?RGB(255,255,255):edge);fillBox(dc,{b.x+3,b.y+3,b.w-6,b.h-6},t?col:RGB(45,49,54));if(t){COLORREF fg=(GetRValue(col)*299+GetGValue(col)*587+GetBValue(col)*114>150000)?RGB(15,15,15):RGB(255,255,255);txt(dc,{b.x,b.y+4,b.w,32},std::to_string(apiGetVal?(int)apiGetVal(t,"IP_TRACKNUMBER"):trackBank*12+i+1),22,fg,true,true);txt(dc,{b.x+2,b.y+38,b.w-4,24},trackName(t,trackBank*12+i),10,fg);}}
  for(int i=12;i<15;++i)keyFace(dc,selector(i),i==12?"ALL":i==13?"UP":"DOWN",false,i==12?trackTotal()>0:i==13?trackBank>0:(trackBank+1)*12<trackTotal());
 }
 static void paint(HWND hwnd){
@@ -249,7 +250,7 @@ static void point(HWND h,LPARAM lp,int& x,int& y){RECT r{};GetClientRect(h,&r);x
 static void cancel(){press=-1;dragging=dragMoved=false;drag={};pressedBinding={};pressTrack.clear();}
 static void click(int id){
  if(id>=200&&id<212){auto* t=bankTrack(id-200);if(t&&padOnly)padOnly(t);return;}
- if(id==212){if(padSelect&&padTrack)for(int i=0;i<trackTotal();++i)padSelect(padTrack(nullptr,i),true);return;}
+ if(id==212){if(padSelect&&padTrack)for(int i=0;i<padCount(nullptr);++i){auto* t=padTrack(nullptr,i);if(padEligible(t))padSelect(t,true);};return;}
  if(id==213||id==214){trackBank+=id==213?-1:1;clampBank();return;}
  if(id>=100&&id<107){modeIndex=id-100;bank=0;alternate=false;return;}
  if(id==110){bank=std::max(0,bank-1);return;}if(id==111){bank=std::min(bankCount()-1,bank+1);return;}
