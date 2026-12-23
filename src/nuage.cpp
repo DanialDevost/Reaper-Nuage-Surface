@@ -11522,7 +11522,7 @@ public:
     ensureWindows();for(HWND w:g_windows)if(w)
       ShowWindow(w,IsZoomed(w)?SW_SHOWMAXIMIZED:SW_SHOWNORMAL);
     g_surfaceControlContext=this;g_surfaceControl=[](void* ctx,int op){static_cast<ILP2Surface*>(ctx)->virtualFaderControl(op);};
-    ReaVoPad::open();
+    ReaVoPad::start();
   }
   ~ILP2Surface() override{
     cancelTransportSeek();
@@ -11587,6 +11587,7 @@ public:
     return false;
   }
   void Run() override{
+    ReaVoPad::service();
     reportPerf();PerfScope total(PerfRun);
     PluginEdit::service();qFXGestureService();serviceFocusEQ();
     AutomationPanel::servicePreview();
@@ -11760,7 +11761,7 @@ static HWND showSurfaceConfig(const char*,HWND parent,const char*){
 #include "soft_key_native_actions.h"
 static reaper_csurf_reg_t g_registration={"REANUAGE","ReaNuage - Dual QCon + Artist Transport",createSurface,showSurfaceConfig};
 extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_HINSTANCE h,reaper_plugin_info_t* rec){
-  if(!rec){CRPanel::close();CRPersistence::shutdown();SoftKeyNative::close();AutomationPanel::shutdown();unregisterSurfaceKeyboard();unregisterStationaryAction();closeWindows();ThemeArt::clear();g_panStrip.reset();g_meterBackground.reset();g_blueKnob.reset();g_panGraphBackground.reset();g_panDot.reset();if(g_gdiplusToken){Gdiplus::GdiplusShutdown(g_gdiplusToken);g_gdiplusToken=0;}g_host=nullptr;return 0;}
+  if(!rec){ReaVoPad::unregisterAction();CRPanel::close();CRPersistence::shutdown();SoftKeyNative::close();AutomationPanel::shutdown();unregisterSurfaceKeyboard();unregisterStationaryAction();closeWindows();ThemeArt::clear();g_panStrip.reset();g_meterBackground.reset();g_blueKnob.reset();g_panGraphBackground.reset();g_panDot.reset();if(g_gdiplusToken){Gdiplus::GdiplusShutdown(g_gdiplusToken);g_gdiplusToken=0;}g_host=nullptr;return 0;}
   if(rec->caller_version!=REAPER_PLUGIN_VERSION)return 0;
   g_dll=(HINSTANCE)h;g_host=rec;
   Gdiplus::GdiplusStartupInput gdiplusInput;
@@ -11925,5 +11926,6 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
   AutomationPanel::init();
   SoftKeyNative::init();
   registerSurfaceKeyboard();
+  ReaVoPad::registerAction();
   return 1;
 }
