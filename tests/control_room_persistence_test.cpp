@@ -14,7 +14,7 @@
 #include <vector>
 using DWORD=unsigned long;DWORD nowTick=1000;DWORD GetTickCount(){return nowTick;}
 struct MediaTrack{double vol=1;bool mute=false;std::string guid;std::map<std::string,double> meta;std::array<std::array<double,2>,6> sends{},recvs{};};
-struct ReaProject{bool valid=true,clickPresent=true;int layout=12;bool altFold=false;MediaTrack root,talk,click;std::array<MediaTrack,6> dest,ext;std::array<MediaTrack,8> mix;std::array<MediaTrack,4> mon;bool sum=false,dim=false;int last=-1;unsigned folds=0,solos=0;};
+struct ReaProject{bool valid=true,clickPresent=true,evoTemplate=false;int layout=12;bool altFold=false;MediaTrack root,talk,click;std::array<MediaTrack,6> dest,ext;std::array<MediaTrack,8> mix;std::array<MediaTrack,4> mon;bool sum=false,dim=false;int last=-1;unsigned folds=0,solos=0;};
 ReaProject* current=nullptr,*loadingProject=nullptr;
 ReaProject* wheelProject(){return current;} std::string focusGuid(MediaTrack* t){return t?t->guid:"";}
 std::string panOutputCode(MediaTrack*,int){return std::to_string(current->layout);}
@@ -31,6 +31,7 @@ auto apiSendValue=+[](MediaTrack* t,int category,int i,const char* field)->doubl
 auto apiSetSendValue=+[](MediaTrack* t,int category,int i,const char* field,double v)->bool{(category==-1?t->recvs:t->sends)[i][!strcmp(field,"D_VOL")?1:0]=v;return true;};
 namespace CRNative{
 bool valid(){return current&&current->valid;}
+bool evo(){return current&&current->evoTemplate;}
 MediaTrack* roleTrack(const char* role){if(!valid())return nullptr;return !strcmp(role,"ROOT")?&current->root:&current->talk;}
 void discover(bool){}
 }
@@ -98,6 +99,8 @@ int main(){
  loadingProject=nullptr;tick();assert(b.dest[0].vol==.5&&b.click.vol==.9&&b.talk.mute);
  // Undo callbacks are not project loads; user changes are captured.
  loadingProject=&b;CRPersistence::beginLoad(true,nullptr);loadingProject=nullptr;b.dest[0].vol=.3;tick();assert(CRPersistence::studio.at("d0.vol")==.3);
+ // EVO project uses project-native state and must not restore legacy settings.
+ ReaProject evo; evo.evoTemplate=true;evo.root.guid="EVO";evo.dest[0].vol=.12;evo.talk.mute=false;current=&evo;tick();assert(evo.dest[0].vol==.12&&!evo.talk.mute&&CRPersistence::studio.at("d0.vol")==.3);
  // Invalid project must not overwrite the studio state.
  c.valid=false;current=&c;tick();assert(CRPersistence::studio.at("d0.vol")==.3);
  current=&a;tick();assert(a.dest[0].vol==.3);
