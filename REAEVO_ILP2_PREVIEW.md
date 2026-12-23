@@ -39,3 +39,10 @@ Inline:
 
 ## v0.6a unified pan graph
 - Both native channel pan and ReaSurroundPan use the same square face, coordinate mapping and red dot style. Native balance shows one dot and stereo/dual pan shows two dots on the front axis; surround inputs retain live X/Y coordinates.
+
+## v0.7 audio structure
+- MCU Path: trim on turn, native polarity on push, Main/Parent enable on Alt+push. No sub-bus selection on the ILP2 encoder. The master track has no assignable parent.
+- MCU Aux: slots 1–8; Alt+Aux selects slots 9–12. Turn level, Alt+turn pan, push enable, Alt+push pre/post, Shift+push destination. The inherited sparse native mixer slot resolver preserves slot identity.
+- Standalone top-level six-band ReaEQ renamed `Evo EQ` (bands 1–4 EQ, 5–6 low/high cut). The EQ graph is yellow. Inline pages 1–4 gain/Alt frequency, 5–8 gain/Alt Q, with supported XML switch equivalents.
+- Named top-level `Evo Dynamics` container with ReaComp, ReaLimit, ReaGate. Inline pages 1–4 compressor, 5–8 limiter, 9–12 gate (Shift+F1–F4 for the last four); focus pages use the corresponding four physical encoders. Supported native parameters use the existing validated host-ID maps and response curves. Unavailable EVO-only controls are blank; no unrelated plug-in is substituted. ReaLimit release is a rate, not a time.
+- FX instances are user-provisioned; the surface does not create them. The inherited desktop mixer and separate touchscreen panels are not fully migrated in this pass.

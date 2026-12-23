@@ -49,13 +49,13 @@ static StripCache stripResolved(MediaTrack* tr){
   StripCache c;c.state=state;c.project=project;c.legacy=channelStripFX(tr);c.container=stripContainer(tr);
   std::vector<int> candidates;
   if(c.container>=0)candidates=stripChildren(tr,c.container);
-  else if(apiFXCount)for(int i=0,n=apiFXCount(tr);i<n;++i)candidates.push_back(i);
+
   if(c.legacy<0&&!g_stripModels.empty()){
     std::array<std::string,5> saved;std::array<int,5> hits{},matches{},uniqueFX{},uniqueModel{};
     for(int m=0;m<5;++m)saved[m]=stripSaved(tr,m);
     for(int fx:candidates){
       const int i=stripModelIndex(tr,fx);if(i<0)continue;
-      const int m=g_stripModels[i].role;if(m<0||m>=5)continue;
+      const int m=g_stripModels[i].role;const auto& id=g_stripModels[i].id;if(!((m==0&&id=="reagate")||(m==1&&id=="reacomp")||(m==4&&id=="realimit")))continue;
       ++hits[m];uniqueFX[m]=fx;uniqueModel[m]=i;
       if(!saved[m].empty()&&saved[m]!=stripGuid(tr,fx))continue;
       ++matches[m];c.fx[m]=fx;c.model[m]=i;
