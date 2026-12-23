@@ -10339,6 +10339,7 @@ static void open(){
 static void close(){endPanJoystick();SoftKeys::close();releaseCRTalk();CRTalk::release();closePicker();if(window){save();DestroyWindow(window);window=nullptr;}cells.clear();bindings.clear();fingerprint.clear();moving=editing=false;pressedAction=0;}
 }
 
+#include "reavo_xynergi_pad.h"
 #include "control_room_persistence.h"
 #include "control_room_panel.h"
 
@@ -10356,7 +10357,7 @@ static int surfaceKeyboardAccelerator(MSG* msg,accelerator_register_t*){
   }
   const HWND target=msg->hwnd;
   auto belongs=[&](HWND w){return w&&(target==w||IsChild(w,target));};
-  if(belongs(CRPanel::window))return -667;
+  if(belongs(CRPanel::window)||belongs(ReaVoPad::window))return -667;
   if(belongs(MasterMFD::SoftKeys::dialog))return -1;
   if(belongs(MasterMFD::window)){
     // The custom search picker must receive text and navigation normally,
@@ -10386,7 +10387,7 @@ static void unregisterSurfaceKeyboard(){
   if(g_host&&g_surfaceKeyboardRegistered)g_host->Register("-accelerator",&g_surfaceKeyboardRegistration);
   g_surfaceKeyboardRegistered=false;
 }
-static void closeWindows(){EvoArt::clear();clearGRCache();g_meterSamples.clear();MasterMFD::close();finishEQDrag();closeRouteMenu();for(HWND &w:g_windows){if(w){DestroyWindow(w);w=nullptr;}}for(int i=0;i<2;++i)releaseFrameBuffer(i);g_meterGradients.clear();g_grGradients.clear();clearArtCache();releaseDrawObjects();}
+static void closeWindows(){EvoArt::clear();clearGRCache();g_meterSamples.clear();ReaVoPad::close();MasterMFD::close();finishEQDrag();closeRouteMenu();for(HWND &w:g_windows){if(w){DestroyWindow(w);w=nullptr;}}for(int i=0;i<2;++i)releaseFrameBuffer(i);g_meterGradients.clear();g_grGradients.clear();clearArtCache();releaseDrawObjects();}
 // Hardware bank: two individually connected MCU-compliant eight-fader QCons.
 class ILP2Surface final:public IReaperControlSurface{
   struct Unit {
@@ -11521,7 +11522,7 @@ public:
     ensureWindows();for(HWND w:g_windows)if(w)
       ShowWindow(w,IsZoomed(w)?SW_SHOWMAXIMIZED:SW_SHOWNORMAL);
     g_surfaceControlContext=this;g_surfaceControl=[](void* ctx,int op){static_cast<ILP2Surface*>(ctx)->virtualFaderControl(op);};
-    MasterMFD::open();
+    ReaVoPad::open();
   }
   ~ILP2Surface() override{
     cancelTransportSeek();
