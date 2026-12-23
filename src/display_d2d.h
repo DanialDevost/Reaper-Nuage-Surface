@@ -5,6 +5,7 @@
 #include <dwrite.h>
 #include <wrl/client.h>
 #include <map>
+#include <memory>
 #include <array>
 #include <cstdint>
 #include <vector>
@@ -24,7 +25,7 @@ class Renderer {
   ComPtr<ID2D1Factory> factory;
   ComPtr<IDWriteFactory> write;
   ComPtr<ID2D1HwndRenderTarget> target;
-  ComPtr<ID2D1Bitmap> ramp;
+  ComPtr<ID2D1Bitmap> ramp,dimRamp;
   ComPtr<ID2D1SolidColorBrush> brush;
   std::map<int,ComPtr<IDWriteTextFormat>> formats;
   // Device-independent paths are recorded on full rack paints only.
@@ -35,10 +36,11 @@ class Renderer {
     float weight=1.f;
   };
   std::vector<Curve> curves;
-  enum class Kind {Fill,Line,Ellipse,Text,Curve,Round};
+  enum class Kind {Fill,Line,Ellipse,Text,Curve,Round,Bitmap};
   struct Primitive {
     Kind kind=Kind::Fill;D2D1_RECT_F r{};COLORREF ink=0,face=0;
     float weight=0,radius=0;int font=0,align=0;bool bold=false,filled=false;std::wstring text;size_t curve=0;
+    std::shared_ptr<const std::vector<uint32_t>> pixels;int bitmapW=0,bitmapH=0;D2D1_RECT_F bitmapClip{};
   };
   std::vector<Primitive> primitives;
   ComPtr<ID2D1BitmapRenderTarget> staticTarget;
@@ -78,7 +80,7 @@ class Renderer {
 public:
   void reset(){
     staticLayer.Reset();staticTarget.Reset();primitives.clear();staticDirty=true;sceneFailed=false;sceneX=sceneY=1.f;
-    brush.Reset();ramp.Reset();target.Reset();
+    brush.Reset();ramp.Reset();dimRamp.Reset();target.Reset();
     curves.clear();formats.clear();write.Reset();factory.Reset();
     width=height=0;window=nullptr;rampRevision=~0ULL;
   }
@@ -102,17 +104,19 @@ public:
     window=hwnd;width=w;height=h;
     return true;
   }
-  bool setRamp(const std::array<DWORD,256>& pixels,unsigned long long revision){
+  bool setRamp(const std::array<DWORD,256>& pixels,unsigned long long revision,const std::array<DWORD,256>* dim=nullptr){
     if(ramp&&rampRevision==revision)return true;
-    ramp.Reset();
+    ramp.Reset();dimRamp.Reset();
     if(!target||FAILED(target->CreateBitmap(D2D1::SizeU(1,256),pixels.data(),4,
           D2D1::BitmapProperties(pixelFormat(),96.f,96.f),ramp.GetAddressOf())))return false;
+    if(dim&&FAILED(target->CreateBitmap(D2D1::SizeU(1,256),dim->data(),4,D2D1::BitmapProperties(pixelFormat(),96.f,96.f),dimRamp.GetAddressOf())))return false;
     rampRevision=revision;return true;
   }
   void fill(int x,int y,int w,int h,COLORREF c){
     if(w<1||h<1)return;
     brush->SetColor(color(c));target->FillRectangle(bounds(x,y,w,h),brush.Get());
   }
+  bool dim(int x,int bottom,int w,int fullH){if(!dimRamp||w<1||fullH<1)return false;target->DrawBitmap(dimRamp.Get(),bounds(x,bottom-fullH,w,fullH),1.f,D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);return true;}
   void peak(int x,int bottom,int w,int fullH,int h){
     if(w<1||h<1||fullH<1)return;
     const float start=256.f*(1.f-float(h)/float(fullH));
@@ -129,6 +133,11 @@ public:
   void clearCurves(){curves.clear();primitives.clear();staticDirty=true;sceneFailed=false;staticLayer.Reset();}
   void setSceneScale(float x,float y){sceneX=x;sceneY=y;}
   void liveScale(float x,float y){target->SetTransform(D2D1::Matrix3x2F::Scale(x,y));}
+  bool addBitmap(std::shared_ptr<const std::vector<uint32_t>> pixels,int x,int y,int w,int h,D2D1_RECT_F clip){
+    if(!pixels||w<1||h<1)return false;
+    Primitive p;p.kind=Kind::Bitmap;p.r=bounds(x,y,w,h);p.pixels=std::move(pixels);p.bitmapW=w;p.bitmapH=h;p.bitmapClip=clip;
+    primitives.push_back(std::move(p));staticDirty=true;return true;
+  }
   void addFill(int x,int y,int w,int h,COLORREF c){
     if(w<1||h<1)return;
     Primitive p;p.kind=Kind::Fill;p.r=bounds(x,y,w,h);p.ink=c;primitives.push_back(std::move(p));staticDirty=true;
@@ -181,6 +190,14 @@ public:
     for(const auto& p:primitives){
       b->SetColor(color(p.ink));
       switch(p.kind){
+      case Kind::Bitmap:{
+        ComPtr<ID2D1Bitmap> bitmap;
+        const auto fmt=D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_PREMULTIPLIED);
+        if(FAILED(rt->CreateBitmap(D2D1::SizeU(UINT32(p.bitmapW),UINT32(p.bitmapH)),p.pixels->data(),UINT32(p.bitmapW*4),D2D1::BitmapProperties(fmt,96.f,96.f),bitmap.GetAddressOf()))){sceneFailed=true;break;}
+        rt->PushAxisAlignedClip(p.bitmapClip,D2D1_ANTIALIAS_MODE_ALIASED);
+        rt->DrawBitmap(bitmap.Get(),p.r,1.f,D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+        rt->PopAxisAlignedClip();break;
+      }
       case Kind::Curve:{
         const auto& c=curves[p.curve];rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         rt->PushAxisAlignedClip(c.clip,D2D1_ANTIALIAS_MODE_ALIASED);

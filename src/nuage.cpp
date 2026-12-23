@@ -25,6 +25,7 @@
 #include "strip_xml.h"
 #include "display_d2d.h"
 #include "reaper_plugin.h"
+#include "theme_art.h"
 
 static reaper_plugin_info_t* g_host = nullptr;
 static HINSTANCE g_dll = nullptr;
@@ -271,11 +272,17 @@ static constexpr int NuageRackTop=10;
 static constexpr int NuageMixNameY=370;
 static constexpr int NuageStereoMixNameY=433;
 static constexpr int NuageNameSectionH=30;
+static constexpr int NuageSurroundPanSize=72,NuageStereoPanSize=25;
+static constexpr int NuageRackUnfoldMS=170;
+static int g_mixerSplitOffset=0; // Shared design-coordinate preference for both banks.
+static int g_mixSplitY[2]{},g_mixMeterY[2]{};
+static DWORD g_rackUnfoldStart=0;
+static bool g_rackUnfoldFinished[2]{true,true};
 static constexpr int NuageEQGraphH=60;
 static constexpr int NuageEQFieldH=17;
 static constexpr int NuageEQBandH=4*NuageEQFieldH;
 static_assert(NuageRackTop+20+NuageEQGraphH+4*NuageEQBandH<=NuageMixNameY-5,"Expanded EQ must fit above meter section");
-static_assert(NuageStereoMixNameY-NuageMixNameY==88-25,"Stereo layout must preserve meter height");
+static_assert(NuageSurroundPanSize<88,"Keep the surround plot compact");
 // Use identical design coordinates for painting and mouse hit-testing.
 static int stripRowHeight(int slot){return 20+(g_stripMode&&slot==g_stripPage?130:0);}
 static int rackRowTop(int rack,int slot){
@@ -285,11 +292,33 @@ static int rackRowHeight(int rack,int slot){return rack==RackStrip?stripRowHeigh
 static int rackContentHeight(int rack){return rackRowTop(rack,rackSlots(rack))+(rack==RackEQ?NuageEQGraphH:0);}
 // Expanded EQ occupies the existing upper zone, never the meter/pan zone.
 static bool rackHeaderVisible(int rack){if(g_openRack==RackEQ)return rack==RackEQ;if(g_openRack==RackStrip&&g_stripMode)return rack<=RackStrip;return true;}
-static int rackHeaderTop(int rack){
-  if(g_openRack==RackEQ&&rack==RackEQ)return NuageRackTop;
-  return NuageRackTop+rack*20+(g_openRack>=0&&g_openRack<rack?rackContentHeight(g_openRack):0);
+static double rackUnfoldFraction(DWORD now=GetTickCount()){
+  if(!g_rackUnfoldStart||g_openRack<0)return 1.;
+  const double t=std::clamp(double(DWORD(now-g_rackUnfoldStart))/NuageRackUnfoldMS,0.,1.);
+  const double remaining=1.-t;return 1.-remaining*remaining*remaining;
 }
-static int mixNameY(bool compactStereo){return compactStereo?NuageStereoMixNameY:NuageMixNameY;}
+static int rackRevealHeight(int rack,double fraction){
+  return (int)std::lround(rackContentHeight(rack)*fraction);
+}
+static int rackHeaderTop(int rack,double fraction=1.){
+  if(g_openRack==RackEQ&&rack==RackEQ)return NuageRackTop;
+  return NuageRackTop+rack*20+(g_openRack>=0&&g_openRack<rack?rackRevealHeight(g_openRack,fraction):0);
+}
+static int defaultMixNameY(bool compactStereo){return compactStereo?NuageStereoMixNameY:NuageMixNameY;}
+static int minMixNameY(){
+  int bottom=NuageRackTop;
+  for(int r=0;r<RackCount;++r)if(rackHeaderVisible(r))
+    bottom=std::max(bottom,rackHeaderTop(r)+(g_openRack==r?20+rackContentHeight(r):18));
+  return std::max(180,bottom+6);
+}
+static int maxMixNameY(bool compactStereo){
+  // Keep at least 80 design pixels for the actual peak meters, even at
+  // maximum rack height. The encoder area and nameplate height stay fixed.
+  return 690-25-NuageNameSectionH-30-(compactStereo?NuageStereoPanSize:NuageSurroundPanSize)-12-80;
+}
+static int mixNameY(bool compactStereo){
+  return std::clamp(defaultMixNameY(compactStereo)+g_mixerSplitOffset,minMixNameY(),maxMixNameY(compactStereo));
+}
 static int rackHit(int y,int height){
   if(height<1)return -1;
   auto Y=[height](int p){return (int)std::lround(p*height/768.0);};
@@ -301,7 +330,13 @@ static int rackHit(int y,int height){
   return -1;
 }
 static void redrawNuageRacks(){for(HWND w:g_windows)if(w)InvalidateRect(w,nullptr,FALSE);}
-static void openNuageRack(int rack){g_openRack=rack;redrawNuageRacks();}
+static void openNuageRack(int rack){
+  if(g_openRack!=rack){
+    g_rackUnfoldStart=rack>=0?GetTickCount():0;
+    for(bool& done:g_rackUnfoldFinished)done=rack<0;
+  }
+  g_openRack=rack;redrawNuageRacks();
+}
 static int g_panPage = 0;          // Nuage surround pages 1..8 plus immersive elevation
 static bool g_panMode = true;     // The initial MCU encoder assignment
 static bool g_eqMode = false;     // MCU EQ assignment, also owns filters graph
@@ -1496,6 +1531,7 @@ static void readMidiSettings(){
   const std::string path=midiSettingsPath();
   g_bankFollowsSelection=GetPrivateProfileIntA("Navigation","BankFollowsSelection",0,path.c_str())!=0;
   g_autoFocusEQEditor=GetPrivateProfileIntA("Display","AutoOpenEQFocusEditor",1,path.c_str())!=0;
+  g_mixerSplitOffset=std::clamp((int)GetPrivateProfileIntA("Display","MixerSplitOffset",0,path.c_str()),-260,90);
   for(int i=0;i<8;++i){
     const std::string key="Port"+std::to_string(i);
     g_midiPorts[i]=GetPrivateProfileIntA("MIDI",key.c_str(),-1,path.c_str());
@@ -2329,7 +2365,9 @@ static void shutdown(){close();for(auto& a:actions)if(a.registered){g_host->Regi
 }
 // Registered CVC actions share the surface's native mixer operations.
 struct ChannelViewAction {const char* id;const char* name;int op;int cmd=0;gaccel_register_t accel{};bool registered=false;int lastState=-2;};
+namespace CRPanel {static void show();static void close();static bool open();}
 static ChannelViewAction g_channelViewActions[]={
+  {"REANUAGE_CR_PANEL","ReaNuage: Toggle Control Room / Main Meter",251},
   {"REANUAGE_CR_VALIDATE","ReaNuage: Control Room - Validate native tracks",250},
   {"REANUAGE_CVC_TOGGLE_INSTRUMENT","ReaNuage: Channel View Control - Toggle Instrument Channels",160},
   {"REANUAGE_CVC_ISOLATE_INSTRUMENT","ReaNuage: Channel View Control - Show Only Instrument Channels",170},
@@ -2374,6 +2412,7 @@ static bool g_channelViewActionTimer=false;
 static void invokeChannelViewAction(int op);
 static void channelViewActionTimer();
 static int channelViewActionState(int op){
+  if(op==251)return CRPanel::open()?1:0;
   if(op>=160&&op<166)return (g_channelTypes&(1u<<(op-160)))!=0;
   if(op>=76&&op<=78)return g_channelAgent==op-75;
   if(op==45)return g_channelAgent==4;
@@ -2849,6 +2888,7 @@ static void channelViewActionTimer(){
   else refreshChannelViewActionFeedback();
 }
 static void invokeChannelViewAction(int op){
+  if(op==251){CRPanel::show();refreshChannelViewActionFeedback();return;}
   if(op==250){CRNative::showStatus();return;}
   finishWheelUndo();
   const bool recall=op>=200&&op<208,save=op>=210&&op<218;
@@ -5755,24 +5795,35 @@ static void slotText(HDC dc,const std::string& value,int x,int y,int w,int h,int
   DrawTextA(dc,value.c_str(),-1,&r,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX|(right?DT_RIGHT:DT_LEFT));
   SelectObject(dc,old);
 }
-static void paintSlotFill(HDC dc,const Param& p,int x,int y,int w,int h,bool bipolar,bool on,COLORREF accent){
+static bool themeArt(HDC dc,const char* name,int x,int y,int w,int h,COLORREF tint=CLR_INVALID,int clipX=0,int clipW=0){
+  if(w<1||h<1)return false;
+  const bool clipped=clipW>0;
+  if(g_gpuPaintPanel>=0){
+    if(!g_gpuRecording)return ThemeArt::get(name)!=nullptr;
+    return g_gpu[g_gpuPaintPanel].addBitmap(ThemeArt::raster(name,w,h,tint),x,y,w,h,clipped?NuageGPU::bounds(clipX,y+1,clipW,std::max(0,h-2)):NuageGPU::bounds(x,y,w,h));
+  }
+  if(clipped){const int saved=SaveDC(dc);if(!saved)return false;IntersectClipRect(dc,clipX,y+1,clipX+clipW,y+h-1);
+    const bool ok=ThemeArt::draw(dc,name,x,y,w,h,tint);RestoreDC(dc,saved);return ok;}
+  return ThemeArt::draw(dc,name,x,y,w,h,tint);
+}
+static void paintSlotFill(HDC dc,const Param& p,int x,int y,int w,int h,bool bipolar,bool on,COLORREF accent,bool sendAsset=false){
   if(w<2||h<2)return;
   const COLORREF base=themeColor("col_main_bg2",rgb(52,57,63)),bg=shade(base,-20);
-  consoleSlot(dc,x,y,w,h,bg,shade(base,-31));
+  const char* emptyAsset=sendAsset?"mcp_sendlist_empty.png":"mcp_fxlist_empty.png";
+  const char* activeAsset=sendAsset?(on?"mcp_sendlist_norm.png":"mcp_sendlist_mute.png"):(on?"mcp_fxlist_norm.png":"mcp_fxlist_byp.png");
+  const bool themed=themeArt(dc,emptyAsset,x,y,w,h);
+  if(!themed)consoleSlot(dc,x,y,w,h,bg,shade(base,-31));
   if(p.value!="--"){
     const int pos=std::clamp((int)std::lround(clamp01(p.norm)*(w-2)),0,w-2),origin=bipolar?(w-2)/2:0;
     const COLORREF fill=mixColor(bg,accent,on?.82:.10);
-    if(g_gpuPaintPanel>=0){
-      auto& out=g_gpu[g_gpuPaintPanel];const int l=std::max(2,1+std::min(pos,origin)),r=std::min(w-2,1+std::max(pos,origin));
-      out.addFill(x+l,y+1,r-l,h-2,fill);if(bipolar)out.addFill(x+1+origin,y+1,1,h-2,shade(bg,45));
-    }else{
-      rect(dc,x+1+std::min(pos,origin),y+1,std::abs(pos-origin),h-2,fill);if(bipolar)line(dc,x+1+origin,y+1,x+1+origin,y+h-1,shade(bg,45));
-    }
+    const int l=std::max(1,1+std::min(pos,origin)),r=std::min(w-1,1+std::max(pos,origin));
+    if(r>l&&!themeArt(dc,activeAsset,x,y,w,h,fill,x+l,r-l))rect(dc,x+l,y+1,r-l,h-2,fill);
+    if(bipolar)line(dc,x+1+origin,y+1,x+1+origin,y+h-1,shade(bg,45));
   }
-  consoleOutline(dc,x,y,w,h,shade(base,-9),3);
+  if(!themed)consoleOutline(dc,x,y,w,h,shade(base,-9),3);
 }
-static void paintEQSlider(HDC dc,const Param& p,int x,int y,int w,int h,bool bipolar,bool on,int fontSize,COLORREF accent=rgb(35,140,35),const std::string& name=""){
-  paintSlotFill(dc,p,x,y,w,h,bipolar,on,accent);
+static void paintEQSlider(HDC dc,const Param& p,int x,int y,int w,int h,bool bipolar,bool on,int fontSize,COLORREF accent=rgb(35,140,35),const std::string& name="",bool sendAsset=false){
+  paintSlotFill(dc,p,x,y,w,h,bipolar,on,accent,sendAsset);
   const COLORREF base=themeColor("col_main_bg2",rgb(52,57,63)),bg=shade(base,-20);
   const COLORREF inkBase=mixColor(themeColor("col_main_text2",contrastInk(bg)),contrastInk(bg),.84);
   const COLORREF ink=on?inkBase:mixColor(inkBase,bg,.20);
@@ -7019,7 +7070,7 @@ static void paintFocusDynamicsKnobs(HDC dc,MediaTrack* tr,int panel,int x,int y,
 // The Nuage treatment is purely a foreground scale overlay.
 static double nuageMeterDepth(double db){return 1.0-clamp01((db+60.0)/63.0);}
 static void paintNuageMeterScale(HDC dc,int x,int top,int w,int h,int font,COLORREF bg,COLORREF ink,
-                                 int dirtyTop,int dirtyBottom,int dirtyLeft,int dirtyRight){
+                                 int dirtyTop,int dirtyBottom,int dirtyLeft,int dirtyRight,bool mutedScale){
   if(w<2||h<1||dirtyBottom<=dirtyTop||dirtyRight<=dirtyLeft)return;
   const int saved=SaveDC(dc);if(!saved)return;
   const int clipped=IntersectClipRect(dc,std::max(x,dirtyLeft),std::max(top,dirtyTop),
@@ -7029,8 +7080,8 @@ static void paintNuageMeterScale(HDC dc,int x,int top,int w,int h,int font,COLOR
   const int fs=std::max(5,std::min({font,w-2,std::max(5,h/15)}));
   // Preserve theme tint, but enforce readable contrast on dark meter wells.
   const double lum=.2126*GetRValue(ink)+.7152*GetGValue(ink)+.0722*GetBValue(ink);
-  const COLORREF number=lum<190.?mixColor(ink,RGB(255,255,255),(190.-lum)/(255.-lum)):ink;
-  const COLORREF tick=mixColor(bg,number,.73);
+  const COLORREF number=mutedScale?rgb(115,115,117):(lum<190.?mixColor(ink,RGB(255,255,255),(190.-lum)/(255.-lum)):ink);
+  const COLORREF tick=mutedScale?rgb(90,90,92):mixColor(bg,number,.73);
   const COLORREF shadow=RGB(12,12,12);
   const int halfGap=std::min((w-2)/2,std::max(3,fs*3/4));
   for(int db=0;db>=-60;db-=6){
@@ -7087,7 +7138,7 @@ struct MeterGradient {
   HDC dc=nullptr;HBITMAP bitmap=nullptr;HGDIOBJ old=nullptr;
   ~MeterGradient(){if(dc&&old)SelectObject(dc,old);if(bitmap)DeleteObject(bitmap);if(dc)DeleteDC(dc);}
 };
-static std::map<std::pair<int,int>,std::unique_ptr<MeterGradient>> g_meterGradients;
+static std::map<std::tuple<int,int,bool,COLORREF>,std::unique_ptr<MeterGradient>> g_meterGradients;
 static std::map<std::array<unsigned long long,4>,std::unique_ptr<MeterGradient>> g_grGradients;
 // Refresh at UI cadence, not for each bar or each changed pixel.
 static void refreshRackPalette(){
@@ -7095,8 +7146,9 @@ static void refreshRackPalette(){
   if(checked&&now-checked<200)return;checked=now;
   auto next=g_rackTint;
   for(int i=0;i<TintCount;++i)next[i]=themeColor(rackTintSpecs[i].key,rackTintSpecs[i].fallback);
-  if(next==g_rackTint)return;
-  bool meterChanged=false;for(int i=TintMeterTop;i<TintCount;++i)meterChanged|=next[i]!=g_rackTint[i];
+  const bool artChanged=ThemeArt::refresh();
+  if(next==g_rackTint&&!artChanged)return;
+  bool meterChanged=artChanged;for(int i=TintMeterTop;i<TintCount;++i)meterChanged|=next[i]!=g_rackTint[i];
   g_rackTint=next;++g_rackTintRevision;
   if(meterChanged)g_meterGradients.clear();
   g_grGradients.clear();
@@ -7115,11 +7167,18 @@ static const std::array<DWORD,256>& meterRamp(){
       t<.5?mixColor(rackTint(TintMeterTop),rackTint(TintMeterMid),(t-zero)/(.5-zero)):
       mixColor(rackTint(TintMeterMid),rackTint(TintMeterBottom),(t-.5)*2.);
     ramp[i]=(DWORD(GetRValue(c))<<16)|(DWORD(GetGValue(c))<<8)|DWORD(GetBValue(c));
+    uint32_t pixel=(uint32_t)ramp[i];ThemeArt::meterPixel(0,i,1,256,true,pixel,pixel);ramp[i]=pixel;
   }
   return ramp;
 }
-static HDC meterGradient(HDC dc,int w,int h){
-  const auto key=std::make_pair(w,h);
+static const std::array<DWORD,256>* meterDimRamp(){
+  static std::array<DWORD,256> ramp{};static unsigned long long revision=~0ULL;static bool available=false;
+  if(revision!=g_rackTintRevision){revision=g_rackTintRevision;available=ThemeArt::get("meter_strip_v.png")!=nullptr;
+    for(int i=0;i<256;++i){uint32_t pixel=0;available=ThemeArt::meterPixel(0,i,1,256,false,0,pixel)&&available;ramp[i]=pixel;}}
+  return available?&ramp:nullptr;
+}
+static HDC meterGradient(HDC dc,int w,int h,bool lit,COLORREF bg){
+  const auto key=std::make_tuple(w,h,lit,bg);
   auto it=g_meterGradients.find(key);
   if(it!=g_meterGradients.end())return it->second->dc;
   // Bounded cache: window resizing cannot accumulate unlimited bitmaps.
@@ -7135,18 +7194,21 @@ static HDC meterGradient(HDC dc,int w,int h){
   auto* pixels=static_cast<DWORD*>(bits);const auto& ramp=meterRamp();
   for(int y=0;y<h;++y){
     const int k=h>1?y*255/(h-1):0;
-    std::fill_n(pixels+(size_t)y*w,w,ramp[k]);
+    DWORD color=lit?ramp[k]:((DWORD(GetRValue(bg))<<16)|(DWORD(GetGValue(bg))<<8)|DWORD(GetBValue(bg)));
+    if(!lit){uint32_t pixel=(uint32_t)color;ThemeArt::meterPixel(0,y,1,h,false,pixel,pixel);color=pixel;}
+    std::fill_n(pixels+(size_t)y*w,w,color);
   }
   g->old=SelectObject(g->dc,g->bitmap);
   if(!g->old||g->old==HGDI_ERROR){g->old=nullptr;return nullptr;}
   const auto out=g->dc;g_meterGradients.emplace(key,std::move(g));return out;
 }
-static bool paintMeterSlice(HDC dc,int x,int bottom,int w,int fullH,int low,int high){
+static bool paintMeterSlice(HDC dc,int x,int bottom,int w,int fullH,int low,int high,bool lit=true,COLORREF bg=RGB(0,0,0)){
   if(w<=0||fullH<=0)return false;
   low=std::clamp(low,0,fullH);high=std::clamp(high,0,fullH);
   if(high<=low)return true;
-  if(HDC gradient=meterGradient(dc,w,fullH))
+  if(HDC gradient=meterGradient(dc,w,fullH,lit,bg))
     return BitBlt(dc,x,bottom-high,w,high-low,gradient,0,fullH-high,SRCCOPY)!=0;
+  if(!lit){rect(dc,x,bottom-high,w,high-low,bg);return true;}
   // Resource exhaustion fallback retains the original clipped gradient path.
   BITMAPINFO info{};info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
   info.bmiHeader.biWidth=1;info.bmiHeader.biHeight=-256;
@@ -7165,7 +7227,7 @@ static void meterDirty(HWND hwnd,int x,int y,int w,int h){
   InvalidateRect(hwnd,&r,FALSE);
 }
 static bool paintMeterBars(HDC dc,HWND hwnd,MediaTrack* tr,int left,int top,int width,int height,
-                           COLORREF bg,MeterPixels& state,bool full,bool focus,COLORREF scaleInk,int scaleFont){
+                           COLORREF bg,MeterPixels& state,bool full,bool focus,COLORREF scaleInk,int scaleFont,bool mutedScale=false){
   if(width<=0||height<=0)return false;
   const auto now=GetTickCount64();
   const int play=apiPlayState?apiPlayState():0;
@@ -7191,10 +7253,11 @@ static bool paintMeterBars(HDC dc,HWND hwnd,MediaTrack* tr,int left,int top,int 
     const int h=(int)std::lround(height*(1.-nuageMeterDepth(ampDB(peak))));
     signal|=h>0;
     const int old=state.height[c];
+    if(reset&&g_gpuPaintPanel<0)paintMeterSlice(dc,bx,bottom,barW,height,0,height,false,bg);
     if(h==old)continue;
     if(g_gpuPaintPanel<0){
-      if(h>old){if(!paintMeterSlice(dc,bx,bottom,barW,height,old,h))continue;}
-      else rect(dc,bx,bottom-old,barW,old-h,bg);
+      if(h>old){if(!paintMeterSlice(dc,bx,bottom,barW,height,old,h,true,bg))continue;}
+      else paintMeterSlice(dc,bx,bottom,barW,height,h,old,false,bg);
     }
     state.height[c]=h;
     if(!reset)changedSlices[changedCount++]={bx,bottom-std::max(h,old),bx+barW,bottom-std::min(h,old)};
@@ -7211,7 +7274,7 @@ static bool paintMeterBars(HDC dc,HWND hwnd,MediaTrack* tr,int left,int top,int 
   // The bars are drawn first. Reapply the same scale only to the changed
   // rectangle so partial 60 Hz blits cannot erase its lines or numbers.
   if(reset){
-    paintNuageMeterScale(dc,left,top,width,height,scaleFont,bg,scaleInk,top,bottom,left,left+width);
+    paintNuageMeterScale(dc,left,top,width,height,scaleFont,bg,scaleInk,top,bottom,left,left+width,mutedScale);
     meterDirty(hwnd,left,top,width,height);return true;
   }
   if(dirtyBottom>dirtyTop){
@@ -7230,7 +7293,7 @@ static bool paintMeterBars(HDC dc,HWND hwnd,MediaTrack* tr,int left,int top,int 
         if(saved){
           const int clip=ExtSelectClipRgn(dc,region,RGN_AND);
           if(clip!=ERROR){
-            paintNuageMeterScale(dc,left,top,width,height,scaleFont,bg,scaleInk,dirtyTop,dirtyBottom,dirtyLeft,dirtyRight);
+            paintNuageMeterScale(dc,left,top,width,height,scaleFont,bg,scaleInk,dirtyTop,dirtyBottom,dirtyLeft,dirtyRight,mutedScale);
             overlaid=true;
           }
           RestoreDC(dc,saved);
@@ -7240,7 +7303,7 @@ static bool paintMeterBars(HDC dc,HWND hwnd,MediaTrack* tr,int left,int top,int 
     }
     if(!overlaid)for(int i=0;i<changedCount;++i){
       const auto& r=changedSlices[i];
-      paintNuageMeterScale(dc,left,top,width,height,scaleFont,bg,scaleInk,r.top,r.bottom,r.left,r.right);
+      paintNuageMeterScale(dc,left,top,width,height,scaleFont,bg,scaleInk,r.top,r.bottom,r.left,r.right,mutedScale);
     }
     meterDirty(hwnd,dirtyLeft,dirtyTop,dirtyRight-dirtyLeft,dirtyBottom-dirtyTop);return true;
   }
@@ -7337,12 +7400,12 @@ static bool paintFocusSides(HDC dc,HWND hwnd,FocusMeter& m,bool full){
 static void paintLiveMeter(HDC dc,LiveMeterLayout& l,int panel,int strip){
   if(!routeValid(l.tr)||l.bottom<=l.top)return;
   const int left=l.x+l.scaleW,width=l.right-l.faderW-left;
-  paintMeterBars(dc,nullptr,l.tr,left,l.top,width,l.bottom-l.top,l.bg,l.pixels,true,false,l.ink,std::max(8,(int)std::lround(10*l.height/768.)));
+  paintMeterBars(dc,nullptr,l.tr,left,l.top,width,l.bottom-l.top,l.bg,l.pixels,true,false,l.ink,std::max(8,(int)std::lround(10*l.height/768.)),true);
   paintMeterFader(dc,nullptr,l,panel,strip,true);
 }
 // GPU drawing consumes only the pixel state already sampled on the UI thread.
 static void gpuPeakBars(NuageGPU::Renderer& out,const MeterPixels& state,int left,int top,int width,int height,
-                        COLORREF bg,COLORREF ink,int font,bool focus){
+                        COLORREF bg,COLORREF ink,int font,bool focus,bool mutedScale=false){
   if(state.channels<1||width<1||height<1)return;
   const int ch=std::min(state.channels,width);
   const int gap=focus?(width>=ch*3?1:0):(width>=ch*4?2:width>=ch*2?1:0);
@@ -7350,14 +7413,15 @@ static void gpuPeakBars(NuageGPU::Renderer& out,const MeterPixels& state,int lef
   out.clip(left,top,width,height);
   for(int c=0;c<ch;++c){
     const int bx=left+c*usable/ch+c*gap,barW=(c+1)*usable/ch-c*usable/ch;
+    out.dim(bx,bottom,barW,height);
     out.peak(bx,bottom,barW,height,std::clamp(state.height[c],0,height));
   }
   if(width>=2){
     const int l=left+1,r=left+width-1,mid=left+width/2;
     const int fs=std::max(5,std::min({font,width-2,std::max(5,height/15)}));
     const double lum=.2126*GetRValue(ink)+.7152*GetGValue(ink)+.0722*GetBValue(ink);
-    const COLORREF number=lum<190.?mixColor(ink,RGB(255,255,255),(190.-lum)/(255.-lum)):ink;
-    const COLORREF tick=mixColor(bg,number,.73);
+    const COLORREF number=mutedScale?rgb(115,115,117):(lum<190.?mixColor(ink,RGB(255,255,255),(190.-lum)/(255.-lum)):ink);
+    const COLORREF tick=mutedScale?rgb(90,90,92):mixColor(bg,number,.73);
     const int halfGap=std::min((width-2)/2,std::max(3,fs*3/4));
     for(int db=0;db>=-60;db-=6){
       const int y=std::clamp(top+(int)std::lround(height*nuageMeterDepth(db)),top,bottom-1);
@@ -7407,7 +7471,7 @@ static void gpuPanelMeters(NuageGPU::Renderer& out,int panel){
   for(const auto& meter:g_liveGR[panel])gpuModuleGR(out,meter);
   const auto& m=g_focusMeter[panel];
   if(m.track&&m.pixels.channels>0){
-    gpuPeakBars(out,m.pixels,m.x,m.y,m.w,m.h,m.bg,m.ink,m.font,true);
+    gpuPeakBars(out,m.pixels,m.x,m.y,m.w,m.h,m.bg,m.ink,m.font,true,true);
     gpuCompressorGR(out,m.side,m.x,m.y,m.h,m.grW,m.grInk,m.grBg);
     gpuArrow(out,m.side,m.x+m.w,m.y,m.h,m.arrowW,m.bg,m.ink);
     return;
@@ -7415,7 +7479,7 @@ static void gpuPanelMeters(NuageGPU::Renderer& out,int panel){
   for(const auto& l:g_liveMeters[panel]){
     if(!l.tr||l.pixels.channels<1||l.bottom<=l.top)continue;
     const int left=l.x+l.scaleW,width=l.right-l.faderW-left,h=l.bottom-l.top;
-    gpuPeakBars(out,l.pixels,left,l.top,width,h,l.bg,l.ink,std::max(8,(int)std::lround(10*l.height/768.)),false);
+    gpuPeakBars(out,l.pixels,left,l.top,width,h,l.bg,l.ink,std::max(8,(int)std::lround(10*l.height/768.)),false,true);
     gpuCompressorGR(out,l.side,left,l.top,h,l.scaleW-3,l.grInk,l.grBg);
     gpuArrow(out,l.side,left+width,l.top,h,l.faderW-3,l.bg,l.ink);
     auto Y=[&](int v){return (int)std::lround(v*l.height/768.);};
@@ -7427,7 +7491,7 @@ static void gpuPanelMeters(NuageGPU::Renderer& out,int panel){
 static void paintFocusMeterLive(HDC dc,int panel){
   auto& m=g_focusMeter[panel];
   if(!m.track||m.track!=unitFocusTrack(panel)||!routeValid(m.track)||m.w<1||m.h<1)return;
-  paintMeterBars(dc,nullptr,m.track,m.x,m.y,m.w,m.h,m.bg,m.pixels,true,true,m.ink,m.font);
+  paintMeterBars(dc,nullptr,m.track,m.x,m.y,m.w,m.h,m.bg,m.pixels,true,true,m.ink,m.font,true);
   paintFocusSides(dc,nullptr,m,true);
 }
 // Fast ticks modify the persistent bitmap directly, then request only
@@ -7438,14 +7502,14 @@ static bool updateLivePanel(HWND hwnd,int panel,bool controls){
   if(unitFocused(panel)){
     auto& m=g_focusMeter[panel];
     if(m.track&&m.track==unitFocusTrack(panel)&&routeValid(m.track)){
-      dirty|=paintMeterBars(dc,hwnd,m.track,m.x,m.y,m.w,m.h,m.bg,m.pixels,false,true,m.ink,m.font);
+      dirty|=paintMeterBars(dc,hwnd,m.track,m.x,m.y,m.w,m.h,m.bg,m.pixels,false,true,m.ink,m.font,true);
       dirty|=paintChannelGR(dc,hwnd,m.track,m.x,m.y,m.h,m.grW,m.grInk,m.grBg,m.side,false);
     }
   }else for(int i=0;i<8;++i){
     auto& l=g_liveMeters[panel][i];
     if(!l.tr||l.tr!=trackAt(g_bank+panel*8+i)||!routeValid(l.tr))continue;
     const int left=l.x+l.scaleW,width=l.right-l.faderW-left;
-    dirty|=paintMeterBars(dc,hwnd,l.tr,left,l.top,width,l.bottom-l.top,l.bg,l.pixels,false,false,l.ink,std::max(8,(int)std::lround(10*l.height/768.)));
+    dirty|=paintMeterBars(dc,hwnd,l.tr,left,l.top,width,l.bottom-l.top,l.bg,l.pixels,false,false,l.ink,std::max(8,(int)std::lround(10*l.height/768.)),true);
     dirty|=paintChannelGR(dc,hwnd,l.tr,left,l.top,l.bottom-l.top,l.scaleW-3,l.grInk,l.grBg,l.side,false);
   }
   // Volume arrow/labels remain on the slow control cadence. GR and
@@ -7513,18 +7577,20 @@ static void paintChannelOverview(HDC dc,MediaTrack* tr,int panel,int x,int y,int
       }else if(rack==RackSends&&row<8){
         const int send=nuageRouteSend(tr,row);const bool exists=auxSendValid(tr,send),pre=exists&&auxValue(tr,send,"I_SENDMODE",0)!=0;
         on=exists&&auxValue(tr,send,"B_MUTE",0)<.5;accent=rackSendColor(false,pre);
-        paintEQSlider(dc,sendRead(tr,row,false),left+3,sy,cw-6,sh,false,on,font,accent,exists?auxDestinationName(tr,send):"No Bus");continue;
+        paintEQSlider(dc,sendRead(tr,row,false),left+3,sy,cw-6,sh,false,on,font,accent,exists?auxDestinationName(tr,send):"No Bus",true);continue;
       }else if(rack==RackCues&&row<8){
         const int logical=16+row/2,send=nuageRouteSend(tr,logical);const bool exists=auxSendValid(tr,send),pre=exists&&auxValue(tr,send,"I_SENDMODE",0)!=0;
         on=exists&&auxValue(tr,send,"B_MUTE",0)<.5;accent=rackSendColor(true,pre);
         if(row%2==0)v=std::to_string(row/2+1)+"  "+(exists?auxDestinationName(tr,send):"No Bus");
-        else if(exists){paintEQSlider(dc,sendRead(tr,logical,false),left+3,sy,cw-6,sh,false,on,font,accent);continue;}
+        else if(exists){paintEQSlider(dc,sendRead(tr,logical,false),left+3,sy,cw-6,sh,false,on,font,accent,"",true);continue;}
       }else if(rack==RackVCA&&row<4){
         const int group=vcaGroup(tr);v=row==0?vcaGroupName(group):vcaLabels[row-1];on=row==0?group>0:vcaOn(tr,row-1,group);accent=rackTint(TintVCA);
       }
       const COLORREF bg=on?shade(accent,-66):shade(base,-20);
       rect(dc,left+3,sy,cw-6,sh,bg);
-      if(on)rect(dc,left+3,sy,2,sh,accent);
+      const char* art=rack==RackInserts?(v.size()>3?(on?"mcp_fxlist_norm.png":"mcp_fxlist_byp.png"):"mcp_fxlist_empty.png"):on?"mcp_fxlist_norm.png":"mcp_fxlist_empty.png";
+      themeArt(dc,art,left+3,sy,cw-6,sh,rack==RackInserts?CLR_INVALID:on?bg:CLR_INVALID);
+      if(on&&rack!=RackInserts)rect(dc,left+3,sy,2,sh,accent);
       label(dc,v,left+7,sy,cw-12,sh,font,rack==RackInserts?themeColor(on?"mcp_fx_normal":"mcp_fx_bypassed",contrastInk(bg)):contrastInk(bg));
     }
     if(rack==selected)nuageFrame(dc,left+1,y+1,cw-2,h-2,shade(head,38));
@@ -7706,6 +7772,10 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
   const bool pluginEditing=PluginEdit::active(panel);
   const bool compactPan=!focused&&!pluginEditing&&compactStereoBank();
   const int overview=Y(5),nameDesign=mixNameY(compactPan),names=Y(nameDesign),meters=Y(nameDesign+NuageNameSectionH),encoder=Y(690);
+  g_mixSplitY[panel]=names;g_mixMeterY[panel]=meters;
+  if(g_routeMenu.open)g_rackUnfoldStart=0; // Menus require final, stable hit geometry.
+  const double unfold=g_perfDisplay?rackUnfoldFraction():1.;
+  g_rackUnfoldFinished[panel]=unfold>=1.||focused||pluginEditing;
   const COLORREF chassis=rgb(9,9,10); // Near-black space between mixer sections.
   // The strip tint continues through the encoders; only the value and
   // switch instruments have their own recessed surfaces.
@@ -7733,10 +7803,11 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
     selectedBank[i]=selected;
     // One continuous alternating channel background, racks to encoders.
     rect(dc,x,overview,w,height-overview,stripFace(i));
-    if(selected)rect(dc,x+4,meters+3,w-8,encoder-meters-6,mixColor(base,header,.10));
+    const COLORREF rackFace=selected?shade(stripFace(i),13):stripFace(i);
+    if(selected)rect(dc,x,overview,w,names-overview,rackFace);
     for(int r=0;r<RackCount;++r){
       if(!rackHeaderVisible(r))continue;
-      const int designTop=rackHeaderTop(r),top=Y(designTop);
+      const int designTop=rackHeaderTop(r,unfold),top=Y(designTop);
       const bool expanded=g_openRack==r;
       const int hh=std::max(1,Y(designTop+18)-top);
       consoleRackHeader(dc,x,top,w,hh,header,expanded);
@@ -7750,7 +7821,10 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
       label(dc,rn,x+7+lamp+5,top,w-7-lamp-9,hh,font(10),hi,false,true);
       if(!expanded)continue;
       const int start=designTop+20+(r==RackEQ?NuageEQGraphH:0);
-      rect(dc,x,Y(designTop+20),w,Y(designTop+20+rackContentHeight(r))-Y(designTop+20),shade(base,i%2?-19:-12));
+      const int fullBottom=Y(designTop+20+rackContentHeight(r)),revealedBottom=Y(designTop+20+rackRevealHeight(r,unfold));
+      const size_t firstGR=g_liveGR[panel].size();
+      rect(dc,x,Y(designTop+20),w,fullBottom-Y(designTop+20),shade(rackFace,-12));
+      if(r==RackInserts||r==RackSends||r==RackCues)themeArt(dc,r==RackInserts?"mcp_fxlist_bg.png":"mcp_sendlist_bg.png",x,Y(designTop+20),w,Y(designTop+20+rackContentHeight(r))-Y(designTop+20));
       if(r==RackEQ)paintNuageEQGraph(dc,tr,channelEQFX(tr),x+4,Y(designTop+20),w-8,Y(NuageEQGraphH-3));
       const auto order=r==RackStrip?stripOrder(tr):std::array<int,6>{{0,1,5,2,3,4}};int nextRow=start;
       for(int row=0;row<rackSlots(r);++row){
@@ -7779,7 +7853,9 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
           const bool current=g_routingMode&&g_routingPage==slot;
           const bool exists=!value.empty()&&value!="No Bus";
           if(exists||current){
-            consoleSlot(dc,x+5,sy+1,w-10,std::max(1,sh-2),exists?mixColor(recess,bg,.75):recess,current?mixColor(header,ink,.5):shade(base,-15));
+            const COLORREF slotColor=exists?mixColor(recess,bg,.75):recess;
+            if(!themeArt(dc,exists?"mcp_fxlist_norm.png":"mcp_fxlist_empty.png",x+5,sy+1,w-10,std::max(1,sh-2),exists?slotColor:CLR_INVALID))consoleSlot(dc,x+5,sy+1,w-10,std::max(1,sh-2),slotColor,current?mixColor(header,ink,.5):shade(base,-15));
+            else if(current)consoleOutline(dc,x+5,sy+1,w-10,std::max(1,sh-2),mixColor(header,ink,.5),3);
             const COLORREF slotInk=contrastInk(exists?mixColor(recess,bg,.75):recess);
             label(dc,value,x+10,sy,w-32,sh,font(11),slotInk);
             if(current)label(dc,"v",right-19,sy,12,sh,font(10),slotInk,true);
@@ -7815,6 +7891,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
           const int group=vcaGroup(tr);const bool active=slot>0&&vcaOn(tr,slot-1,group);
           const COLORREF accent=rackTint(TintVCA),color=slot==0&&group>0?mixColor(recess,accent,.65):active?accent:recess;
           rect(dc,x+4,sy,w-8,sh,color);
+          themeArt(dc,active||(slot==0&&group>0)?"mcp_fxlist_norm.png":"mcp_fxlist_empty.png",x+4,sy,w-8,sh,color);
           const std::string value=slot==0?vcaGroupName(group):vcaLabels[slot-1];
           label(dc,value,x+8,sy,w-30,sh,font(10),contrastInk(color),false,true);
           label(dc,slot==0?"v":active?"ON":"OFF",right-28,sy,24,sh,font(10),contrastInk(color),true,true);
@@ -7825,18 +7902,21 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
           const COLORREF accent=rackTint(TintInsert),color=on?accent:recess;
           const bool current=g_insertMode&&!focused&&g_insertPage==logical;
           const COLORREF slotBg=fx>=0?mixColor(recess,accent,on?.66:.20):shade(base,-22);
-          consoleSlot(dc,x+5,sy+1,w-10,std::max(1,sh-2),slotBg,current?mixColor(header,ink,.55):shade(base,-35));
+          const bool themedInsert=themeArt(dc,fx<0?"mcp_fxlist_empty.png":on?"mcp_fxlist_norm.png":"mcp_fxlist_byp.png",x+5,sy+1,w-10,std::max(1,sh-2));
+          if(!themedInsert)consoleSlot(dc,x+5,sy+1,w-10,std::max(1,sh-2),slotBg,current?mixColor(header,ink,.55):shade(base,-35));
+          else if(current)consoleOutline(dc,x+5,sy+1,w-10,std::max(1,sh-2),mixColor(header,ink,.55),3);
+          const COLORREF insertInk=themedInsert?themeColor(on?"mcp_fx_normal":"mcp_fx_bypassed",contrastInk(slotBg)):contrastInk(slotBg);
           if(fx>=0){
-            if(current){label(dc,on?"IN":"OFF",x+5,sy,19,sh,font(9),contrastInk(slotBg),true);label(dc,"E",right-23,sy,18,sh,font(10),contrastInk(slotBg),true);}
-            label(dc,insertName(tr,fx),x+(current?26:9),sy,std::max(1,w-(current?52:18)),sh,font(10),contrastInk(slotBg));
-          }else if(current)label(dc,"v",right-23,sy,18,sh,font(10),contrastInk(slotBg),true);
+            if(current){label(dc,on?"IN":"OFF",x+5,sy,19,sh,font(9),insertInk,true);label(dc,"E",right-23,sy,18,sh,font(10),insertInk,true);}
+            label(dc,insertName(tr,fx),x+(current?26:9),sy,std::max(1,w-(current?52:18)),sh,font(10),insertInk);
+          }else if(current)label(dc,"v",right-23,sy,18,sh,font(10),insertInk,true);
         }else if(r==RackStrip){
           const int hh=std::min(sh,std::max(1,Y(18)));
           g_stripOrderHits[panel].push_back({{x+5,sy,right-5,sy+hh},tr,slot});
           if(slot==5){
             const int eq=channelEQFX(tr);const bool on=nuageEQGlobalOn(tr,eq);
             const COLORREF bg=on?mixColor(recess,rackTint(TintEQ),.86):mixColor(base,header,.30);
-            consoleSlot(dc,x+5,sy+1,w-10,std::max(1,hh-2),bg,mixColor(bg,ink,.35),7);
+            if(!themeArt(dc,on?"mcp_fxlist_norm.png":"mcp_fxlist_byp.png",x+5,sy+1,w-10,std::max(1,hh-2),bg))consoleSlot(dc,x+5,sy+1,w-10,std::max(1,hh-2),bg,mixColor(bg,ink,.35),7);
             label(dc,"EQ",x+10,sy,w-34,hh,font(10),contrastInk(bg),false,true);
             label(dc,"E",right-22,sy,18,hh,font(10),contrastInk(bg),true);
             continue;
@@ -7844,7 +7924,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
           const int fx=stripModuleFX(tr,slot);const auto& spec=stripSpecs[slot];const bool on=stripOn(tr,fx,slot);
           const COLORREF accent=rackStripColor(slot);
           const COLORREF moduleBg=on?mixColor(recess,accent,.86):mixColor(base,header,.30);
-          consoleSlot(dc,x+5,sy+1,w-10,std::max(1,hh-2),moduleBg,mixColor(moduleBg,ink,.35),7);
+          if(!themeArt(dc,on?"mcp_fxlist_norm.png":"mcp_fxlist_byp.png",x+5,sy+1,w-10,std::max(1,hh-2),moduleBg))consoleSlot(dc,x+5,sy+1,w-10,std::max(1,hh-2),moduleBg,mixColor(moduleBg,ink,.35),7);
           label(dc,stripTitle(tr,slot),x+10,sy,w-34,hh,font(10),contrastInk(moduleBg),false,true);
           label(dc,"v",right-22,sy,18,hh,font(10),contrastInk(moduleBg),true);
           if(g_stripMode&&g_stripPage==slot)
@@ -7860,23 +7940,23 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
           const int rowH=cue?std::max(1,Y(rowTop+19)-sy):sh;
           const COLORREF slotInk=mixColor(ink,contrastInk(recess),.84);
           if(exists){
-            paintSlotFill(dc,p,x+4,sy+1,w-8,std::max(1,rowH-2),pan,on,accent);
+            paintSlotFill(dc,p,x+4,sy+1,w-8,std::max(1,rowH-2),pan,on,accent,true);
             const COLORREF fg=on?slotInk:mixColor(slotInk,recess,.27);
             slotText(dc,on?"ON":"OFF",row.muteX,sy,cw,rowH,font(8),fg);
             slotText(dc,pre?"P":"F",row.preX+1,sy,cw-2,rowH,font(10),fg);
             slotText(dc,auxDestinationName(tr,send),row.nameX+2,sy,row.nameW-2,rowH,font(10),fg);
             slotText(dc,p.value,row.levelX,sy,row.levelW-2,rowH,font(10),fg,true);
           }else{
-            consoleSlot(dc,x+4,sy+1,w-8,std::max(1,rowH-2),shade(base,-22),shade(base,-35));
+            if(!themeArt(dc,"mcp_sendlist_empty.png",x+4,sy+1,w-8,std::max(1,rowH-2)))consoleSlot(dc,x+4,sy+1,w-8,std::max(1,rowH-2),shade(base,-22),shade(base,-35));
             if(cue)slotText(dc,"Cue "+std::to_string(slot+1),x+9,sy,w-18,rowH,font(10),mixColor(slotInk,recess,.35));
           }
           if(cue){
             const int py=sy+rowH,ph=std::max(1,sh-rowH);
             if(exists){
               auto pp=sendRead(tr,logical,true);if(std::abs(pp.norm-.5)<.0001)pp.value="C";
-              paintEQSlider(dc,pp,x+4,py,w-8,ph,true,on,font(10),accent);
+              paintEQSlider(dc,pp,x+4,py,w-8,ph,true,on,font(10),accent,"",true);
             }else{
-              consoleSlot(dc,x+4,py,w-8,ph,shade(base,-22),shade(base,-35));
+              if(!themeArt(dc,"mcp_sendlist_empty.png",x+4,py,w-8,ph))consoleSlot(dc,x+4,py,w-8,ph,shade(base,-22),shade(base,-35));
               slotText(dc,"C",x+9,py,w-18,ph,font(10),mixColor(slotInk,recess,.35),true);
             }
           }
@@ -7886,20 +7966,25 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
           label(dc,"Not implemented",x+8,sy,w-16,sh,font(10),contrastInk(recess),true);
         }
       }
+      if(revealedBottom<fullBottom){
+        // Draw the full-sized rack, then reveal only its unfolded portion.
+        // Later headers are painted at the corresponding animated positions.
+        rect(dc,x,revealedBottom,w,fullBottom-revealedBottom,rackFace);
+        auto& gr=g_liveGR[panel];
+        gr.erase(std::remove_if(gr.begin()+firstGR,gr.end(),[&](const LiveGR& meter){return meter.y+meter.h>revealedBottom;}),gr.end());
+      }
     }
     const int native=tr&&apiGetTrackColor?apiGetTrackColor(tr):0;
     const COLORREF trackCol=native?(COLORREF)(native&0xffffff):shade(base,25);
     const int nameH=std::max(1,meters-names-Y(12));
-    // Selection replaces the nameplate face, not the track's identity color.
-    const COLORREF nameFace=selected?rgb(235,235,235):trackCol;
-    const int nameY=names+Y(6),underline=selected?std::max(2,Y(4)):0;
-    rect(dc,x+1,nameY,w-2,nameH,nameFace);
-    if(selected)rect(dc,x+1,nameY+nameH-underline,w-2,underline,trackCol);
-    if(tr)label(dc,trackName(tr,index),x+6,nameY,w-12,std::max(1,nameH-underline),font(12),contrastInk(nameFace),false,true);
+    // Keep the track's identity color regardless of selection.
+    const int nameY=names+Y(6);
+    rect(dc,x+1,nameY,w-2,nameH,trackCol);
+    if(tr)label(dc,trackName(tr,index),x+6,nameY,w-12,nameH,font(12),contrastInk(trackCol),false,true);
     const int linkY=meters+Y(7),linkH=std::max(8,Y(16));
     paintMixerLink(dc,tr,x+4,linkY,w-8,linkH,base,ink,font(10));
-    const int graphSide=std::max(10,std::min(w-14,Y(88))),gx=x+(w-graphSide)/2,gy=meters+Y(30);
-    const int mTop=gy+(compactPan?Y(25):graphSide)+Y(12),mBottom=encoder-Y(25),mH=std::max(1,mBottom-mTop);
+    const int graphSide=std::max(10,std::min(w-14,Y(NuageSurroundPanSize))),gx=x+(w-graphSide)/2,gy=meters+Y(30);
+    const int mTop=gy+(compactPan?Y(NuageStereoPanSize):graphSide)+Y(12),mBottom=encoder-Y(25),mH=std::max(1,mBottom-mTop);
     // Shared, theme-tinted dark palette for the pan and meter wells.
     const int meterMax=std::max({1,(int)GetRValue(recess),(int)GetGValue(recess),(int)GetBValue(recess)});
     const double meterTint=std::min(1.0,42.0/meterMax);
@@ -8139,14 +8224,14 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
       rect(dc,x,overview,w,height-overview,stripFace(i));
       for(int r=0;r<RackCount;++r){
         if(!rackHeaderVisible(r))continue;
-        const int top=Y(rackHeaderTop(r)),hh=std::max(1,Y(rackHeaderTop(r)+18)-top);
+        const int rt=rackHeaderTop(r,unfold),top=Y(rt),hh=std::max(1,Y(rt+18)-top);
         consoleRackHeader(dc,x,top,w,hh,header,g_openRack==r);
         if(g_openRack==r){
-          const int sy=Y(rackHeaderTop(r)+20);
-          rect(dc,x,sy,w,Y(rackHeaderTop(r)+20+rackContentHeight(r))-sy,shade(base,i%2?-19:-12));
+          const int sy=Y(rt+20),revealBottom=Y(rt+20+rackRevealHeight(r,unfold));
+          rect(dc,x,sy,w,revealBottom-sy,shade(stripFace(i),-12));
           for(int j=0;j<rackSlots(r);++j){
-            const int yy=Y(rackHeaderTop(r)+20+(r==RackEQ?NuageEQGraphH:0)+rackRowTop(r,j)+rackRowHeight(r,j)-2)+(r==RackEQ?1:0);
-            line(dc,x,yy,right,yy,mixColor(base,header,.17));
+            const int yy=Y(rt+20+(r==RackEQ?NuageEQGraphH:0)+rackRowTop(r,j)+rackRowHeight(r,j)-2)+(r==RackEQ?1:0);
+            if(yy<revealBottom)line(dc,x,yy,right,yy,mixColor(base,header,.17));
           }
         }
       }
@@ -8158,7 +8243,7 @@ static void paintPanel(HDC dc,HWND hwnd,int panel){
     for(int i=1;i<8;++i){
       const int x=i*width/8;
       for(int r=0;r<RackCount;++r)if(rackHeaderVisible(r)){
-        const int top=Y(rackHeaderTop(r)),bottom=Y(rackHeaderTop(r)+18);
+        const int rt=rackHeaderTop(r,unfold),top=Y(rt),bottom=Y(rt+18);
         line(dc,x,top,x,bottom,mixColor(header,base,.42));
       }
       line(dc,x,names+Y(6),x,meters-Y(6),shade(base,-10));
@@ -8211,6 +8296,41 @@ static void endILP2Drag(HWND hwnd){
 static void toggleILP2Maximize(HWND hwnd){
   ShowWindow(hwnd,IsZoomed(hwnd)?SW_RESTORE:SW_MAXIMIZE);
 }
+// The nameplate rides with the meter/pan section. Both adjoining dark
+// gaps accept the shared vertical splitter without changing strip widths.
+struct MixerSplitDrag {HWND hwnd=nullptr;int grabOffset=0;};
+static MixerSplitDrag g_mixerSplitDrag;
+static bool mixerSplitHit(HWND hwnd,int y){
+  const int panel=(int)GetWindowLongPtr(hwnd,GWLP_USERDATA);
+  if(panel<0||panel>=2||unitFocused(panel)||PluginEdit::active(panel)||g_routeMenu.open||g_mixSplitY[panel]<=0)return false;
+  RECT b{};GetClientRect(hwnd,&b);
+  const int hit=std::max(4,(int)std::lround(4*b.bottom/768.));
+  return std::abs(y-g_mixSplitY[panel])<=hit||std::abs(y-g_mixMeterY[panel])<=hit;
+}
+static bool beginMixerSplit(HWND hwnd,int y){
+  if(!mixerSplitHit(hwnd,y))return false;
+  const int panel=(int)GetWindowLongPtr(hwnd,GWLP_USERDATA);
+  g_mixerSplitDrag={hwnd,y-g_mixSplitY[panel]};
+  SetCapture(hwnd);SetCursor(LoadCursor(nullptr,IDC_SIZENS));return true;
+}
+static void finishMixerSplit(HWND hwnd){
+  if(g_mixerSplitDrag.hwnd!=hwnd)return;
+  g_mixerSplitDrag={};
+  const auto path=midiSettingsPath();
+  const auto value=std::to_string(g_mixerSplitOffset);
+  WritePrivateProfileStringA("Display","MixerSplitOffset",value.c_str(),path.c_str());
+  if(GetCapture()==hwnd)ReleaseCapture();
+  redrawNuageRacks();
+}
+static void updateMixerSplit(HWND hwnd,int y){
+  if(g_mixerSplitDrag.hwnd!=hwnd)return;
+  RECT b{};GetClientRect(hwnd,&b);if(b.bottom<1)return;
+  const bool compact=compactStereoBank();
+  const int preferred=(int)std::lround((y-g_mixerSplitDrag.grabOffset)*768./b.bottom);
+  const int offset=std::clamp(preferred,minMixNameY(),maxMixNameY(compact))-defaultMixNameY(compact);
+  if(offset!=g_mixerSplitOffset){g_mixerSplitOffset=offset;redrawNuageRacks();}
+  SetCursor(LoadCursor(nullptr,IDC_SIZENS));
+}
 // Explicit invalidations remain immediate. Project-state notifications
 // are coalesced; safety paint covers automation and unreported changes.
 struct PanelRefreshState {
@@ -8227,6 +8347,11 @@ static LRESULT CALLBACK winProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
       const int panel=(int)GetWindowLongPtr(hwnd,GWLP_USERDATA);
       if(panel<0||panel>1)return 0;
       const DWORD now=GetTickCount();
+      // Full paints only during the brief unfolding; each visible bank
+      // gets a final frame before normal meter-only ticks resume.
+      if(!unitFocused(panel)&&!PluginEdit::active(panel)&&!g_rackUnfoldFinished[panel]){
+        g_livePaintPending[panel]=false;InvalidateRect(hwnd,nullptr,FALSE);return 0;
+      }
       refreshRackPalette();
       const bool menu=g_routeMenu.open&&g_routeMenu.panel==panel;
       auto& refresh=g_panelRefresh[panel];
@@ -8285,6 +8410,12 @@ static LRESULT CALLBACK winProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
       if(bottom)return HTBOTTOM;
       return HTCLIENT;
     }
+    case WM_SETCURSOR:{
+      if(g_mixerSplitDrag.hwnd==hwnd){SetCursor(LoadCursor(nullptr,IDC_SIZENS));return TRUE;}
+      if(LOWORD(lp)==HTCLIENT){POINT pt{};GetCursorPos(&pt);ScreenToClient(hwnd,&pt);
+        if(mixerSplitHit(hwnd,pt.y)){SetCursor(LoadCursor(nullptr,IDC_SIZENS));return TRUE;}}
+      break;
+    }
     case WM_RBUTTONDOWN:
     case WM_NCRBUTTONDOWN:{
       const int panel=(int)GetWindowLongPtr(hwnd,GWLP_USERDATA);
@@ -8297,6 +8428,10 @@ static LRESULT CALLBACK winProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
       return 0;
     }
     case WM_MOUSEMOVE:{
+      if(g_mixerSplitDrag.hwnd==hwnd){
+        if(!(wp&MK_LBUTTON))finishMixerSplit(hwnd);else updateMixerSplit(hwnd,(short)HIWORD(lp));
+        return 0;
+      }
       if(g_stripOrderDrag.hwnd==hwnd){if(!(wp&MK_LBUTTON))finishStripOrderDrag(hwnd,0,0,true);else if(std::abs((short)LOWORD(lp)-g_stripOrderDrag.x)>5||std::abs((short)HIWORD(lp)-g_stripOrderDrag.y)>5)g_stripOrderDrag.move=true;return 0;}
       if(g_eqDrag.hwnd==hwnd){
         if(!(wp&MK_LBUTTON))finishEQDrag();
@@ -8321,11 +8456,13 @@ static LRESULT CALLBACK winProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
     case WM_RBUTTONUP:
     case WM_NCRBUTTONUP:
     case WM_CAPTURECHANGED:
+      if(g_mixerSplitDrag.hwnd==hwnd){finishMixerSplit(hwnd);return 0;}
       if(g_stripOrderDrag.hwnd==hwnd)finishStripOrderDrag(hwnd,0,0,true);
       if(g_eqDrag.hwnd==hwnd)finishEQDrag(false);
       endILP2Drag(hwnd);
       return 0;
     case WM_LBUTTONUP:
+      if(g_mixerSplitDrag.hwnd==hwnd){finishMixerSplit(hwnd);return 0;}
       if(g_stripOrderDrag.hwnd==hwnd){finishStripOrderDrag(hwnd,(short)LOWORD(lp),(short)HIWORD(lp),false);return 0;}
       if(g_eqDrag.hwnd==hwnd){finishEQDrag();return 0;}
       break;
@@ -8335,6 +8472,10 @@ static LRESULT CALLBACK winProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
       const int px=(short)LOWORD(lp),py=(short)HIWORD(lp);
       if(PluginEdit::active(panel)&&py>=(int)std::lround(755*b.bottom/768.0)){PluginEdit::editor(panel);return 0;}
       if(routeMenuClick(panel,px,py,(int)b.right,(int)b.bottom))return 0;
+      if(beginMixerSplit(hwnd,py))return 0;
+      // Rack controls use final coordinates; suppress presses on
+      // partially unfolded rows during the brief opening animation.
+      if(panel>=0&&panel<2&&!unitFocused(panel)&&!PluginEdit::active(panel)&&!g_rackUnfoldFinished[panel])return 0;
       if(startStripOrderDrag(hwnd,panel,px,py))return 0;
       if(unitFocused(panel)){if(!PluginEdit::active(panel))beginStripBody(hwnd,panel,px,py,true);return 0;}
       if(panel>=0&&panel<2&&b.right>0&&px>=0&&px<b.right){
@@ -8358,6 +8499,7 @@ static LRESULT CALLBACK winProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
     case WM_LBUTTONDBLCLK:{
       RECT b{};GetClientRect(hwnd,&b);
       const int panel=(int)GetWindowLongPtr(hwnd,GWLP_USERDATA);
+      if(mixerSplitHit(hwnd,(short)HIWORD(lp)))return 0;
       if((short)HIWORD(lp)>=std::lround(b.bottom*(unitFocused(panel)?690.0:double(mixNameY(compactStereoBank())))/768.0))
         toggleILP2Maximize(hwnd);
       return 0;
@@ -8394,7 +8536,7 @@ static LRESULT CALLBACK winProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
           GPUPaintScope scope(panel,true);paintPanel(nullptr,hwnd,panel);stamp();
         }
         bool presented=false;
-        {PerfScope perf(PerfBlit);presented=g_gpu[panel].setRamp(meterRamp(),g_rackTintRevision)&&
+        {PerfScope perf(PerfBlit);presented=g_gpu[panel].setRamp(meterRamp(),g_rackTintRevision,meterDimRamp())&&
           g_gpu[panel].present([&](NuageGPU::Renderer& out){gpuPanelMeters(out,panel);});}
         if(presented){EndPaint(hwnd,&ps);return 0;}
         failGPU(panel);InvalidateRect(hwnd,nullptr,FALSE);
@@ -8428,8 +8570,8 @@ static LRESULT CALLBACK winProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
       return 0;}
     case WM_KEYUP:case WM_SYSKEYDOWN:case WM_SYSKEYUP:
     case WM_CHAR:case WM_SYSCHAR:return 0;
-    case WM_CLOSE:if(g_eqDrag.hwnd==hwnd)finishEQDrag();closeRouteMenu();ShowWindow(hwnd,SW_HIDE);return 0;
-    case WM_DESTROY:KillTimer(hwnd,1);releaseFrameBuffer((int)GetWindowLongPtr(hwnd,GWLP_USERDATA));return 0;
+    case WM_CLOSE:finishMixerSplit(hwnd);if(g_eqDrag.hwnd==hwnd)finishEQDrag();closeRouteMenu();ShowWindow(hwnd,SW_HIDE);return 0;
+    case WM_DESTROY:finishMixerSplit(hwnd);KillTimer(hwnd,1);releaseFrameBuffer((int)GetWindowLongPtr(hwnd,GWLP_USERDATA));return 0;
   }
   return DefWindowProc(hwnd,msg,wp,lp);
 }
@@ -8611,7 +8753,8 @@ static double (*itemValue)(MediaItem*,const char*)=nullptr;
 static HDC buffer=nullptr;static HBITMAP bitmap=nullptr;static HGDIOBJ oldBitmap=nullptr;
 static int bw=0,bh=0;
 static bool meterOnlyPaint=false;static DWORD lastModelRefresh=0;
-static MediaTrack* masterMeterTrack=nullptr;static RECT masterMeterRect{};static MeterPixels masterMeterPixels{};static COLORREF masterMeterInk=0;
+struct MasterPeakMeter {MediaTrack* track=nullptr;RECT rect{};MeterPixels pixels{};COLORREF ink=0;};
+static MasterPeakMeter masterMeters[2];
 static int meterPage=-1,meterSub=-1,meterModule=-1;
 struct Cell {int x,y,w,h;std::string name,value;int action;bool on;COLORREF color;};
 static std::vector<Cell> cells;
@@ -9309,6 +9452,10 @@ static void model(){
 // parameter bank. A change on a QCon or plug-in GUI must refresh the MFD
 // even when its corresponding parameter is not in the bottom eight cells.
 static void graphSignature(std::string& sig){
+ if(page==3&&sub==0&&CRNative::present()){
+   for(int d=0;d<2;++d){auto it=bindings.find(600+d);if(it!=bindings.end()&&routeValid(it->second.track))sig+="|crmeter:"+it->second.trackGuid+":"+std::to_string(channelCount(it->second.track));}
+ }
+
  if(page==0&&(graphPage()||sub==0)){MediaTrack* t=selected();if(routeValid(t))sig+="|meter:"+focusGuid(t)+":"+std::to_string(channelCount(t));}
  if(!graphPage())return;
  RenderCacheScope cache;
@@ -9381,8 +9528,8 @@ static void invoke(int a){
  else if(page==2&&a>=AutomationBase&&a<AutomationBase+AutomationPanel::count)AutomationPanel::execute(a-AutomationBase);
  else if(page==4&&a>=2100&&a<2100+ExtraCount)toggleExtraTransport(a-2100);
  else if((page==4||(page==3&&sub==2))&&a==2140){if(!CRClick::configureLevel(-1))routeNotice("Check CLICK track configuration");}
- else if((page==4||(page==3&&sub==2))&&a>=2141&&a<2147){if(!CRClick::toggleSend(a-2141))routeNotice("Check CLICK post-fader send");}
- else if((page==4||(page==3&&sub==2))&&a>=2151&&a<2157){if(!CRClick::configureLevel(a-2151))routeNotice("Check CLICK post-fader send or level");}
+ else if((page==4||(page==3&&(sub==0||sub==2)))&&a>=2141&&a<2147){if(!CRClick::toggleSend(a-2141))routeNotice("Check CLICK post-fader send");}
+ else if((page==4||(page==3&&(sub==0||sub==2)))&&a>=2151&&a<2157){if(!CRClick::configureLevel(a-2151))routeNotice("Check CLICK post-fader send or level");}
  else if(page==10&&faderAction(a)){
   const int op=a-FaderBase;
   if(op>=60&&op<=62)qLinkAction(op==60?0:op==61?3:4);
@@ -9434,21 +9581,22 @@ static void invoke(int a){
  }
  redrawNuageRacks();refresh(true);
 }
-static void freeBuffer(){g_gpu[2].reset();g_gpuActive[2]=false;if(buffer&&oldBitmap)SelectObject(buffer,oldBitmap);if(bitmap)DeleteObject(bitmap);if(buffer)DeleteDC(buffer);buffer=nullptr;bitmap=nullptr;oldBitmap=nullptr;bw=bh=0;meterOnlyPaint=false;masterMeterTrack=nullptr;masterMeterPixels={};g_masterLiveGR.clear();}
+static void freeBuffer(){g_gpu[2].reset();g_gpuActive[2]=false;if(buffer&&oldBitmap)SelectObject(buffer,oldBitmap);if(bitmap)DeleteObject(bitmap);if(buffer)DeleteDC(buffer);buffer=nullptr;bitmap=nullptr;oldBitmap=nullptr;bw=bh=0;meterOnlyPaint=false;for(auto& m:masterMeters)m={};g_masterLiveGR.clear();}
 static void save(){if(!window)return;WINDOWPLACEMENT wp{};wp.length=sizeof(wp);if(!GetWindowPlacement(window,&wp))return;auto ini=windowSettingsPath();auto set=[&](const char* key,int v){auto str=std::to_string(v);WritePrivateProfileStringA("Master",key,str.c_str(),ini.c_str());};set("Left",wp.rcNormalPosition.left);set("Top",wp.rcNormalPosition.top);set("Right",wp.rcNormalPosition.right);set("Bottom",wp.rcNormalPosition.bottom);set("Maximized",IsZoomed(window)?1:0);}
-static void masterMeter(HDC dc,MediaTrack* tr,int x,int y,int w,int h){
+static void masterMeter(HDC dc,MediaTrack* tr,int x,int y,int w,int h,int slot=0,bool caption=true){
+  auto& m=masterMeters[slot];
   const COLORREF bg=rgb(12,16,19);rect(dc,x,y,w,h,bg);if(!routeValid(tr))return;
-  POINT corners[2]={{x+3,y+7},{x+w-3,y+h-24}};
+  POINT corners[2]={{x+3,y+7},{x+w-3,y+h-(caption?24:4)}};
   if(!LPtoDP(dc,corners,2))return;
-  masterMeterTrack=tr;masterMeterRect={corners[0].x,corners[0].y,corners[1].x,corners[1].y};
-  masterMeterInk=themeColor("col_vudbscale",rgb(166,169,170));
+  m.track=tr;m.rect={corners[0].x,corners[0].y,corners[1].x,corners[1].y};
+  m.ink=themeColor("col_vudbscale",rgb(166,169,170));
   const int saved=SaveDC(dc);if(saved){
     SetMapMode(dc,MM_TEXT);SetWindowOrgEx(dc,0,0,nullptr);SetViewportOrgEx(dc,0,0,nullptr);
-    const auto& r=masterMeterRect;
-    paintMeterBars(dc,nullptr,tr,r.left,r.top,r.right-r.left,r.bottom-r.top,bg,masterMeterPixels,true,true,masterMeterInk,std::max(6,MulDiv(9,bh,480)));
+    const auto& r=m.rect;
+    paintMeterBars(dc,nullptr,tr,r.left,r.top,r.right-r.left,r.bottom-r.top,bg,m.pixels,true,true,m.ink,std::max(6,MulDiv(9,bh,480)));
     RestoreDC(dc,saved);
   }
-  label(dc,isSurfaceMaster(tr)?"MASTER LEVEL":"LEVEL",x,y+h-21,w,20,11,rgb(189,194,198),true,true);
+  if(caption)label(dc,isSurfaceMaster(tr)?"MASTER LEVEL":"LEVEL",x,y+h-21,w,20,11,rgb(189,194,198),true,true);
 }
 // Master meter-only drawing uses device pixels for peak bars and the
 // existing logical coordinates for its GR graph. Never repaint the UI
@@ -9463,10 +9611,16 @@ static void masterFastMeters(){
     GetUpdateRect(window,nullptr,FALSE)||page!=meterPage||sub!=meterSub||processingPage!=meterModule||
     (!g_routeNotice.empty()&&(LONG)(g_routeNoticeUntil-GetTickCount())>0))return;
   auto* tr=selected();
-  if(!routeValid(tr)||(tr!=masterMeterTrack&&g_masterLiveGR.empty()))return;
+  const bool cr=page==3&&sub==0;
+  if(!cr&&(!routeValid(tr)||(tr!=masterMeters[0].track&&g_masterLiveGR.empty())))return;
   GPUPaintScope scope(2);PerfScope perf(PerfLive);++g_meterPerf.meterTicks[2];bool dirty=false;
-  const auto& r=masterMeterRect;
-  if(tr==masterMeterTrack)dirty|=paintMeterBars(buffer,window,tr,r.left,r.top,r.right-r.left,r.bottom-r.top,rgb(12,16,19),masterMeterPixels,false,true,masterMeterInk,std::max(6,MulDiv(9,bh,480)));
+  for(int i=0;i<2;++i){
+    auto& m=masterMeters[i];const auto binding=bindings.find(i==0?601:600);
+    auto* expected=cr?(binding!=bindings.end()&&binding->second.kind==BCRNative?binding->second.track:nullptr):tr;
+    if(!m.track||m.track!=expected||!routeValid(m.track))continue;
+    const auto& r=m.rect;
+    dirty|=paintMeterBars(buffer,window,m.track,r.left,r.top,r.right-r.left,r.bottom-r.top,rgb(12,16,19),m.pixels,false,true,m.ink,std::max(6,MulDiv(9,bh,480)));
+  }
   if(!g_masterLiveGR.empty()){
     const int saved=SaveDC(buffer);if(saved){
       SetMapMode(buffer,MM_ANISOTROPIC);SetWindowExtEx(buffer,800,480,nullptr);SetViewportExtEx(buffer,bw,bh,nullptr);
@@ -9484,6 +9638,16 @@ static void masterFastMeters(){
   meterOnlyPaint=dirty;
 }
 static void paintGraphs(HDC dc){
+ if(page==3&&sub==0&&CRNative::present()){
+   rect(dc,8,78,212,314,rgb(70,73,76));nuageFrame(dc,8,78,212,314,rgb(21,23,25));
+   rect(dc,224,78,384,314,rgb(70,73,76));nuageFrame(dc,224,78,384,314,rgb(21,23,25));
+   rect(dc,612,78,180,314,rgb(55,59,63));nuageFrame(dc,612,78,180,314,rgb(21,23,25));
+   const bool ready=CRSources::ready()&&CRLevels::ready();
+   masterMeter(dc,ready?CRLevels::track(1):nullptr,82,148,132,162,0,false);
+   masterMeter(dc,ready?CRLevels::track(0):nullptr,230,148,246,162,1,false);
+   return;
+ }
+
  if(page==0&&sub==0){rect(dc,5,110,790,283,rgb(5,5,5));line(dc,312,111,312,392,rgb(82,82,82),2);line(dc,612,142,612,392,rgb(82,82,82),2);masterMeter(dc,selected(),635,181,143,174);return;}
  if(!graphPage())return;
  RenderCacheScope cache;
@@ -9561,10 +9725,11 @@ static void masterKey(HDC dc,const Cell& c,bool enabled,bool tab=false){
   label(dc,c.name,c.x+3,c.y,c.w-6,c.h,tab?11:12,fg,true,true);
 }
 static void paint(HDC dc,int w,int h){
- g_masterLiveGR.clear();masterMeterTrack=nullptr;meterPage=page;meterSub=sub;meterModule=processingPage;
+ g_masterLiveGR.clear();for(auto& m:masterMeters)m.track=nullptr;meterPage=page;meterSub=sub;meterModule=processingPage;
  if(g_gpuPaintPanel==2){g_gpu[2].clearCurves();g_gpu[2].setSceneScale(w/800.f,h/480.f);}
  const int saved=SaveDC(dc);SetMapMode(dc,MM_ANISOTROPIC);SetWindowExtEx(dc,800,480,nullptr);SetViewportExtEx(dc,w,h,nullptr);
  rect(dc,0,0,800,480,rgb(0,0,0));rect(dc,5,36,790,358,rgb(91,91,91));line(dc,5,36,795,36,rgb(149,149,149));rect(dc,3,397,794,83,rgb(46,47,46));line(dc,4,397,796,397,rgb(160,160,160),2);
+ const bool crOverview=page==3&&sub==0&&CRNative::present();
  paintGraphs(dc);paintMarkerOverview(dc);
  if(page==10&&sub==1){rect(dc,5,77,790,403,rgb(47,49,51));rect(dc,205,79,390,397,rgb(88,90,92));rect(dc,211,83,378,23,rgb(22,24,26));line(dc,218,247,582,247,rgb(27,29,30),2);}
   if(page==2){
@@ -9621,6 +9786,21 @@ static void paint(HDC dc,int w,int h){
      label(dc,c.name,c.x+57,c.y,c.w-60,c.h,13,rgb(240,240,240),false,true);continue;
    }
    if(page==0&&c.action==29302){rect(dc,c.x,c.y,c.w,c.h,rgb(14,14,14));label(dc,c.name,c.x+5,c.y,c.w-10,c.h,12,rgb(230,230,230),false,true);continue;}
+   if(crOverview&&c.y>=79&&c.y<397){
+     if(c.y==82){label(dc,c.name,c.x+4,c.y,c.w-8,c.h,12,rgb(225,229,231),false,true);continue;}
+     if(c.action>=CRBase+140&&c.action<=CRBase+143){
+       rect(dc,c.x,c.y,c.w,c.h,rgb(21,24,27));nuageFrame(dc,c.x,c.y,c.w,c.h,rgb(12,14,16));
+       label(dc,c.name,c.x+5,c.y+2,c.w-26,15,10,rgb(155,166,172),false,true);
+       label(dc,c.value,c.x+5,c.y+16,c.w-26,c.h-17,12,rgb(232,235,236),false,true);
+       label(dc,"v",c.x+c.w-22,c.y,19,c.h,13,rgb(176,187,194),true,true);continue;
+     }
+     if(c.action>=600&&c.action<602){
+       rect(dc,c.x,c.y,c.w,c.h,rgb(14,17,19));rect(dc,c.x+1,c.y+1,3,c.h-2,c.color);
+       label(dc,c.name,c.x+8,c.y,c.w/2-8,c.h,11,rgb(190,198,203),false,true);
+       label(dc,c.value,c.x+c.w/2,c.y,c.w/2-5,c.h,17,rgb(240,243,244),true,true);continue;
+     }
+     if(c.value.empty()){masterKey(dc,c,c.action!=0);continue;}
+   }
    if(c.y<35){masterKey(dc,c,c.action!=0,true);continue;}
    if(c.y<110&&c.action&&c.value.empty()){masterKey(dc,c,true,true);continue;}
    if(c.y>=110&&c.y<397&&c.action&&c.value.empty()&&!pickerAction(c.action)){
@@ -9691,10 +9871,10 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
      if(buffer){
        if(!fast){GPUPaintScope scope(2,true);paint(buffer,w,h);}
        bool presented=false;
-       {PerfScope perf(PerfBlit);presented=g_gpu[2].setRamp(meterRamp(),g_rackTintRevision)&&g_gpu[2].present([&](NuageGPU::Renderer& out){
-         if(masterMeterTrack&&masterMeterPixels.channels>0){
-           const auto& r=masterMeterRect;
-           gpuPeakBars(out,masterMeterPixels,r.left,r.top,r.right-r.left,r.bottom-r.top,rgb(12,16,19),masterMeterInk,std::max(6,MulDiv(9,bh,480)),true);
+       {PerfScope perf(PerfBlit);presented=g_gpu[2].setRamp(meterRamp(),g_rackTintRevision,meterDimRamp())&&g_gpu[2].present([&](NuageGPU::Renderer& out){
+         for(const auto& m:masterMeters)if(m.track&&m.pixels.channels>0){
+           const auto& r=m.rect;
+           gpuPeakBars(out,m.pixels,r.left,r.top,r.right-r.left,r.bottom-r.top,rgb(12,16,19),m.ink,std::max(6,MulDiv(9,bh,480)),true);
          }
          out.liveScale(bw/800.f,bh/480.f);for(const auto& meter:g_masterLiveGR)gpuModuleGR(out,meter);out.liveScale(1.f,1.f);
        });}
@@ -9797,6 +9977,7 @@ static void close(){endPanJoystick();SoftKeys::close();releaseCRTalk();CRTalk::r
 }
 
 #include "control_room_persistence.h"
+#include "control_room_panel.h"
 
 // REAPER's accelerator callback is called before its normal keyboard
 // dispatch. -667 routes to the main accelerator table even when a
@@ -9811,6 +9992,7 @@ static int surfaceKeyboardAccelerator(MSG* msg,accelerator_register_t*){
   }
   const HWND target=msg->hwnd;
   auto belongs=[&](HWND w){return w&&(target==w||IsChild(w,target));};
+  if(belongs(CRPanel::window))return -667;
   if(belongs(MasterMFD::SoftKeys::dialog))return -1;
   if(belongs(MasterMFD::window)){
     // The custom search picker must receive text and navigation normally,
@@ -11199,7 +11381,7 @@ static HWND showSurfaceConfig(const char*,HWND parent,const char*){
 #include "soft_key_native_actions.h"
 static reaper_csurf_reg_t g_registration={"REANUAGE","ReaNuage - Dual QCon + Artist Transport",createSurface,showSurfaceConfig};
 extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_HINSTANCE h,reaper_plugin_info_t* rec){
-  if(!rec){CRPersistence::shutdown();SoftKeyNative::close();AutomationPanel::shutdown();unregisterSurfaceKeyboard();unregisterStationaryAction();closeWindows();g_panStrip.reset();g_meterBackground.reset();g_blueKnob.reset();g_panGraphBackground.reset();g_panDot.reset();if(g_gdiplusToken){Gdiplus::GdiplusShutdown(g_gdiplusToken);g_gdiplusToken=0;}g_host=nullptr;return 0;}
+  if(!rec){CRPanel::close();CRPersistence::shutdown();SoftKeyNative::close();AutomationPanel::shutdown();unregisterSurfaceKeyboard();unregisterStationaryAction();closeWindows();ThemeArt::clear();g_panStrip.reset();g_meterBackground.reset();g_blueKnob.reset();g_panGraphBackground.reset();g_panDot.reset();if(g_gdiplusToken){Gdiplus::GdiplusShutdown(g_gdiplusToken);g_gdiplusToken=0;}g_host=nullptr;return 0;}
   if(rec->caller_version!=REAPER_PLUGIN_VERSION)return 0;
   g_dll=(HINSTANCE)h;g_host=rec;
   Gdiplus::GdiplusStartupInput gdiplusInput;
@@ -11218,6 +11400,7 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
   apiUndoEnd=(void(*)(ReaProject*,const char*,int))load("Undo_EndBlock2");
   apiProjectChangeCount=(int(*)(ReaProject*))load("GetProjectStateChangeCount");
   apiThemeColor=(GetThemeColor_t)load("GetThemeColor");
+  ThemeArt::activeTheme=(decltype(ThemeArt::activeTheme))load("GetLastColorThemeFile");
   apiGetMasterTrack=(GetMasterTrack_t)load("GetMasterTrack");
   apiSendCount=(GetTrackNumSends_t)load("GetTrackNumSends");
   apiSendValue=(GetTrackSendInfo_Value_t)load("GetTrackSendInfo_Value");
