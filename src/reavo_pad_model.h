@@ -109,8 +109,8 @@ static void padModel(){
   if(current>=0&&!padPluginMap.empty()){
    padPluginPage=std::clamp(padPluginPage,0,(int)padPluginMap.size()-1);
    for(int i=0;i<8;++i){const int p=padPluginParam(tr,current,padPluginMap[padPluginPage][i]);if(p<0)continue;
-    const auto d=PluginEdit::describe(tr,current,p);double step=0,small=0,large=0;bool toggle=false;
-    if(apiFXSteps)apiFXSteps(tr,current,p,&step,&small,&large,&toggle);
+    const auto d=PluginEdit::describe(tr,current,p);double step=0,minorStep=0,majorStep=0;bool toggle=false;
+    if(apiFXSteps)apiFXSteps(tr,current,p,&step,&minorStep,&majorStep,&toggle);
     int steps=0;if(!toggle&&step>0&&std::isfinite(step)&&apiFXParam){double lo=0,hi=1;apiFXParam(tr,current,p,&lo,&hi);double n=(hi-lo)/step;if(n>=1.&&n<=4095.)steps=(int)std::lround(n)+1;}
     auto b=fxBind(tr,current,p,toggle?2:steps,1,toggle);auto v=inlinePanParam(tr,current,p,d.name.c_str());
     padParam(i,v,toggle?Binding{}:b,toggle?b:Binding{},"TOGGLE",accent);
