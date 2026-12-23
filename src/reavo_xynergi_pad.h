@@ -1,6 +1,7 @@
 // Standalone ReaVo wide Pad. Included after MasterMFD to reuse its
 // validated host bindings, but never its window, model, cells or page state.
 #include "reavo_xynergi_layout.h"
+#include "reavo_pad_window.h"
 namespace ReaVoPad {
 using namespace ReaVoWideLayout;
 using MasterMFD::Binding;
@@ -8,6 +9,8 @@ static HWND window=nullptr,canvas=nullptr;
 static int modeIndex=0,bank=0;
 static bool alternate=false;
 static bool gpuFailed=false;
+static bool retryPending=false;static ULONGLONG retryAt=0;
+static std::string lastStartup;
 struct Control {Param read;Binding value,sw;std::string switchName;};
 static std::array<Control,8> controls{};
 static std::array<Binding,8> buses{};
@@ -201,8 +204,9 @@ static LRESULT CALLBACK canvasProc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
  case WM_MOUSEWHEEL:{POINT p{(short)LOWORD(lp),(short)HIWORD(lp)};ScreenToClient(h,&p);RECT r{};GetClientRect(h,&r);model();const int i=hit(logicalX(p.x,r.right),logicalY(p.y,r.bottom));if(i>=0&&i<8){auto b=controls[i].value;if(MasterMFD::valid(b)&&!b.sw&&b.kind!=MasterMFD::BInsert){double step=b.steps>1?1./(b.steps-1):(LOWORD(wp)&MK_SHIFT)?.001:.01;MasterMFD::write(b,MasterMFD::norm(b)+(short)HIWORD(wp)/120.*step*b.dir);InvalidateRect(h,nullptr,FALSE);}}return 0;}
  case WM_CAPTURECHANGED:case WM_CANCELMODE:cancel();return 0;
  case WM_DESTROY:g_gpu[2].reset();g_gpuActive[2]=false;return 0;
+ case WM_NCDESTROY:if(canvas==h)canvas=nullptr;break;
  }
- return DefWindowProc(h,msg,wp,lp);
+ return DefWindowProcW(h,msg,wp,lp);
 }
 static void resize(){if(!window||!canvas)return;RECT r{};GetClientRect(window,&r);auto b=fit(r.right,r.bottom);MoveWindow(canvas,b.x,b.y,b.w,b.h,TRUE);InvalidateRect(window,nullptr,TRUE);}
 static void save(){if(!window)return;WINDOWPLACEMENT p{};p.length=sizeof(p);if(!GetWindowPlacement(window,&p))return;auto ini=windowSettingsPath();auto putInt=[&](const char* k,int v){auto str=std::to_string(v);WritePrivateProfileStringA("XynergiPad",k,str.c_str(),ini.c_str());};putInt("Left",p.rcNormalPosition.left);putInt("Top",p.rcNormalPosition.top);putInt("Right",p.rcNormalPosition.right);putInt("Bottom",p.rcNormalPosition.bottom);putInt("Maximized",IsZoomed(window)?1:0);}
@@ -210,29 +214,69 @@ static LRESULT CALLBACK frameProc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
  switch(msg){
  case WM_SIZE:resize();return 0;
  case WM_TIMER:if(canvas&&IsWindowVisible(h)&&!IsIconic(h))InvalidateRect(canvas,nullptr,FALSE);return 0;
- case WM_GETMINMAXINFO:{auto* mm=reinterpret_cast<MINMAXINFO*>(lp);mm->ptMinTrackSize.x=510;mm->ptMinTrackSize.y=165;return 0;}
- case WM_CLOSE:save();ShowWindow(h,SW_MINIMIZE);return 0;
+ case WM_GETMINMAXINFO:{DefWindowProcW(h,msg,wp,lp);auto* mm=reinterpret_cast<MINMAXINFO*>(lp);mm->ptMinTrackSize.x=510;mm->ptMinTrackSize.y=165;return 0;}
+ case WM_CLOSE:save();ShowWindow(h,SW_HIDE);return 0;
  case WM_DESTROY:KillTimer(h,1);return 0;
+ case WM_NCDESTROY:if(window==h)window=nullptr;break;
  }
- return DefWindowProc(h,msg,wp,lp);
+ return DefWindowProcW(h,msg,wp,lp);
 }
-static void open(){
- if(window||!g_host)return;
+static void startupStatus(const char* stage,DWORD error){
+ lastStartup=std::string(stage)+" (Win32 "+std::to_string(error)+")";
+ const auto ini=windowSettingsPath();
+ WritePrivateProfileStringA("XynergiPad","LastStartup",lastStartup.c_str(),ini.c_str());
+ OutputDebugStringA((std::string("[ReaVo Pad] ")+lastStartup+"\n").c_str());
+}
+static bool open(bool resetPosition=false){
+ if(!g_host)return false;
+ if(window&&!IsWindow(window))window=canvas=nullptr;
+ if(window&&(!canvas||!IsWindow(canvas))){DestroyWindow(window);window=canvas=nullptr;}
+ if(window){
+  if(resetPosition){
+   const RECT r=ReaVoPadWindow::defaultBounds(g_host->hwnd_main,W,H);
+   ShowWindow(window,SW_RESTORE);
+   SetWindowPos(window,HWND_TOP,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_SHOWWINDOW);
+  }else ShowWindow(window,IsZoomed(window)?SW_SHOWMAXIMIZED:SW_RESTORE);
+  resize();InvalidateRect(canvas,nullptr,FALSE);startupStatus("existing Pad shown",0);return IsWindowVisible(window)!=FALSE;
+ }
  getCursor=(decltype(getCursor))g_host->GetFunc("GetCursorPositionEx");getPlay=(decltype(getPlay))g_host->GetFunc("GetPlayPositionEx");formatPos=(decltype(formatPos))g_host->GetFunc("format_timestr_pos");
  inspectReference();modeIndex=bank=0;alternate=false;gpuFailed=false;
- WNDCLASSA c{};c.hInstance=g_dll;c.lpfnWndProc=canvasProc;c.lpszClassName="ReaVoWidePadCanvas";c.hCursor=LoadCursor(nullptr,IDC_ARROW);
- if(!RegisterClassA(&c)&&GetLastError()!=ERROR_CLASS_ALREADY_EXISTS)return;
- WNDCLASSA f{};f.hInstance=g_dll;f.lpfnWndProc=frameProc;f.lpszClassName="ReaVoWidePadFrame";f.hbrBackground=(HBRUSH)GetStockObject(BLACK_BRUSH);f.hCursor=LoadCursor(nullptr,IDC_ARROW);
- if(!RegisterClassA(&f)&&GetLastError()!=ERROR_CLASS_ALREADY_EXISTS)return;
- RECT size{0,0,W,H};AdjustWindowRectEx(&size,WS_OVERLAPPEDWINDOW,FALSE,WS_EX_APPWINDOW);
- window=CreateWindowExA(WS_EX_APPWINDOW,f.lpszClassName,"ReaVo Pad",WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,160,120,size.right-size.left,size.bottom-size.top,nullptr,nullptr,g_dll,nullptr);
- if(!window)return;
- canvas=CreateWindowExA(0,c.lpszClassName,"",WS_CHILD|WS_VISIBLE,0,0,W,H,window,nullptr,g_dll,nullptr);
- if(!canvas){DestroyWindow(window);window=nullptr;return;}
- auto ini=windowSettingsPath();RECT bounds{(LONG)GetPrivateProfileIntA("XynergiPad","Left",160,ini.c_str()),(LONG)GetPrivateProfileIntA("XynergiPad","Top",120,ini.c_str()),(LONG)GetPrivateProfileIntA("XynergiPad","Right",160+size.right-size.left,ini.c_str()),(LONG)GetPrivateProfileIntA("XynergiPad","Bottom",120+size.bottom-size.top,ini.c_str())};
- if(bounds.right-bounds.left>=510&&bounds.bottom-bounds.top>=165&&bounds.right-bounds.left<16000&&bounds.bottom-bounds.top<16000&&MonitorFromRect(&bounds,MONITOR_DEFAULTTONULL))SetWindowPos(window,nullptr,bounds.left,bounds.top,bounds.right-bounds.left,bounds.bottom-bounds.top,SWP_NOZORDER|SWP_NOACTIVATE);
- resize();ShowWindow(window,GetPrivateProfileIntA("XynergiPad","Maximized",0,ini.c_str())?SW_SHOWMAXIMIZED:SW_SHOWNORMAL);
- SetTimer(window,1,33,nullptr);
+ auto ini=windowSettingsPath();const RECT fallback=ReaVoPadWindow::defaultBounds(g_host->hwnd_main,W,H);
+ RECT bounds{(LONG)GetPrivateProfileIntA("XynergiPad","Left",fallback.left,ini.c_str()),(LONG)GetPrivateProfileIntA("XynergiPad","Top",fallback.top,ini.c_str()),(LONG)GetPrivateProfileIntA("XynergiPad","Right",fallback.right,ini.c_str()),(LONG)GetPrivateProfileIntA("XynergiPad","Bottom",fallback.bottom,ini.c_str())};
+ if(resetPosition||!ReaVoPadWindow::usableBounds(bounds))bounds=fallback;
+ auto result=ReaVoPadWindow::create(g_dll,L"ReaVoWidePadFrameV14",L"ReaVoWidePadCanvasV14",frameProc,canvasProc,bounds,W,H);
+ if(!result.frame||!result.canvas){startupStatus(result.stage,result.error);return false;}
+ window=result.frame;canvas=result.canvas;
+ resize();
+ const bool maximize=!resetPosition&&GetPrivateProfileIntA("XynergiPad","Maximized",0,ini.c_str())!=0;
+ ShowWindow(window,maximize?SW_SHOWMAXIMIZED:SW_SHOWNORMAL);
+ UpdateWindow(window);UpdateWindow(canvas);
+ if(!IsWindowVisible(window)||!IsWindowVisible(canvas)){startupStatus("created but not visible",0);DestroyWindow(window);window=canvas=nullptr;return false;}
+ SetTimer(window,1,33,nullptr);startupStatus("Pad visible",0);return true;
 }
-static void close(){cancel();if(window){save();DestroyWindow(window);}window=canvas=nullptr;g_gpu[2].reset();g_gpuActive[2]=false;controls={};buses={};}
+static void start(){retryPending=!open();retryAt=GetTickCount64()+500;}
+static void service(){if(retryPending&&GetTickCount64()>=retryAt){retryPending=false;open(true);}}
+static int showCommand=0;static gaccel_register_t showAccel{};static bool actionRegistered=false,hookRegistered=false;
+static bool commandHook(int cmd,int){
+ if(!showCommand||cmd!=showCommand)return false;
+ retryPending=false;
+ if(!open(true)){if(stripConsole)stripConsole((std::string("ReaVo Pad could not open: ")+lastStartup+"\n").c_str());}
+ else {SetForegroundWindow(window);save();}
+ return true;
+}
+static void registerAction(){
+ if(!g_host||actionRegistered)return;
+ showCommand=g_host->Register("command_id",(void*)"REAVO_SHOW_PAD");
+ if(!showCommand)return;
+ showAccel.accel.cmd=(WORD)showCommand;showAccel.desc="ReaVo: Show / reset Pad window";
+ actionRegistered=g_host->Register("gaccel",&showAccel)!=0;
+ if(actionRegistered)hookRegistered=g_host->Register("hookcommand",(void*)commandHook)!=0;
+ if(actionRegistered&&!hookRegistered){g_host->Register("-gaccel",&showAccel);actionRegistered=false;}
+}
+static void unregisterAction(){
+ if(g_host&&hookRegistered)g_host->Register("-hookcommand",(void*)commandHook);
+ if(g_host&&actionRegistered)g_host->Register("-gaccel",&showAccel);
+ hookRegistered=actionRegistered=false;showCommand=0;
+}
+static void close(){retryPending=false;cancel();if(window&&IsWindow(window)){save();DestroyWindow(window);}window=canvas=nullptr;g_gpu[2].reset();g_gpuActive[2]=false;controls={};buses={};UnregisterClassW(L"ReaVoWidePadCanvasV14",g_dll);UnregisterClassW(L"ReaVoWidePadFrameV14",g_dll);}
 }
