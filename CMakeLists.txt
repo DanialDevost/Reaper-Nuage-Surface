@@ -38,6 +38,9 @@ add_test(NAME evo_channel_layout COMMAND evo_channel_layout_test)
 add_executable(reavo_xynergi_layout_test tests/reavo_xynergi_layout_test.cpp)
 add_test(NAME reavo_xynergi_layout COMMAND reavo_xynergi_layout_test)
 
+add_executable(reavo_mixer_softkeys_test tests/reavo_mixer_softkeys_test.cpp)
+add_test(NAME reavo_mixer_softkeys COMMAND reavo_mixer_softkeys_test)
+
 if(WIN32)
  add_executable(reavo_pad_window_test tests/reavo_pad_window_test.cpp)
  target_compile_definitions(reavo_pad_window_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
