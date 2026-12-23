@@ -3,6 +3,7 @@
 #include "reavo_xynergi_layout.h"
 #include "reavo_pad_window.h"
 #include "reavo_pad_art.h"
+#include "reavo_mixer_softkeys.h"
 namespace ReaVoPad {
 using namespace ReaVoWideLayout;
 using MasterMFD::Binding;
@@ -24,11 +25,33 @@ static double (*getCursor)(ReaProject*)=nullptr;
 static double (*getPlay)(ReaProject*)=nullptr;
 static void (*formatPos)(double,char*,int,int)=nullptr;
 static const char* modeNames[]={"PATH","EQ","DYN","AUX","PAN","FX","PRE"};
+static ReaVoMixKeys::Page mixPage=ReaVoMixKeys::Page::Root;
+static int faderPage=0;
+static bool panPreToggle=false;
+static std::string mixMessage;
+static std::unordered_map<int,ReaVoMixKeys::Entry> mixBindings;
+static std::unordered_map<int,ReaVoMixKeys::ArtDef> mixArt;
+static std::array<int,10> mixerButtons(){return ReaVoMixKeys::buttons(mixPage,faderPage);}
+static Box mixerSoftBox(int i){return i<5?mode(i):Box{96+(i-5)*130,204,130,33};}
+static std::string mixLabel(int id){
+ if(id<0)return ReaVoMixKeys::fallback(id);
+ auto found=mixBindings.find(id);
+ if(found!=mixBindings.end()&&!found->second.label.empty())return found->second.label;
+ return ReaVoMixKeys::fallback(id);
+}
+
 static COLORREF background=RGB(166,165,164),surface=RGB(205,208,216),edge=RGB(105,106,118),ink=RGB(28,29,38),muted=RGB(106,108,116),accent=RGB(239,225,93),green=RGB(65,91,72);
 static bool art(HDC dc,const char* name,Box b){return ReaVoPadArt::draw(dc,name,b.x,b.y,b.w,b.h);}
 static void inspectReference(){ReaVoPadArt::clear();ReaVoPadArt::initialize();
  const auto status=ReaVoPadArt::available()?"Original Pad artwork loaded":"Pad artwork missing or incomplete";
- WritePrivateProfileStringA("XynergiPad","AssetStatus",status,windowSettingsPath().c_str());}
+ WritePrivateProfileStringA("XynergiPad","AssetStatus",status,windowSettingsPath().c_str());
+ mixBindings=ReaVoMixKeys::parseMixerMM(ReaVoPadArt::layoutText("Xynergi/Factory/MixerMM.txt"));
+ mixArt=ReaVoMixKeys::parseMixerArtwork(ReaVoPadArt::layoutText("MFX4Layouts/Mixer2.txt"));
+ const auto layoutStatus=std::string("MixerMM bindings: ")+std::to_string(mixBindings.size())+
+  ", MFX4 button definitions: "+std::to_string(mixArt.size());
+ WritePrivateProfileStringA("XynergiPad","MixerLayoutStatus",layoutStatus.c_str(),windowSettingsPath().c_str());
+ mixMessage=mixBindings.empty()?"Xynergi.zip missing: using built-in key labels":"Factory MixerMM key mappings loaded";
+}
 static MediaTrack* trackSelected(){return channelSettingsSelection();}
 static int bankCount(){return modeIndex==2?5:modeIndex==3||modeIndex==5?2:modeIndex==4?3:1;}
 static std::string number(double d){char b[40]{};std::snprintf(b,sizeof(b),"%+.1f",d);return b;}
@@ -97,6 +120,27 @@ static void keyFace(HDC dc,Box b,const std::string& name,bool on,bool enabled=tr
   fillBox(dc,b,edge);fillBox(dc,{b.x+3,b.y+3,b.w-6,b.h-6},on?RGB(75,135,201):surface);
  }
  txt(dc,b,name,13,enabled?(on?RGB(250,250,250):ink):muted,true,false);
+}
+static bool mixKeyActive(int id,MediaTrack* tr){
+ if(ReaVoMixKeys::isMode(id))return modeIndex==ReaVoMixKeys::modeIndex(id);
+ if(id==606)return mixPage==ReaVoMixKeys::Page::Mix;
+ if(id==607)return mixPage==ReaVoMixKeys::Page::Faders;
+ if(id==506)return mixPage==ReaVoMixKeys::Page::Automation;
+ if(id==409)return AutomationPanel::getMode&&AutomationPanel::getMode()==6;
+ if(id==410)return routeValid(tr)&&apiGetVal&&apiGetVal(tr,"I_SOLO")>.5;
+ if(id==411)return routeValid(tr)&&apiGetVal&&apiGetVal(tr,"B_MUTE")>.5;
+ if(id==513)return routeValid(tr)&&apiGetVal&&apiGetVal(tr,"I_AUTOMODE")==3;
+ if(id==514)return routeValid(tr)&&apiGetVal&&apiGetVal(tr,"I_AUTOMODE")==1;
+ return false;
+}
+static void paintMixerKey(HDC dc,int slot,MediaTrack* tr){
+ const int id=mixerButtons()[slot];const auto b=mixerSoftBox(slot);
+ const bool active=mixKeyActive(id,tr),enabled=ReaVoMixKeys::isSupported(id);
+ const std::string basename=ReaVoMixKeys::isMode(id)?"Background Pink ":id<0?"Background Blue ":"Background Teal ";
+ const std::string asset=std::string("Xynergi/Factory/Resources/")+basename+(active?"On.bmp":"Off.bmp");
+ if(!art(dc,asset.c_str(),b))keyFace(dc,b,"",active,enabled);
+ const auto labelValue=mixLabel(id);
+ txt(dc,{b.x+4,b.y+2,b.w-8,b.h-4},labelValue,12,enabled?(active?RGB(255,255,255):ink):RGB(112,112,112),true,true);
 }
 static void darkField(HDC dc,Box b,const std::string& value,int px,COLORREF c=RGB(232,236,231)){
  txt(dc,b,value,px,c,true,true);
