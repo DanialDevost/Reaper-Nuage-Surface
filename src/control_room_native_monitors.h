@@ -31,6 +31,7 @@ static std::string selectedName(){
 static bool choose(int i){
  if(!available(i))return false;
  auto* target=track(i);const int recv=mainReceive(i);
+ if(CRNative::evo()&&apiSendValue(target,-1,recv,"B_MUTE")>.5)return false;
  // Fail closed: check all four roles before altering any audio state.
  for(int j=0;j<4;++j)if(!track(j))return false;
  JogRefreshScope guard;

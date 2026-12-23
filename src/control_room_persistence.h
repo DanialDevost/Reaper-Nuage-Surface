@@ -211,7 +211,7 @@ static void service(){
   flush();project=p;seenSerial=epoch(p);seenFallback=fallbackSerial;rootGuid.clear();synced=blocked=gateClosed=false;
   CRNative::discover(true);CRClick::track(true);
  }
- if(!CRNative::valid())return;
+ if(!CRNative::valid()||CRNative::evo())return;
  const auto guid=focusGuid(CRNative::roleTrack("ROOT"));if(guid.empty())return;
  if(rootGuid!=guid){rootGuid=guid;synced=blocked=gateClosed=false;CRClick::track(true);}
  if(blocked)return;

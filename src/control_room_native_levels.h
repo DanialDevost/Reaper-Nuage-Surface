@@ -14,8 +14,8 @@ static double norm(int d){return std::clamp((db(volume(d))-minDB)/(maxDB-minDB),
 static bool muted(int d){auto* t=track(d);return t&&apiGetVal&&apiGetVal(t,"B_MUTE")>.5;}
 static bool setMute(int d,bool v){return ready()&&CRSources::setTrackMute(track(d),v);}
 static bool toggleMute(int d){return setMute(d,!muted(d));}
-static bool allMuted(){if(!ready())return false;for(int i=0;i<6;++i)if(!muted(i))return false;return true;}
-static bool muteAll(){if(!ready())return false;bool ok=true;JogRefreshScope guard;for(int i=0;i<6;++i)ok=setMute(i,true)&&ok;return ok;}
+static bool allMuted(){if(!ready())return false;for(int i=0;i<6;++i)if(track(i)&&!muted(i))return false;return true;}
+static bool muteAll(){if(!ready())return false;bool ok=true;JogRefreshScope guard;for(int i=0;i<6;++i)if(track(i))ok=setMute(i,true)&&ok;return ok;}
 static const char* refKey="ReferenceLevelDB";
 static const char* refSection="ReaNuageNativeControlRoom";
 static const char* savedKey="P_EXT:ReaNuage_CR_ReferenceRestore";
@@ -88,22 +88,37 @@ static int dimFX(){
   if(found>=0)return -1;found=i;
  }
  // Reserve the first four slots for folddowns. A misplaced DIM is invalid.
- return found>=4?found:-1;
+ return CRNative::evo()?found:found>=4?found:-1;
 }
 static bool fxReady(int i){auto* t=track(0);return ready()&&t&&apiFXCount&&apiFXGetEnabled&&apiFXSetEnabled&&i>=0&&i<apiFXCount(t)&&!title(i).empty();}
 static bool fxOn(int i){return fxReady(i)&&apiFXGetEnabled(track(0),i);}
 static bool setFX(int i,bool enable){if(!fxReady(i))return false;auto* t=track(0);if(apiFXGetEnabled(t,i)!=enable)apiFXSetEnabled(t,i,enable);return apiFXGetEnabled(t,i)==enable;}
 static bool dimOn(){return fxOn(dimFX());}
 static bool toggleDim(){const int i=dimFX();return i>=0&&setFX(i,!fxOn(i));}
-static bool foldAvailable(int i){return i>=0&&i<4&&fxReady(i)&&title(i)!="DIM";}
-static bool foldOn(int i){return foldAvailable(i)&&fxOn(i);}
+static int evoFoldFX(int i){
+ const char* names[]={"7.1.4","7.1","Stereo","Mono"};
+ if(i<0||i>=4||!apiFXNamedConfig||!apiFXCount)return -1;
+ auto* t=track(0);if(!t)return -1;int found=-1;
+ for(int j=0,n=apiFXCount(t);j<n;++j){
+  char orig[512]{};if(!apiFXNamedConfig(t,j,"original_name",orig,sizeof(orig)))continue;
+  auto v=lowerParam(orig);if(v.find("channel_mapper")==std::string::npos&&v.find("channel mapper")==std::string::npos){
+   if(!apiFXNamedConfig(t,j,"fx_ident",orig,sizeof(orig)))continue;
+   v=lowerParam(orig);if(v.find("channel_mapper")==std::string::npos)continue;
+  }
+  if(title(j)==names[i]){if(found>=0)return -1;found=j;}
+ }return found;
+}
+static int foldFX(int i){return CRNative::evo()?evoFoldFX(i):i;}
+static bool foldAvailable(int i){return i>=0&&i<4&&fxReady(foldFX(i))&&title(foldFX(i))!="DIM";}
+static bool foldOn(int i){return foldAvailable(i)&&fxOn(foldFX(i));}
 static int foldSelected(){int found=-1;for(int i=0;i<4;++i)if(foldOn(i)){if(found>=0)return -2;found=i;}return found;}
-static std::string foldName(){int i=foldSelected();return i>=0?title(i):i==-2?"Multiple active":"Native";}
+static std::string foldName(){int i=foldSelected();return i>=0?title(foldFX(i)):i==-2?"Multiple active":"Native";}
 static bool chooseFold(int i){
  if(!foldAvailable(i))return false;
- const bool enable=!foldOn(i);JogRefreshScope guard;
- for(int j=0;j<4;++j)if(j!=i&&foldAvailable(j)&&!setFX(j,false))return false;
- return setFX(i,enable);
+ const bool evo=CRNative::evo();const bool enable=evo||!foldOn(i);JogRefreshScope guard;
+ if(evo)for(int j=0;j<4;++j)if(!foldAvailable(j))return false;
+ for(int j=0;j<4;++j)if(j!=i&&foldAvailable(j)&&!setFX(foldFX(j),false))return false;
+ return setFX(foldFX(i),enable);
 }
 static bool stepFold(int delta){
  if(!delta)return false;int current=foldSelected();if(current==-2)current=-1;

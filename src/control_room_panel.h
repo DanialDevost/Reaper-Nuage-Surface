@@ -2,7 +2,8 @@
 // Native dockable Control Room. Shares the existing CR backend; no routing is
 // created or cloned here. Included after MasterMFD so its talkback gate is shared.
 namespace CRPanel {
-static HWND window=nullptr,embeddedParent=nullptr;
+static HWND window=nullptr,embeddedParent=nullptr,compact=nullptr;
+static bool compactDocked=false;static int evoDest=0;
 static bool closing=false,docked=false,meters=false,loudness=false,shortTerm=false,meterControls=true,holdingTalk=false;
 static int expanded=0,scroll=0,contentHeight=0,dragDest=-1,dragY=0;
 static double dragNorm=0.;
@@ -21,7 +22,7 @@ enum Op { ViewCR=1,ViewMeter,PagePeak,PageLUFS,ResetPeaks,OpenSetup,MeterControl
           Sum=180,Monitor=190,Fold=200,Speaker=210,SpeakerGroup=230,ClearSpeaker=235,
           Dim=240,Reference=241,SetReference=242,MuteAll=243,Talk=244,MicMute=245,
           TalkDest=250,TalkGain=260,Click=270,ClickGain=271,ClickDest=280,ClickDestGain=290,
-          OpenFX=300 };
+          OpenFX=300, EvoSource=400, EvoTarget=430, EvoSetup=431 };
 struct Hit{RECT rc;int op;bool enabled;};
 static std::vector<Hit> hits;
 static HDC buffer=nullptr;static HBITMAP bitmap=nullptr;static HGDIOBJ oldBitmap=nullptr;
@@ -259,8 +260,65 @@ static void meter(HDC dc,int x,int& y,int w,int height){
  label(dc,"Peak max  "+dbText(max),x,y,w,24,13,clipped?clipColor():fg(),true,true);y+=26;
  button(dc,x,y,w,24,"Reset peak hold",ResetPeaks,clipped,active);y+=28;
 }
+// Artwork is loaded at runtime from the same external asset folder as ILP2.
+static std::map<std::string,std::unique_ptr<Gdiplus::Bitmap>> evoArt;
+static bool art(HDC dc,const char* name,int x,int y,int w,int h){
+ auto it=evoArt.find(name);if(it==evoArt.end())it=evoArt.emplace(name,loadArtwork(name)).first;
+ if(!it->second)return false;
+ Gdiplus::Graphics g(dc);g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+ return g.DrawImage(it->second.get(),x,y,w,h)==Gdiplus::Ok;
+}
+static void evoButton(HDC dc,int x,int y,int w,int h,const std::string& text,int op,bool on,bool en,const char* color){
+ if(w<1||h<1)return;
+ std::string file=en?std::string("BUTTON_CS_")+color+(on?"_ON.bmp":"_DIM.bmp"):"BUTTON_CS_OFF.bmp";
+ if(!art(dc,file.c_str(),x,y,w,h)){
+  COLORREF c= !en?rgb(50,57,66):_stricmp(color,"RED")==0?rgb(176,86,86):_stricmp(color,"GREEN")==0?rgb(69,143,121):_stricmp(color,"AMBER")==0?rgb(182,132,54):rgb(100,151,173);
+  if(!on)c=shade(c,-25);rect(dc,x,y,w,h,c);
+ }
+ label(dc,text,x+2,y,w-4,h,std::max(10,std::min(15,h/2)),en?rgb(12,27,33):rgb(140,150,160),true,on);
+ hits.push_back({{x,y,x+w,y+h},op,en});
+}
+static void drawEvo(HDC dc,int w,int h){
+ const double scale=std::min(w/1047.,std::max(1,h-header)/536.);
+ const int x0=(w-(int)(1047*scale))/2,y0=header+(h-header-(int)(536*scale))/2;
+ auto X=[&](int x){return x0+(int)std::lround(x*scale);};
+ auto Y=[&](int y){return y0+(int)std::lround(y*scale);};
+ auto B=[&](int x,int y,int ww,int hh,const std::string& t,int op,bool on,bool en,const char* c){evoButton(dc,X(x),Y(y),X(x+ww)-X(x),Y(y+hh)-Y(y),t,op,on,en,c);};
+ auto T=[&](int x,int y,int ww,const std::string& t){label(dc,t,X(x),Y(y),X(x+ww)-X(x),std::max(15,(int)(30*scale)),std::max(11,(int)(19*scale)),rgb(130,174,183),true,true);};
+ rect(dc,0,header,w,std::max(1,h-header),rgb(35,42,52));
+ art(dc,"MonControl_bkgndB.bmp",X(0),Y(0),X(1047)-X(0),Y(536)-Y(0));
+ const bool good=ready();if(!CRLevels::track(evoDest))evoDest=0;
+ T(11,12,216,"Monitor Control");
+ T(234,12,802,evoDest==0?"Monitor Source":"Studio 01 Source");
+ B(29,48,80,30,"Mute",Mute+evoDest,good&&CRLevels::muted(evoDest),good,"RED");
+ B(122,48,80,30,"Fixed",Reference,good&&CRLevels::referenceOn(),good&&evoDest==0,"BLUE");
+ B(29,82,80,30,"Dim",Dim,good&&CRLevels::dimOn(),good&&evoDest==0&&CRLevels::dimFX()>=0,"AMBER");
+ B(122,82,80,30,good?CRLevels::levelText(evoDest):"--",Volume+evoDest,false,good,"BLUE");
+ T(11,152,216,"Speaker Sets");
+ for(int i=0;i<4;++i)B(28+(i%2)*94,196+(i/2)*42,82,32,CRMonitors::name(i),Monitor+i,good&&CRMonitors::on(i),good&&CRMonitors::available(i),"GREEN");
+ T(11,382,216,"Monitor Format");
+ const char* fmt[]={"7.1.4","7.1","Stereo","Mono"};
+ for(int i=0;i<4;++i)B(28+(i%2)*94,424+(i/2)*40,82,31,fmt[i],Fold+i,good&&CRLevels::foldOn(i),good&&CRLevels::foldAvailable(i),"AMBER");
+ B(256,55,94,35,"Main Mix",EvoSource,good&&CRSources::evoOn(evoDest,0),good&&CRSources::evoReceive(evoDest,0)>=0,"BLUE");
+ for(int i=1;i<=8;++i)B(256+(i-1)*94,147,84,35,"Sub "+std::to_string(i),EvoSource+i,good&&CRSources::evoOn(evoDest,i),good&&CRSources::evoReceive(evoDest,i)>=0,"BLUE");
+ for(int i=1;i<=12;++i)B(256+((i-1)%6)*94,246+((i-1)/6)*70,84,35,"Aux "+std::to_string(i),EvoSource+8+i,good&&CRSources::evoOn(evoDest,8+i),good&&CRSources::evoReceive(evoDest,8+i)>=0,"BLUE");
+ for(int i=21;i<24;++i){
+  if(CRSources::evoReceive(evoDest,i)<0)continue;
+  B(256+(i-21)*134,420,124,35,CRSources::evoName(i),EvoSource+i,good&&CRSources::evoOn(evoDest,i),good,"BLUE");
+ }
+ B(690,55,116,35,evoDest==0?"Control Room":"Studio 01",EvoTarget,evoDest!=0,good&&CRLevels::track(2),"GREEN");
+ B(820,55,180,35,"Set reference level",SetReference,false,good,"GREEN");
+ T(256,478,720,status.empty()?CRSources::evoSelectedName(evoDest):status);
+}
 static void draw(HDC dc,int w,int h){
  paintProject=wheelProject();rect(dc,0,0,w,h,base());hits.clear();const int x=6,ww=std::max(1,w-12);const bool good=ready();
+ if(CRNative::evo()&&!meters&&!embeddedParent){
+  drawEvo(dc,w,h);contentHeight=h;scroll=0;
+  rect(dc,0,0,w,header,shade(base(),-16));
+  button(dc,x,4,ww/2-2,26,"Monitor Control",ViewCR,true);
+  button(dc,x+ww/2,4,ww-ww/2,26,"Meter",ViewMeter,false);
+  return;
+ }
  const int saved=SaveDC(dc);IntersectClipRect(dc,0,header,w,h);
  int y=header+5-scroll;
  if(meters)meter(dc,x,y,ww,std::max(170,h-(meterControls?480:190)));
@@ -268,7 +326,7 @@ static void draw(HDC dc,int w,int h){
   if(!good){label(dc,"Native Control Room not ready",x,y,ww,24,12,fg(),true);y+=26;button(dc,x,y,ww,25,"Validate tracks",OpenSetup);y+=29;}
   controls(dc,x,y,ww,good);
  }
- if(!meters||meterControls){
+ if((!meters||meterControls)&&!CRNative::evo()){
  destination(dc,x,y,ww,1,good);destination(dc,x,y,ww,0,good);
  title(dc,x,y,ww,good?"Monitor: "+CRMonitors::selectedName():"Monitor: --");y+=24;
  std::vector<bool> monOn,monEnabled;for(int i=0;i<4;++i){monOn.push_back(good&&CRMonitors::on(i));monEnabled.push_back(good&&CRMonitors::available(i));}
@@ -298,6 +356,8 @@ static void invoke(int op){
  else if(op==ResetLufs)resetLufs();
  else if(op==MeterControls){meterControls=!meterControls;scroll=0;save();}
  else if(op==OpenSetup)CRNative::showStatus();
+ else if(op==EvoTarget){evoDest=evoDest==0?2:0;status.clear();}
+ else if(op>=EvoSource&&op<EvoSource+CRSources::evoCount){changed(CRSources::evoChoose(evoDest,op-EvoSource));return;}
  else if(op>=Expand&&op<=Expand+10){int s=op-Expand;if(meters){meters=false;restoreMeterMode();expanded=s;scroll=0;}else expanded=expanded==s?-1:s;save();}
  else if(op==Click){changed(CRClick::toggle());return;}
  else if(op==ClickGain){changed(CRClick::configureLevel(-1));return;}
@@ -375,19 +435,20 @@ static void openWindow(HWND parent=nullptr){
  auto path=windowSettingsPath();auto get=[&](const char* k,int fallback){return (int)GetPrivateProfileIntA("ControlRoomPanel",k,fallback,path.c_str());};
  meters=get("Meter",0)!=0;loudness=get("Loudness",0)!=0;shortTerm=get("ShortTerm",0)!=0;meterControls=get("MeterControls",1)!=0;expanded=std::clamp(get("Expanded",-1),-1,10);scroll=0;resetPeaks();resetLufs();meterProject=nullptr;meterGuid.clear();status.clear();
  int w=std::clamp(get("Width",330),235,1600),h=std::clamp(get("Height",840),240,1800),x=get("Left",100),y=get("Top",100);
+ if(!parent&&CRNative::evo()){w=1065;h=615;meters=false;}
  RECT r{(LONG)x,(LONG)y,(LONG)(x+w),(LONG)(y+h)};if(!MonitorFromRect(&r,MONITOR_DEFAULTTONULL)){x=CW_USEDEFAULT;y=CW_USEDEFAULT;}
  embeddedParent=parent;
  window=CreateWindowExA(parent?0:WS_EX_TOOLWINDOW,wc.lpszClassName,"ReaNuage Control Room / Main Meter",
    parent?(WS_CHILD|WS_VSCROLL):(WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_THICKFRAME|WS_VSCROLL),
    parent?0:x,parent?0:y,parent?280:w,parent?400:h,parent?parent:g_host->hwnd_main,nullptr,g_dll,nullptr);
  if(!window){embeddedParent=nullptr;return;}
- if(!parent&&dockRemove){if(dockAddEx){dockAddEx(window,"ReaNuage Control Room",ident,true);docked=true;}else if(dockAdd){dockAdd(window,"ReaNuage Control Room",-1,true);docked=true;}}
+ if(!parent&&!CRNative::evo()&&dockRemove){if(dockAddEx){dockAddEx(window,"ReaNuage Control Room",ident,true);docked=true;}else if(dockAdd){dockAdd(window,"ReaNuage Control Room",-1,true);docked=true;}}
  ShowWindow(window,SW_SHOW);SetTimer(window,1,16,nullptr);InvalidateRect(window,nullptr,FALSE);
 }
 // The desktop console and dockable panel share one native instance and one
 // metering/talkback lease. Moving into the console saves the floating layout.
 static void attach(HWND parent,int x,int y,int w,int h){
- if(!parent||w<=0||h<=0)return;
+ if(!parent||w<=0||h<=0||CRNative::evo())return;
  if(window&&embeddedParent!=parent)close();
  if(!window)openWindow(parent);
  if(!window||embeddedParent!=parent)return;
@@ -399,6 +460,82 @@ static void detach(HWND parent){if(window&&embeddedParent==parent)close();}
 static void show(){
  if(window&&embeddedParent){SetForegroundWindow(embeddedParent);return;}
  if(window){close();return;}openWindow();
+}
+static ReaProject* compactProject=nullptr;
+static std::string compactGuid;
+static int compactY=0;static double compactNorm=0.;static bool compactDrag=false;
+static void closeCompact(){
+ if(!compact)return;auto hwnd=compact;compact=nullptr;compactDrag=false;
+ if(GetCapture()==hwnd)ReleaseCapture();KillTimer(hwnd,1);
+ if(compactDocked&&dockRemove)dockRemove(hwnd);compactDocked=false;
+ if(IsWindow(hwnd))DestroyWindow(hwnd);
+}
+static LRESULT CALLBACK compactProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
+ RECT r{};GetClientRect(hwnd,&r);int w=r.right,h=r.bottom;
+ auto valid=[](){return ready()&&CRLevels::track(0)&&wheelProject()==compactProject&&focusGuid(CRLevels::track(0))==compactGuid;};
+ switch(msg){
+ case WM_ERASEBKGND:return 1;
+ case WM_TIMER:if(IsWindowVisible(hwnd))InvalidateRect(hwnd,nullptr,FALSE);return 0;
+ case WM_PAINT:{
+  PAINTSTRUCT ps{};auto dc=BeginPaint(hwnd,&ps);
+  rect(dc,0,0,w,h,rgb(26,32,39));art(dc,"MonPanelBack.bmp",0,0,w,h);
+  bool good=ready()&&CRLevels::track(0);
+  if(!compactDrag){compactProject=wheelProject();compactGuid=good?focusGuid(CRLevels::track(0)):"";}
+  const int kw=w/2,kh=std::max(16,h-22);
+  if(!art(dc,"Monitor Knob.bmp",3,2,std::min(kw-6,kh),kh))paintStripKnob(dc,kw/2,kh/2,std::max(5,std::min(kw,kh)/2-3),good?CRLevels::norm(0):0.,rgb(26,32,39),rgb(80,160,160));
+  label(dc,good?CRLevels::levelText(0):"--",0,h-22,kw,22,12,rgb(225,238,242),true,true);
+  auto key=[&](const char* img,const char* t,int y,int hh,bool on){
+   if(!art(dc,img,kw+2,y,w-kw-4,hh))rect(dc,kw+2,y,w-kw-4,hh,on?rgb(155,80,60):rgb(67,82,91));
+   label(dc,t,kw+2,y,w-kw-4,hh,12,rgb(230,240,245),true,on);
+  };
+  if(good&&CRLevels::dimOn())key("Monitor Dim On.bmp","Dim",2,h/2-4,true);else key("BUTTON_CS_AMBER_DIM.bmp","Dim",2,h/2-4,false);
+  key(good&&CRLevels::muted(0)?"Monitor Mute On.bmp":"Monitor Mute Off.bmp","Mute",h/2+1,h-h/2-3,good&&CRLevels::muted(0));
+  EndPaint(hwnd,&ps);return 0;}
+ case WM_LBUTTONDOWN:if(valid()){
+  int x=(short)LOWORD(lp),y=(short)HIWORD(lp);
+  if(x<w/2){compactDrag=true;compactY=y;compactNorm=CRLevels::norm(0);SetCapture(hwnd);}
+  else changed(y<h/2?CRLevels::toggleDim():CRLevels::toggleMute(0));
+  InvalidateRect(hwnd,nullptr,FALSE);
+ }return 0;
+ case WM_MOUSEMOVE:if(compactDrag&&GetCapture()==hwnd&&valid())changed(CRLevels::setNorm(0,compactNorm+(compactY-(short)HIWORD(lp))/180.));return 0;
+ case WM_MOUSEWHEEL:if(valid())changed(CRLevels::stepVolume(0,(short)HIWORD(wp)/WHEEL_DELTA));return 0;
+ case WM_LBUTTONUP:compactDrag=false;if(GetCapture()==hwnd)ReleaseCapture();return 0;
+ case WM_CANCELMODE:case WM_CAPTURECHANGED:compactDrag=false;return 0;
+ case WM_CLOSE:closeCompact();return 0;
+ case WM_DESTROY:KillTimer(hwnd,1);if(compact==hwnd)compact=nullptr;return 0;
+ }
+ return DefWindowProcA(hwnd,msg,wp,lp);
+}
+static void showCompact(){
+ if(compact){SetForegroundWindow(compact);return;}if(!g_host)return;
+ dockAddEx=(decltype(dockAddEx))g_host->GetFunc("DockWindowAddEx");
+ dockRemove=(decltype(dockRemove))g_host->GetFunc("DockWindowRemove");
+ WNDCLASSA wc{};wc.lpfnWndProc=compactProc;wc.hInstance=g_dll;wc.lpszClassName="ReaVoCompactMonitor";wc.hCursor=LoadCursor(nullptr,IDC_ARROW);
+ if(!RegisterClassA(&wc)&&GetLastError()!=ERROR_CLASS_ALREADY_EXISTS)return;
+ compact=CreateWindowExA(WS_EX_TOOLWINDOW,wc.lpszClassName,"ReaVo Monitor Level",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_THICKFRAME,CW_USEDEFAULT,CW_USEDEFAULT,218,166,g_host->hwnd_main,nullptr,g_dll,nullptr);
+ if(!compact)return;
+ if(dockAddEx&&dockRemove){dockAddEx(compact,"ReaVo Monitor Level","ReaVo_MonitorLevel",true);compactDocked=true;}
+ ShowWindow(compact,SW_SHOW);SetTimer(compact,1,50,nullptr);
+}
+static int panelCommands[2]{};static gaccel_register_t panelAccel[2]{};static bool panelActionRegistered[2]{},panelHook=false;
+static bool panelCommandHook(int cmd,int){
+ if(panelCommands[0]&&cmd==panelCommands[0]){if(!window)openWindow();if(window)SetForegroundWindow(window);return true;}
+ if(panelCommands[1]&&cmd==panelCommands[1]){showCompact();return true;}return false;
+}
+static void registerActions(){
+ if(!g_host||panelHook)return;
+ const char* ids[]={"REAVO_SHOW_MONITOR","REAVO_SHOW_MONITOR_LEVEL"};
+ const char* descriptions[]={"ReaVo: Show monitor control panel","ReaVo: Show compact monitor level"};
+ for(int i=0;i<2;++i){panelCommands[i]=g_host->Register("command_id",(void*)ids[i]);if(panelCommands[i]){
+  panelAccel[i].accel.cmd=(WORD)panelCommands[i];panelAccel[i].desc=descriptions[i];
+  panelActionRegistered[i]=g_host->Register("gaccel",&panelAccel[i])!=0;}}
+ panelHook=g_host->Register("hookcommand",(void*)panelCommandHook)!=0;
+}
+static void unregisterActions(){
+ closeCompact();evoArt.clear();if(!g_host)return;
+ if(panelHook)g_host->Register("-hookcommand",(void*)panelCommandHook);
+ for(int i=0;i<2;++i){if(panelActionRegistered[i])g_host->Register("-gaccel",&panelAccel[i]);panelActionRegistered[i]=false;panelCommands[i]=0;}
+ panelHook=false;UnregisterClassA("ReaVoCompactMonitor",g_dll);
 }
 static bool open(){return window!=nullptr;}
 }

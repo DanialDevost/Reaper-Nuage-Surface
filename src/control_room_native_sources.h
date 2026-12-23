@@ -1,4 +1,5 @@
 #pragma once
+#include "evo_exclusive.h"
 // Native Control Room phase 2. No audio processing or routing creation.
 // A destination receives the two folder sums and four cue buses.
 // Child track mutes select the contents of each sum independently.
@@ -9,6 +10,34 @@ static const char* categoryNames[]={"MIX","EXT","CUE 1","CUE 2","CUE 3","CUE 4"}
 static constexpr const char* sumKey="P_EXT:ReaNuage_CR_MixSum";
 static constexpr const char* lastKey="P_EXT:ReaNuage_CR_LastMix";
 static bool ready(){return CRNative::valid()&&apiGetVal&&apiSetVal&&apiSendCount&&apiSendValue&&apiSetSendValue&&apiGetSetSendInfo;}
+static constexpr int evoCount=24;
+static MediaTrack* evoSource(int i){return i>=0&&i<evoCount?CRNative::roleTrack("EVO_SOURCE_"+std::to_string(i)):nullptr;}
+static MediaTrack* evoDestination(int d){return d==0?CRNative::roleTrack("MAIN"):d==2?CRNative::roleTrack("STUDIO_1"):nullptr;}
+static int evoReceive(int d,int i){
+ auto* t=evoDestination(d);auto* src=evoSource(i);
+ if(!t||!src||!apiSendCount||!apiGetSetSendInfo)return -1;
+ int found=-1;
+ for(int j=0,n=apiSendCount(t,-1);j<n;++j)
+  if(apiGetSetSendInfo(t,-1,j,"P_SRCTRACK",nullptr)==src){if(found>=0)return -2;found=j;}
+ return found;
+}
+static bool evoOn(int d,int i){int j=evoReceive(d,i);return j>=0&&apiSendValue&&apiSendValue(evoDestination(d),-1,j,"B_MUTE")<.5;}
+static bool evoChoose(int d,int i){
+ if(!ready()||!CRNative::evo())return false;
+ auto* t=evoDestination(d);int target=evoReceive(d,i);
+ if(!t||target<0)return false;
+ int indices[evoCount];for(int k=0;k<evoCount;++k)indices[k]=evoReceive(d,k);
+ JogRefreshScope guard;
+ return EvoExclusive::select(indices,evoCount,i,[&](int j,bool muted){
+  if((apiSendValue(t,-1,j,"B_MUTE")>.5)==muted)return true;
+  return apiSetSendValue(t,-1,j,"B_MUTE",muted?1.:0.)&&((apiSendValue(t,-1,j,"B_MUTE")>.5)==muted);
+ });
+}
+static std::string evoName(int i){auto* t=evoSource(i);return t?CRNative::name(t):"";}
+static std::string evoSelectedName(int d){
+ int found=-1;for(int i=0;i<evoCount;++i)if(evoOn(d,i)){if(found>=0)return "Multiple sources";found=i;}
+ return found<0?"No source":evoName(found);
+}
 static MediaTrack* mixTrack(int i){return i>=0&&i<8?CRNative::roleTrack("MIX_SOURCE_"+std::to_string(i+1)):nullptr;}
 static MediaTrack* extTrack(int i){return i>=0&&i<6?CRNative::roleTrack(CRNative::extRoles[i]):nullptr;}
 static MediaTrack* destination(int d){return d>=0&&d<6?CRNative::roleTrack(destRoles[d]):nullptr;}
@@ -32,6 +61,7 @@ static bool exclusive(bool ext,int selected){
  return setTrackMute(target,false);
 }
 static bool chooseMix(int i,bool forceExclusive){
+ if(CRNative::evo())return evoChoose(0,i);
  if(!ready()||!sourcePath(mixTrack(i),false))return false;
  JogRefreshScope guard;
  const bool ok=sum()&&!forceExclusive?setTrackMute(mixTrack(i),active(mixTrack(i))):exclusive(false,i);
@@ -39,6 +69,7 @@ static bool chooseMix(int i,bool forceExclusive){
  return ok;
 }
 static bool chooseExternal(int i){
+ if(CRNative::evo())return evoChoose(0,i==0?21:21+i);
  if(!ready())return false;JogRefreshScope guard;return exclusive(true,i);
 }
 static bool toggleSum(){
@@ -68,7 +99,7 @@ static int selected(int d){
  int found=-1;for(int i=0;i<6;++i)if(apiSendValue(t,-1,r.index[i],"B_MUTE")<.5){if(found>=0)return -2;found=i;}
  return found;
 }
-static std::string selectedName(int d){int i=selected(d);return i>=0?categoryNames[i]:i==-1?"No source":i==-2?"Multiple sources":"Check receives";}
+static std::string selectedName(int d){if(CRNative::evo())return evoSelectedName(d);int i=selected(d);return i>=0?categoryNames[i]:i==-1?"No source":i==-2?"Multiple sources":"Check receives";}
 static bool setReceiveMute(MediaTrack* t,int j,bool muted){
  if((apiSendValue(t,-1,j,"B_MUTE")>.5)==muted)return true;
  return apiSetSendValue(t,-1,j,"B_MUTE",muted?1.:0.)&&((apiSendValue(t,-1,j,"B_MUTE")>.5)==muted);

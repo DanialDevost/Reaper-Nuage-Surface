@@ -44,3 +44,6 @@ if(WIN32)
  target_link_libraries(reavo_pad_window_test PRIVATE user32 gdi32)
  add_test(NAME reavo_pad_window COMMAND reavo_pad_window_test)
 endif()
+
+add_executable(evo_exclusive_test tests/evo_exclusive_test.cpp)
+add_test(NAME evo_exclusive COMMAND evo_exclusive_test)
