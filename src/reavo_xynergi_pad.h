@@ -275,7 +275,54 @@ static int hit(int x,int y){
 }
 static void point(HWND h,LPARAM lp,int& x,int& y){RECT r{};GetClientRect(h,&r);x=logicalX((short)LOWORD(lp),r.right);y=logicalY((short)HIWORD(lp),r.bottom);}
 static void cancel(){press=-1;dragging=dragMoved=false;drag={};pressedBinding={};pressTrack.clear();}
+static void invokeMixerButton(int id){
+ if(ReaVoMixKeys::isMode(id)){
+  const int target=ReaVoMixKeys::modeIndex(id);
+  if(target==modeIndex){
+   if((GetKeyState(VK_SHIFT)&0x8000)!=0)alternate=!alternate;
+   else bank=(bank+1)%std::max(1,bankCount());
+  }else{modeIndex=target;bank=0;alternate=false;}
+  mixMessage=mixLabel(id);return;
+ }
+ auto* tr=trackSelected();
+ switch(id){
+ case 606:mixPage=ReaVoMixKeys::Page::Mix;mixMessage="Mix menu";return;
+ case 607:mixPage=ReaVoMixKeys::Page::Faders;faderPage=0;
+  mixMessage="Fader targets: AUX view only (QCon flip not assigned)";return;
+ case 506:mixPage=ReaVoMixKeys::Page::Automation;
+  AutomationPanel::show();mixMessage="Automation panel: parameter enable controls";return;
+ case 410:
+  if(routeValid(tr)&&apiSoloChange&&apiGetVal)qSolo(tr,apiGetVal(tr,"I_SOLO")>.5?0:1);
+  mixMessage="Selected-channel Solo";return;
+ case 411:
+  if(routeValid(tr)&&apiMuteChange&&apiGetVal)qMute(tr,apiGetVal(tr,"B_MUTE")>.5?0:1);
+  mixMessage="Selected-channel Mute";return;
+ case 513:
+  if(routeValid(tr)&&apiSetAutoMode)qAuto(tr,3);
+  mixMessage="IN: selected channels to Write";return;
+ case 514:
+  if(routeValid(tr)&&apiSetAutoMode)qAuto(tr,1);
+  mixMessage="OUT: selected channels to Read";return;
+ case 409:AutomationPanel::execute(5);mixMessage="Native REAPER Latch Preview";return;
+ case 508:modeIndex=5;bank=0;mixMessage="Insert FX controls";return;
+ default:
+  if(id<0){const int aux=-id-1;modeIndex=3;bank=std::min(1,aux/8);
+   mixMessage="Aux "+std::to_string(aux+1)+" view; QCon faders are NOT reassigned";return;}
+  mixMessage=mixLabel(id)+" - original Dream II action not mapped to REAPER";return;
+ }
+}
 static void click(int id){
+ if(id>=200&&id<205){invokeMixerButton(mixerButtons()[id-200]);return;}
+ if(id>=210&&id<215){invokeMixerButton(mixerButtons()[id-205]);return;}
+ if(id==220){
+  if(mixPage==ReaVoMixKeys::Page::Faders){faderPage=(faderPage+1)%3;return;}
+  modeIndex=panPreToggle?6:4;panPreToggle=!panPreToggle;bank=0;alternate=false;return;
+ }
+ if(id==221){
+  if(mixPage==ReaVoMixKeys::Page::Root)mixPage=ReaVoMixKeys::Page::Mix;
+  else mixPage=ReaVoMixKeys::Page::Root;
+  return;
+ }
  if(id>=100&&id<107){modeIndex=id-100;bank=0;alternate=false;return;}
  if(id==110){bank=std::max(0,bank-1);return;}if(id==111){bank=std::min(bankCount()-1,bank+1);return;}
  if(id==113){inspectReference();return;}
