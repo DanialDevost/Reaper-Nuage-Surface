@@ -28,6 +28,7 @@
 #include "evo_inline_layout.h"
 #include "evo_channel_layout.h"
 #include "evo_selectors.h"
+#include "evo_master_bank.h"
 #include "theme_art.h"
 #include "evo_inline_art.h"
 
@@ -580,6 +581,7 @@ static GUID* (*apiFXGUID)(MediaTrack*,int)=nullptr;
 using GetThemeColor_t=int (*)(const char*,int);
 static GetThemeColor_t apiThemeColor{};
 static GetMasterTrack_t apiGetMasterTrack{};
+static int (*apiMasterVisibility)()=nullptr;
 static GetTrackNumSends_t apiSendCount{};
 static GetTrackSendInfo_Value_t apiSendValue{};
 static SetTrackSendInfo_Value_t apiSetSendValue{};
@@ -1469,7 +1471,7 @@ static void qLinkAction(int i){
  redrawNuageRacks();
 }
 static bool qLinkActive(MediaTrack* t){
- return g_qLink&&!g_qSus&&t&&!isControlRoomTrack(t)&&apiGetVal&&apiSetVal&&apiCountTracks&&apiGetTrack&&apiGetVal(t,"I_SELECTED")>.5;
+ return g_qLink&&!g_qSus&&t&&(!apiGetMasterTrack||t!=apiGetMasterTrack(nullptr))&&!isControlRoomTrack(t)&&apiGetVal&&apiSetVal&&apiCountTracks&&apiGetTrack&&apiGetVal(t,"I_SELECTED")>.5;
 }
 struct QTarget {MediaTrack* track;double before;};
 static std::vector<QTarget> qTargets(MediaTrack* t,const char* prop){
@@ -2609,7 +2611,7 @@ static double meterDepth(double db){
 }
 // Rebuild the controller's visible-strip list from REAPER's MCP options.
 // This includes regular-track mixer visibility and folder/receive grouping.
-// The REAPER master is never a surface strip, irrespective of MCP visibility.
+// The REAPER master follows native MCP visibility and left/right placement.
 static std::vector<MediaTrack*> g_mixerTracks;
 static int readMixerInt(const char* key,int fallback=0){
   int size=0;
@@ -2619,6 +2621,19 @@ static int readMixerInt(const char* key,int fallback=0){
     }
   }
   return fallback;
+}
+// mixrowflags is project-local, unlike mixeruiflag. Read the active project
+// rather than the user's saved defaults whenever REAPER exposes it.
+static int readMixerProjectInt(const char* key,int fallback=0){
+  if(apiProjectConfigOffset&&apiProjectConfigAddress){
+    int size=0;const int offset=apiProjectConfigOffset(key,&size);
+    if(offset>0&&size==sizeof(int)){
+      if(const void* ptr=apiProjectConfigAddress(nullptr,offset)){
+        int value=0;std::memcpy(&value,ptr,sizeof(value));return value;
+      }
+    }
+  }
+  return readMixerInt(key,fallback);
 }
 struct FolderCollapseCache {DWORD checked=0;bool collapsed=false;std::string guid;};
 static std::map<MediaTrack*,FolderCollapseCache> g_folderCollapse;
@@ -2885,8 +2900,10 @@ static bool refreshMixerTracks(bool force=false){
   std::stable_sort(candidates.begin(),candidates.end(),
     [](const Candidate& a,const Candidate& b){return a.category<b.category;});
   std::vector<MediaTrack*> ordered;
-  ordered.reserve(candidates.size());
+  ordered.reserve(candidates.size()+1);
   for(const auto& item:candidates)ordered.push_back(item.track);
+  EvoMasterBank::insert(ordered,apiGetMasterTrack?apiGetMasterTrack(nullptr):nullptr,
+    apiMasterVisibility?apiMasterVisibility():-1,readMixerProjectInt("mixrowflags"));
   const bool changed=g_mixerTracks!=ordered;
   g_mixerTracks.swap(ordered);
   return changed;
@@ -2945,6 +2962,10 @@ static std::string trackName(MediaTrack* t,int id){char name[256]{};
  return t?(isSurfaceMaster(t)?"MASTER":"Track "+std::to_string(id+1)):"";}
 static MediaTrack* focusedTrack(){
   if(apiGetSelectedTrack)for(int i=0;;++i){auto* t=apiGetSelectedTrack(nullptr,i);if(!t)break;if(!isControlRoomTrack(t))return t;}
+  if(apiGetMasterTrack&&apiGetVal){
+    auto* master=apiGetMasterTrack(nullptr);
+    if(master&&apiGetVal(master,"I_SELECTED")>.5)return master;
+  }
   return nullptr;
 }
 static std::string focusGuid(MediaTrack* tr){
@@ -2955,12 +2976,12 @@ static bool routeValid(MediaTrack* tr);
 // indices: banking, visibility and reordering must not change their identity.
 struct SelectionIdentity {
   MediaTrack* track=nullptr;std::string guid;
-  void set(MediaTrack* t){track=routeValid(t)&&!isSurfaceMaster(t)?t:nullptr;guid=track?focusGuid(track):std::string{};}
-  MediaTrack* get()const{return routeValid(track)&&!isSurfaceMaster(track)&&(guid.empty()||focusGuid(track)==guid)?track:nullptr;}
+  void set(MediaTrack* t){track=routeValid(t)?t:nullptr;guid=track?focusGuid(track):std::string{};}
+  MediaTrack* get()const{return routeValid(track)&&(guid.empty()||focusGuid(track)==guid)?track:nullptr;}
 };
 static SelectionIdentity g_selectionAnchor,g_primarySelection,g_pendingSelectionBank;
 static void requestSelectionBank(MediaTrack* tr){if(g_bankFollowsSelection)g_pendingSelectionBank.set(tr);}
-static bool trackIsSelected(MediaTrack* t){return routeValid(t)&&!isSurfaceMaster(t)&&!isControlRoomTrack(t)&&apiGetVal&&apiGetVal(t,"I_SELECTED")>.5;}
+static bool trackIsSelected(MediaTrack* t){return routeValid(t)&&!isControlRoomTrack(t)&&apiGetVal&&apiGetVal(t,"I_SELECTED")>.5;}
 static int mixerSelectionIndex(MediaTrack* t){
   if(!routeValid(t))return -1;
   const auto it=std::find(g_mixerTracks.begin(),g_mixerTracks.end(),t);
@@ -2969,11 +2990,11 @@ static int mixerSelectionIndex(MediaTrack* t){
 static MediaTrack* unitFocusTrack(int unit){
   if(!unitFocused(unit))return nullptr;
   auto& f=g_unitFocus[unit];
-  if(!routeValid(f.track)||isSurfaceMaster(f.track)||isControlRoomTrack(f.track)||(!f.guid.empty()&&focusGuid(f.track)!=f.guid))return nullptr;
+  if(!routeValid(f.track)||isControlRoomTrack(f.track)||(!f.guid.empty()&&focusGuid(f.track)!=f.guid))return nullptr;
   return f.track;
 }
 static void setUnitFocusTrack(int unit,MediaTrack* tr){
-  if(unit<0||unit>1||!routeValid(tr)||isSurfaceMaster(tr)||isControlRoomTrack(tr))return;
+  if(unit<0||unit>1||!routeValid(tr)||isControlRoomTrack(tr))return;
   auto& f=g_unitFocus[unit];f.track=tr;f.guid=focusGuid(tr);
 }
 // One shared Channel Settings session follows the selected track's actual
@@ -11239,7 +11260,7 @@ class ILP2Surface final:public IReaperControlSurface{
     MediaTrack* track=trackAt(target);
     if(!routeValid(track)||!apiGetVal)return;
     if(evoButtons.blue()){
-      if(isSurfaceMaster(track)||isControlRoomTrack(track))return;
+      if(isControlRoomTrack(track))return;
       resetSelectDoublePress();finishEQDrag();closeRouteMenu();
       auto& f=g_unitFocus[unit];
       if(f.active&&unitFocusTrack(unit)==track){f=UnitFocus{};if(g_focusOwner==unit)g_focusOwner=unitFocused(1-unit)?1-unit:-1;}
@@ -11624,6 +11645,14 @@ public:
         applyAltTouchUnity(u,strip);
     if(g_routeMenu.open&&!routeMenuValid())closeRouteMenu();
     if(refreshMixerTracks()){
+      for(int u=0;u<2;++u){
+        auto* t=unitFocusTrack(u);
+        if(isSurfaceMaster(t)&&mixerSelectionIndex(t)<0){
+          g_unitFocus[u]=UnitFocus{};
+          if(g_focusOwner==u)g_focusOwner=unitFocused(1-u)?1-u:-1;
+          g_channelSettings=false;
+        }
+      }
       g_bank=std::clamp(g_bank,0,std::max(0,surfaceTrackCount()-1));
       resetSelectDoublePress();
       midiActivity=true;
@@ -11751,6 +11780,7 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
   apiThemeColor=(GetThemeColor_t)load("GetThemeColor");
   ThemeArt::activeTheme=(decltype(ThemeArt::activeTheme))load("GetLastColorThemeFile");
   apiGetMasterTrack=(GetMasterTrack_t)load("GetMasterTrack");
+  apiMasterVisibility=(decltype(apiMasterVisibility))load("GetMasterTrackVisibility");
   apiSendCount=(GetTrackNumSends_t)load("GetTrackNumSends");
   apiSendValue=(GetTrackSendInfo_Value_t)load("GetTrackSendInfo_Value");
   apiSetSendValue=(SetTrackSendInfo_Value_t)load("SetTrackSendInfo_Value");
