@@ -3,7 +3,7 @@ name: Build ReaVo Wide Pad (Windows x64)
 on:
   workflow_dispatch:
   push:
-    branches: [main, master, plugin-edit-knobsets, standalone-channel-eq, direct2d-display-engine, control-room-dock-panel, desktop-mixer, reaevo-ilp2-preview, reavo-v0.9, reavo-v0.10, reavo-v0.11, reavo-v0.13, reavo-v0.14, reavo-v0.15]
+    branches: [main, master, plugin-edit-knobsets, standalone-channel-eq, direct2d-display-engine, control-room-dock-panel, desktop-mixer, reaevo-ilp2-preview, reavo-v0.9, reavo-v0.10, reavo-v0.11, reavo-v0.13, reavo-v0.14, reavo-v0.15, reavo-v0.17]
     paths:
       - 'src/**'
       - 'maps/**'
@@ -74,12 +74,12 @@ jobs:
           Copy-Item 'maps/Channel Strip.xml' 'distribution/ReaNuage/Maps/'
           New-Item -ItemType Directory -Force 'distribution/Scripts/ReaNuage' | Out-Null
           Copy-Item 'scripts/*.lua' 'distribution/Scripts/ReaNuage/'
-          Compress-Archive -Path 'distribution/*' -DestinationPath 'ReaVo-v0.15-Windows-x64.zip' -Force
+          Compress-Archive -Path 'distribution/*' -DestinationPath 'ReaVo-v0.17-Windows-x64.zip' -Force
 
       - name: Upload compiled DLL
         uses: actions/upload-artifact@v4
         with:
-          name: ReaVo-v0.15-Windows-x64
-          path: ReaVo-v0.15-Windows-x64.zip
+          name: ReaVo-v0.17-Windows-x64
+          path: ReaVo-v0.17-Windows-x64.zip
           if-no-files-found: error
           retention-days: 30
