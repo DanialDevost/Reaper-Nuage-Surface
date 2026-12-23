@@ -86,3 +86,13 @@ Inline:
   remain unavailable for unmapped native plugins; no invented curves.
 - Keep native-height colored encoder cells and existing v0.9 MIDI mapping.
 - Added portable geometry tests for aspect ratio, bounds and section order.
+
+## v0.11 Master in the surface bank
+- Respect GetMasterTrackVisibility (MCP hidden bit) and the active project's
+  mixrowflags right-side bit, independently of TCP visibility.
+- Include the Master once, before or after the native visible MCP channels.
+  A master-only project is supported; hidden Master uses no strip.
+- Enable Master selection and channel focus, preserving native routing guards.
+  Master is not a source for Q-Link propagation to ordinary tracks.
+- No Master channel-width, bus-format or routing edits.
+- Hardware and actual REAPER project-tab placement still require live tests.
