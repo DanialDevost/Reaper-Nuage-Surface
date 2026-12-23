@@ -25,3 +25,13 @@ Place the following locally beside the extension in `ReaNuage_Assets`:
 `MonControl_bkgndB.bmp`, `MonPanelBack.bmp`, `Monitor Knob.bmp`,
 `Monitor Dim On.bmp`, `Monitor Mute Off.bmp`, `Monitor Mute On.bmp`,
 and the supplied `BUTTON_CS_*.bmp` images. Missing images have drawn fallbacks.
+
+## v0.18.1 detection correction
+
+The standalone monitor window opens in its EVO layout even if detection fails.
+The title identifies this build. A Validate tracks button and the action
+`ReaVo: Validate EVO Control Room` report missing hierarchy markers and resolved
+roles. Discovery reconstructs the actual folder tree using I_FOLDERDEPTH,
+supports the template inside an enclosing folder, accepts Outputs nested in
+Control Room or as its sibling, and no longer rejects the entire room because
+the speaker section is incomplete. Duplicate room roots fail closed.

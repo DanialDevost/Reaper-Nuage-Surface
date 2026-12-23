@@ -3,7 +3,7 @@
 // created or cloned here. Included after MasterMFD so its talkback gate is shared.
 namespace CRPanel {
 static HWND window=nullptr,embeddedParent=nullptr,compact=nullptr;
-static bool compactDocked=false;static int evoDest=0;
+static bool compactDocked=false,forceEvoPanel=false;static int evoDest=0;
 static bool closing=false,docked=false,meters=false,loudness=false,shortTerm=false,meterControls=true,holdingTalk=false;
 static int expanded=0,scroll=0,contentHeight=0,dragDest=-1,dragY=0;
 static double dragNorm=0.;
@@ -44,7 +44,7 @@ static COLORREF accent(){return themeColor("col_env7",rgb(47,119,191));}
 static const char* destName(int d){static const char* n[]={"Main","Phones","Studio 1","Studio 2","Studio 3","Studio 4"};return d>=0&&d<6?n[d]:"";}
 static void notice(const char* text){status=text;statusUntil=GetTickCount64()+3000;}
 static void changed(bool ok){if(!ok)notice("Check Control Room configuration");else status.clear();redrawNuageRacks();if(window)InvalidateRect(window,nullptr,FALSE);}
-static bool ready(){return CRSources::ready()&&CRLevels::ready();}
+static bool ready(){return (!forceEvoPanel||CRNative::evo())&&CRSources::ready()&&CRLevels::ready();}
 static bool visible(){return window&&IsWindow(window)&&IsWindowVisible(window)&&!IsIconic(window)&&(!embeddedParent||!IsIconic(embeddedParent));}
 static void save(){
  if(!window)return;
@@ -287,7 +287,7 @@ static void drawEvo(HDC dc,int w,int h){
  auto T=[&](int x,int y,int ww,const std::string& t){label(dc,t,X(x),Y(y),X(x+ww)-X(x),std::max(15,(int)(30*scale)),std::max(11,(int)(19*scale)),rgb(130,174,183),true,true);};
  rect(dc,0,header,w,std::max(1,h-header),rgb(35,42,52));
  art(dc,"MonControl_bkgndB.bmp",X(0),Y(0),X(1047)-X(0),Y(536)-Y(0));
- const bool good=ready();if(!CRLevels::track(evoDest))evoDest=0;
+ const bool good=CRNative::evo()&&ready();if(!good||!CRLevels::track(evoDest))evoDest=0;
  T(11,12,216,"Monitor Control");
  T(234,12,802,evoDest==0?"Monitor Source":"Studio 01 Source");
  B(29,48,80,30,"Mute",Mute+evoDest,good&&CRLevels::muted(evoDest),good,"RED");
@@ -308,11 +308,14 @@ static void drawEvo(HDC dc,int w,int h){
  }
  B(690,55,116,35,evoDest==0?"Control Room":"Studio 01",EvoTarget,evoDest!=0,good&&CRLevels::track(2),"GREEN");
  B(820,55,180,35,"Set reference level",SetReference,false,good,"GREEN");
- T(256,478,720,status.empty()?CRSources::evoSelectedName(evoDest):status);
+ if(!good){
+  T(256,472,720,"EVO template not recognized — validate tracks");
+ }else T(256,472,720,status.empty()?CRSources::evoSelectedName(evoDest):status);
+ B(875,506,145,24,"Validate tracks",OpenSetup,false,true,"GREEN");
 }
 static void draw(HDC dc,int w,int h){
  paintProject=wheelProject();rect(dc,0,0,w,h,base());hits.clear();const int x=6,ww=std::max(1,w-12);const bool good=ready();
- if(CRNative::evo()&&!meters&&!embeddedParent){
+ if(forceEvoPanel&&!meters&&!embeddedParent){
   drawEvo(dc,w,h);contentHeight=h;scroll=0;
   rect(dc,0,0,w,header,shade(base(),-16));
   button(dc,x,4,ww/2-2,26,"Monitor Control",ViewCR,true);
@@ -326,7 +329,7 @@ static void draw(HDC dc,int w,int h){
   if(!good){label(dc,"Native Control Room not ready",x,y,ww,24,12,fg(),true);y+=26;button(dc,x,y,ww,25,"Validate tracks",OpenSetup);y+=29;}
   controls(dc,x,y,ww,good);
  }
- if((!meters||meterControls)&&!CRNative::evo()){
+ if((!meters||meterControls)&&!forceEvoPanel&&!CRNative::evo()){
  destination(dc,x,y,ww,1,good);destination(dc,x,y,ww,0,good);
  title(dc,x,y,ww,good?"Monitor: "+CRMonitors::selectedName():"Monitor: --");y+=24;
  std::vector<bool> monOn,monEnabled;for(int i=0;i<4;++i){monOn.push_back(good&&CRMonitors::on(i));monEnabled.push_back(good&&CRMonitors::available(i));}
@@ -435,20 +438,20 @@ static void openWindow(HWND parent=nullptr){
  auto path=windowSettingsPath();auto get=[&](const char* k,int fallback){return (int)GetPrivateProfileIntA("ControlRoomPanel",k,fallback,path.c_str());};
  meters=get("Meter",0)!=0;loudness=get("Loudness",0)!=0;shortTerm=get("ShortTerm",0)!=0;meterControls=get("MeterControls",1)!=0;expanded=std::clamp(get("Expanded",-1),-1,10);scroll=0;resetPeaks();resetLufs();meterProject=nullptr;meterGuid.clear();status.clear();
  int w=std::clamp(get("Width",330),235,1600),h=std::clamp(get("Height",840),240,1800),x=get("Left",100),y=get("Top",100);
- if(!parent&&CRNative::evo()){w=1065;h=615;meters=false;}
+ if(!parent){forceEvoPanel=true;w=1065;h=615;meters=false;CRNative::discover(true);}else forceEvoPanel=false;
  RECT r{(LONG)x,(LONG)y,(LONG)(x+w),(LONG)(y+h)};if(!MonitorFromRect(&r,MONITOR_DEFAULTTONULL)){x=CW_USEDEFAULT;y=CW_USEDEFAULT;}
  embeddedParent=parent;
- window=CreateWindowExA(parent?0:WS_EX_TOOLWINDOW,wc.lpszClassName,"ReaNuage Control Room / Main Meter",
+ window=CreateWindowExA(parent?0:WS_EX_TOOLWINDOW,wc.lpszClassName,parent?"ReaNuage Control Room / Main Meter":"ReaVo v0.18.1 — EVO Monitor Control",
    parent?(WS_CHILD|WS_VSCROLL):(WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_THICKFRAME|WS_VSCROLL),
    parent?0:x,parent?0:y,parent?280:w,parent?400:h,parent?parent:g_host->hwnd_main,nullptr,g_dll,nullptr);
  if(!window){embeddedParent=nullptr;return;}
- if(!parent&&!CRNative::evo()&&dockRemove){if(dockAddEx){dockAddEx(window,"ReaNuage Control Room",ident,true);docked=true;}else if(dockAdd){dockAdd(window,"ReaNuage Control Room",-1,true);docked=true;}}
+ if(!parent&&!forceEvoPanel&&dockRemove){if(dockAddEx){dockAddEx(window,"ReaNuage Control Room",ident,true);docked=true;}else if(dockAdd){dockAdd(window,"ReaNuage Control Room",-1,true);docked=true;}}
  ShowWindow(window,SW_SHOW);SetTimer(window,1,16,nullptr);InvalidateRect(window,nullptr,FALSE);
 }
 // The desktop console and dockable panel share one native instance and one
 // metering/talkback lease. Moving into the console saves the floating layout.
 static void attach(HWND parent,int x,int y,int w,int h){
- if(!parent||w<=0||h<=0||CRNative::evo())return;
+ if(!parent||w<=0||h<=0||CRNative::evo()||(window&&forceEvoPanel))return;
  if(window&&embeddedParent!=parent)close();
  if(!window)openWindow(parent);
  if(!window||embeddedParent!=parent)return;
@@ -458,7 +461,7 @@ static void attach(HWND parent,int x,int y,int w,int h){
 }
 static void detach(HWND parent){if(window&&embeddedParent==parent)close();}
 static void show(){
- if(window&&embeddedParent){SetForegroundWindow(embeddedParent);return;}
+ if(window&&embeddedParent)close();
  if(window){close();return;}openWindow();
 }
 static ReaProject* compactProject=nullptr;
@@ -472,14 +475,14 @@ static void closeCompact(){
 }
 static LRESULT CALLBACK compactProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
  RECT r{};GetClientRect(hwnd,&r);int w=r.right,h=r.bottom;
- auto valid=[](){return ready()&&CRLevels::track(0)&&wheelProject()==compactProject&&focusGuid(CRLevels::track(0))==compactGuid;};
+ auto valid=[](){return CRNative::evo()&&ready()&&CRLevels::track(0)&&wheelProject()==compactProject&&focusGuid(CRLevels::track(0))==compactGuid;};
  switch(msg){
  case WM_ERASEBKGND:return 1;
  case WM_TIMER:if(IsWindowVisible(hwnd))InvalidateRect(hwnd,nullptr,FALSE);return 0;
  case WM_PAINT:{
   PAINTSTRUCT ps{};auto dc=BeginPaint(hwnd,&ps);
   rect(dc,0,0,w,h,rgb(26,32,39));art(dc,"MonPanelBack.bmp",0,0,w,h);
-  bool good=ready()&&CRLevels::track(0);
+  bool good=CRNative::evo()&&ready()&&CRLevels::track(0);
   if(!compactDrag){compactProject=wheelProject();compactGuid=good?focusGuid(CRLevels::track(0)):"";}
   const int kw=w/2,kh=std::max(16,h-22);
   if(!art(dc,"Monitor Knob.bmp",3,2,std::min(kw-6,kh),kh))paintStripKnob(dc,kw/2,kh/2,std::max(5,std::min(kw,kh)/2-3),good?CRLevels::norm(0):0.,rgb(26,32,39),rgb(80,160,160));
@@ -517,16 +520,17 @@ static void showCompact(){
  if(dockAddEx&&dockRemove){dockAddEx(compact,"ReaVo Monitor Level","ReaVo_MonitorLevel",true);compactDocked=true;}
  ShowWindow(compact,SW_SHOW);SetTimer(compact,1,50,nullptr);
 }
-static int panelCommands[2]{};static gaccel_register_t panelAccel[2]{};static bool panelActionRegistered[2]{},panelHook=false;
+static int panelCommands[3]{};static gaccel_register_t panelAccel[3]{};static bool panelActionRegistered[3]{},panelHook=false;
 static bool panelCommandHook(int cmd,int){
- if(panelCommands[0]&&cmd==panelCommands[0]){if(!window)openWindow();if(window)SetForegroundWindow(window);return true;}
- if(panelCommands[1]&&cmd==panelCommands[1]){showCompact();return true;}return false;
+ if(panelCommands[0]&&cmd==panelCommands[0]){if(window&&embeddedParent)close();if(!window)openWindow();if(window)SetForegroundWindow(window);return true;}
+ if(panelCommands[1]&&cmd==panelCommands[1]){showCompact();return true;}
+ if(panelCommands[2]&&cmd==panelCommands[2]){CRNative::showStatus();return true;}return false;
 }
 static void registerActions(){
  if(!g_host||panelHook)return;
- const char* ids[]={"REAVO_SHOW_MONITOR","REAVO_SHOW_MONITOR_LEVEL"};
- const char* descriptions[]={"ReaVo: Show monitor control panel","ReaVo: Show compact monitor level"};
- for(int i=0;i<2;++i){panelCommands[i]=g_host->Register("command_id",(void*)ids[i]);if(panelCommands[i]){
+ const char* ids[]={"REAVO_SHOW_MONITOR","REAVO_SHOW_MONITOR_LEVEL","REAVO_VALIDATE_EVO_CONTROL_ROOM"};
+ const char* descriptions[]={"ReaVo: Show monitor control panel","ReaVo: Show compact monitor level","ReaVo: Validate EVO Control Room"};
+ for(int i=0;i<3;++i){panelCommands[i]=g_host->Register("command_id",(void*)ids[i]);if(panelCommands[i]){
   panelAccel[i].accel.cmd=(WORD)panelCommands[i];panelAccel[i].desc=descriptions[i];
   panelActionRegistered[i]=g_host->Register("gaccel",&panelAccel[i])!=0;}}
  panelHook=g_host->Register("hookcommand",(void*)panelCommandHook)!=0;
@@ -534,7 +538,7 @@ static void registerActions(){
 static void unregisterActions(){
  closeCompact();evoArt.clear();if(!g_host)return;
  if(panelHook)g_host->Register("-hookcommand",(void*)panelCommandHook);
- for(int i=0;i<2;++i){if(panelActionRegistered[i])g_host->Register("-gaccel",&panelAccel[i]);panelActionRegistered[i]=false;panelCommands[i]=0;}
+ for(int i=0;i<3;++i){if(panelActionRegistered[i])g_host->Register("-gaccel",&panelAccel[i]);panelActionRegistered[i]=false;panelCommands[i]=0;}
  panelHook=false;UnregisterClassA("ReaVoCompactMonitor",g_dll);
 }
 static bool open(){return window!=nullptr;}

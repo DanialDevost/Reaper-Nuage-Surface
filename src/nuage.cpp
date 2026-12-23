@@ -850,6 +850,7 @@ static const char* wheelEditName(WheelMode m){
 static ReaProject* wheelProject(){return apiWheelProject?apiWheelProject(-1,nullptr,0):nullptr;}
 // Phase 1: native Control Room discovery only. Never change signal routing,
 // levels, mutes, FX, envelopes or native track visibility during discovery.
+#include "evo_cr_layout.h"
 namespace CRNative {
 static constexpr const char* roleKey="P_EXT:ReaNuage_CR_Role";
 struct RoleSpec{const char* name;const char* role;const char* parent;};
@@ -900,27 +901,36 @@ static bool root(MediaTrack* t){
  const auto tag=readRole(t);
  return tag=="ROOT"||(_stricmp(name(t).c_str(),"Control Room")==0);
 }
-// The EVO template has a separate top-level Outputs folder. Resolve only
-// a uniquely named direct child, never rely on absolute track indices.
-static MediaTrack* child(MediaTrack* parent,const std::string& label){
- if(!apiCountTracks||!apiGetTrack||!apiGetParentTrack)return nullptr;
- MediaTrack* found=nullptr;auto* project=wheelProject();
- for(int i=0,n=apiCountTracks(project);i<n;++i){auto* t=apiGetTrack(project,i);
-  if(t&&apiGetParentTrack(t)==parent&&!_stricmp(name(t).c_str(),label.c_str())){
-   if(found)return nullptr;found=t;
-  }
- }return found;
-}
-static bool evoOutputs(MediaTrack* t){
- return t&&apiGetParentTrack&&!apiGetParentTrack(t)&&!_stricmp(name(t).c_str(),"Outputs")&&
-  child(t,"Speaker Sets")&&root(child(nullptr,"Control Room"));
+// Snapshot the actual track hierarchy once per project-state change.
+static EvoCRLayout::Layout evoLayout;
+static ReaProject* evoProject=nullptr;
+static int evoChange=-1,evoTrackCount=-1;
+static std::vector<MediaTrack*> evoTracks;
+static std::map<MediaTrack*,int> evoIndices;
+static void scanEvo(bool force=false){
+ auto* p=wheelProject();
+ if(!apiCountTracks||!apiGetTrack||!apiGetVal){evoLayout={};evoTracks.clear();evoIndices.clear();return;}
+ int count=apiCountTracks(p),change=apiProjectChangeCount?apiProjectChangeCount(p):-1;
+ if(!force&&p==evoProject&&count==evoTrackCount&&change>=0&&change==evoChange)return;
+ evoProject=p;evoTrackCount=count;evoChange=change;evoTracks.clear();evoIndices.clear();
+ std::vector<EvoCRLayout::Track> data;
+ for(int i=0;i<count;++i){
+  auto* t=apiGetTrack(p,i);evoTracks.push_back(t);if(t)evoIndices[t]=i;
+  char raw[512]{};std::string label;
+  if(t&&apiTrackString&&apiTrackString(t,"P_NAME",raw,false))label=raw;
+  if(label.empty())label=name(t);
+  data.push_back({label,t?(int)apiGetVal(t,"I_FOLDERDEPTH"):0});
+ }
+ evoLayout=EvoCRLayout::discover(data);
 }
 static bool protectedTrack(MediaTrack* t){
  if(!t)return false;
  // Protect recognized roots, their descendants and orphaned tagged tracks.
  // An orphan is reported rather than silently exposed to mixing operations.
+ scanEvo();auto index=evoIndices.find(t);
+ if(index!=evoIndices.end()&&evoLayout.excluded[index->second])return true;
  if(!readRole(t).empty())return true;
- for(auto* p=t;p;p=apiGetParentTrack?apiGetParentTrack(p):nullptr)if(root(p)||evoOutputs(p))return true;
+ for(auto* p=t;p;p=apiGetParentTrack?apiGetParentTrack(p):nullptr)if(root(p))return true;
  return false;
 }
 static std::vector<MediaTrack*> mixTracks(ReaProject* p=nullptr){
@@ -940,38 +950,22 @@ static const char* extRoles[]={"EXT_PC","EXT_AUX","EXT_3","EXT_4","EXT_5","EXT_6
 static bool externalRole(const std::string& role){for(auto* x:extRoles)if(role==x)return true;return false;}
 static void discover(bool force=false){
  auto* p=wheelProject();if(scanning)return;
- if(!p||!apiCountTracks||!apiGetTrack||!apiTrackString||!apiGetParentTrack){nativePresent=nativeValid=evoTemplate=false;resolved.clear();lastProject=nullptr;return;}
+ if(!apiCountTracks||!apiGetTrack||!apiGetVal){nativePresent=nativeValid=evoTemplate=false;resolved.clear();lastProject=nullptr;return;}
  const int change=apiProjectChangeCount?apiProjectChangeCount(p):-1;
  if(!force&&p==lastProject&&change>=0&&change==lastChange)return;
  scanning=true;lastProject=p;nativePresent=nativeValid=evoTemplate=false;resolved.clear();
  std::vector<MediaTrack*> roots,all;
  for(int i=0,n=apiCountTracks(p);i<n;++i){auto* t=apiGetTrack(p,i);if(t){all.push_back(t);if(root(t))roots.push_back(t);}}
- // EVO template: no role-tag writes or changes to the user's routing.
- if(roots.size()==1){
-  auto* r=roots[0];auto* sources=child(r,"Sources");auto* dests=child(r,"Destinations");
-  auto* aux= sources?child(sources,"Auxes"):nullptr;
-  auto* main=dests?child(dests,"Control Room"):nullptr;
-  auto* outputs=child(nullptr,"Outputs");auto* sets=outputs?child(outputs,"Speaker Sets"):nullptr;
-  if(aux&&main&&sets){
-   evoTemplate=nativePresent=true;
-   auto put=[&](const std::string& role,MediaTrack* t){if(t)resolved[role]=t;};
-   put("ROOT",r);put("SOURCES",sources);put("DESTINATIONS",dests);
-   put("MAIN",main);put("OUTPUTS",outputs);put("MONITORS",sets);
-   put("TALKBACK",child(r,"Talkback"));put("STUDIO_1",child(outputs,"Studio 01"));
-   auto* mix=child(sources,"Mix Sources");auto* ext=child(sources,"Ext Sources");
-   put("MIX_SOURCES",mix);put("EXT_SOURCES",ext);put("AUXES",aux);
-   if(mix){put("EVO_SOURCE_0",child(mix,"Main Mix"));
-    for(int i=1;i<=8;++i)put("EVO_SOURCE_"+std::to_string(i),child(mix,"Sub "+std::to_string(i)));}
-   for(int i=1;i<=12;++i)put("EVO_SOURCE_"+std::to_string(8+i),child(aux,"Aux "+std::to_string(i)));
-   put("EVO_SOURCE_21",ext);
-   if(ext){put("EVO_SOURCE_22",child(ext,"Ext PC"));put("EVO_SOURCE_23",child(ext,"Aux"));}
-   const char* roles[]={"MONITOR_A","MONITOR_B","MONITOR_C","MONITOR_D"};
-   const char* names[]={"Main","Alt 1","Alt 2","Alt 3"};
-   for(int i=0;i<4;++i)put(roles[i],child(sets,names[i]));
-   nativeValid=true;report="EVO Control Room recognized. Existing routing preserved.";
-   lastChange=change;scanning=false;return;
-  }
+ // Prefer the structural EVO signature, even when the output section is
+ // incomplete. Never fall back to legacy role tagging for an EVO project.
+ scanEvo(force);
+ if(evoLayout.recognized){
+  evoTemplate=nativePresent=true;nativeValid=evoLayout.valid;
+  for(const auto& x:evoLayout.roles)if(x.second>=0&&x.second<(int)evoTracks.size())resolved[x.first]=evoTracks[x.second];
+  report=evoLayout.diagnostic;
+  lastChange=change;scanning=false;return;
  }
+ if(!apiTrackString||!apiGetParentTrack){report="Legacy Control Room discovery APIs unavailable.";lastChange=change;scanning=false;return;}
  std::map<MediaTrack*,std::string> proposed;
  std::map<std::string,int> counts;
  std::map<std::string,int> reserved;
@@ -1031,9 +1025,23 @@ static void discover(bool force=false){
 }
 static bool present(){discover();return nativePresent;}
 static bool valid(){discover();return nativeValid;}
-static bool evo(){discover();return evoTemplate&&nativeValid;}
-static MediaTrack* roleTrack(const std::string& role){auto it=resolved.find(role);return nativeValid&&it!=resolved.end()&&apiValidatePtr2&&apiValidatePtr2(lastProject,it->second,"MediaTrack*")?it->second:nullptr;}
-static void showStatus(){discover(true);MessageBoxA(g_host?g_host->hwnd_main:nullptr,report.c_str(),"ReaNuage Native Control Room",MB_OK|MB_ICONINFORMATION);}
+static bool evo(){discover();return evoTemplate;}
+static MediaTrack* roleTrack(const std::string& role){discover();auto it=resolved.find(role);return nativeValid&&it!=resolved.end()&&apiValidatePtr2&&apiValidatePtr2(lastProject,it->second,"MediaTrack*")?it->second:nullptr;}
+static void showStatus(){
+ discover(true);scanEvo(true);
+ std::string info="ReaVo v0.18.1\n"+evoLayout.diagnostic;
+ if(!evoLayout.recognized){
+  info+="\n\nDetected project hierarchy markers:";
+  for(int i=0;i<(int)evoTracks.size();++i){
+   auto* t=evoTracks[i];if(!t)continue;auto label=name(t);auto key=EvoCRLayout::normalized(label);
+   if(key=="controlroom"||key=="sources"||key=="destinations"||key=="outputs"||key=="speakersets"||key=="auxes"||key=="mixsources"||key=="extsources"){
+    info+="\n"+std::to_string(i+1)+": "+label+" (folder delta "+std::to_string((int)apiGetVal(t,"I_FOLDERDEPTH"))+")";
+   }
+  }
+ }
+ if(g_host){auto console=(void(*)(const char*))g_host->GetFunc("ShowConsoleMsg");if(console)console((info+"\n").c_str());}
+ MessageBoxA(g_host?g_host->hwnd_main:nullptr,info.c_str(),"ReaVo EVO Control Room validation",MB_OK|MB_ICONINFORMATION);
+}
 }
 static bool isControlRoomTrack(MediaTrack* t){return CRNative::protectedTrack(t);}
 static bool g_surfaceSelectionBusy=false;
