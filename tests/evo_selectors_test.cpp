@@ -1,4 +1,5 @@
 #include "../src/evo_selectors.h"
+#include "../src/evo_master_bank.h"
 #include <cstdlib>
 #include <iostream>
 using namespace EvoSelectors;
@@ -27,5 +28,20 @@ int main(){
     require(!b.update(0,0,false)&&b.blue());
     require(!b.update(1,0,false)&&!b.blue());
     require(!b.update(2,0,true));
-    std::cout<<"PASS: selector mapping, note filtering, wrapping pages and two-unit button edges\n";
+    int master=0, a=1, bTrack=2;
+    std::vector<int*> left{&a,&bTrack};
+    EvoMasterBank::insert(left,&master,0,0);
+    require(left==std::vector<int*>({&master,&a,&bTrack}));
+    std::vector<int*> right{&a,&bTrack};
+    EvoMasterBank::insert(right,&master,1,4);
+    require(right==std::vector<int*>({&a,&bTrack,&master}));
+    std::vector<int*> hidden{&a,&bTrack};
+    EvoMasterBank::insert(hidden,&master,3,4);
+    require(hidden==std::vector<int*>({&a,&bTrack}));
+    std::vector<int*> empty;
+    EvoMasterBank::insert(empty,&master,0,4);
+    require(empty==std::vector<int*>({&master}));
+    require(!EvoMasterBank::visible(-1,256)&&EvoMasterBank::visible(-1,4));
+    require(EvoMasterBank::visible(0,256)&&!EvoMasterBank::visible(2,0));
+    std::cout<<"PASS: selector mapping, note filtering, wrapping pages and two-unit button edges, master visibility and placement\n";
 }
