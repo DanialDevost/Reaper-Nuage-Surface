@@ -7,7 +7,18 @@ namespace ReaVoPad {
 using namespace ReaVoWideLayout;
 using MasterMFD::Binding;
 static HWND window=nullptr,canvas=nullptr;
-static int modeIndex=0,bank=0;
+static int modeIndex=0,bank=0,trackBank=0;
+static constexpr int totalH=325;
+static int (*padCount)(ReaProject*)=nullptr;
+static MediaTrack* (*padTrack)(ReaProject*,int)=nullptr;
+static MediaTrack* (*padMaster)(ReaProject*)=nullptr;
+static void (*padSelect)(MediaTrack*,bool)=nullptr;
+static void (*padOnly)(MediaTrack*)=nullptr;
+static int (*padColor)(MediaTrack*)=nullptr;
+static Box selector(int i){return {4+i*64,245,61,72};}
+static int trackTotal(){return padCount?padCount(nullptr):0;}
+static void clampBank(){trackBank=std::clamp(trackBank,0,std::max(0,(trackTotal()-1)/12));}
+static MediaTrack* bankTrack(int i){int n=trackBank*12+i;return padTrack&&n<trackTotal()?padTrack(nullptr,n):nullptr;}
 static bool alternate=false;
 static bool gpuFailed=false;
 static bool retryPending=false;static ULONGLONG retryAt=0;
@@ -171,12 +182,14 @@ static void draw(HDC dc){
   darkField(dc,{path.x+57,path.y+7,81,26},number(ampDB(surfaceVolume(tr)))+" dB",13);
  }
  if(!art(dc,"MFX4/XYN - METERS.bmp",meter))fillBox(dc,meter,surface);
- if(ready){const int count=std::clamp(channelCount(tr),1,16),bw=std::max(2,113/count);
-  for(int i=0;i<count;++i){int x=meter.x+23+i*bw;double a=apiGetTrackUIPeak?apiGetTrackUIPeak(tr,i):0;
+ auto* master=padMaster?padMaster(nullptr):nullptr;
+ if(master){const int count=std::clamp(channelCount(master),1,16),bw=std::max(2,113/count);
+  for(int i=0;i<count;++i){int x=meter.x+23+i*bw;double a=apiGetTrackUIPeak?apiGetTrackUIPeak(master,i):0;
    peakBar(dc,x,meter.y+31,std::max(1,bw-3),118,a);
    txt(dc,{x-1,meter.y+149,bw,16},count==2?(i?"R":"L"):std::to_string(i+1),10,ink);
   }
  }
+ txt(dc,{meter.x,meter.y+2,meter.w,20},"MASTER",12,ink);
  fillBox(dc,info,surface);
  const Box tc{info.x+8,info.y+5,info.w-16,29};
  if(!art(dc,"MFX4/Timecode background.bmp",tc))fillBox(dc,tc,RGB(12,18,18));
@@ -202,24 +215,29 @@ static void draw(HDC dc){
   else fillBox(dc,key(i),has?RGB(245,245,245):surface);
  }
 }
+static void drawAll(HDC dc){draw(dc);fillBox(dc,{0,H,W,totalH-H},RGB(32,39,46));clampBank();
+ for(int i=0;i<12;++i){auto b=selector(i);auto* t=bankTrack(i);bool sel=t&&apiGetVal&&apiGetVal(t,"I_SELECTED")>.5;int c=t&&padColor?padColor(t):0;COLORREF col=c?COLORREF(c&0xffffff):RGB(74,83,94);fillBox(dc,b,sel?RGB(255,255,255):edge);fillBox(dc,{b.x+3,b.y+3,b.w-6,b.h-6},t?col:RGB(45,49,54));if(t){COLORREF fg=(GetRValue(col)*299+GetGValue(col)*587+GetBValue(col)*114>150000)?RGB(15,15,15):RGB(255,255,255);txt(dc,{b.x,b.y+4,b.w,32},std::to_string(trackBank*12+i+1),22,fg,true,true);txt(dc,{b.x+2,b.y+38,b.w-4,24},trackName(t,trackBank*12+i),10,fg);}}
+ for(int i=12;i<15;++i)keyFace(dc,selector(i),i==12?"ALL":i==13?"UP":"DOWN",false,i==12?trackTotal()>0:i==13?trackBank>0:(trackBank+1)*12<trackTotal());
+}
 static void paint(HWND hwnd){
  PAINTSTRUCT ps{};HDC dc=BeginPaint(hwnd,&ps);RECT r{};GetClientRect(hwnd,&r);int w=r.right,h=r.bottom;
  if(w>0&&h>0){model();bool presented=false;
   if(gpuRequested()&&!gpuFailed&&!g_gpu[2].prepare(hwnd,w,h)){gpuFailed=true;g_gpuActive[2]=false;}
   if(gpuRequested()&&!gpuFailed){
-   g_gpuActive[2]=true;g_gpu[2].clearCurves();g_gpu[2].setSceneScale(float(w)/W,float(h)/H);
-   {GPUPaintScope scope(2,true);draw(nullptr);}
+   g_gpuActive[2]=true;g_gpu[2].clearCurves();g_gpu[2].setSceneScale(float(w)/W,float(h)/totalH);
+   {GPUPaintScope scope(2,true);drawAll(nullptr);}
    presented=g_gpu[2].setRamp(meterRamp(),g_rackTintRevision,meterDimRamp())&&g_gpu[2].present([](NuageGPU::Renderer&){});
    if(!presented){g_gpu[2].reset();g_gpuActive[2]=false;gpuFailed=true;}
   }
   if(!presented){g_gpuActive[2]=false;HDC mem=CreateCompatibleDC(dc);HBITMAP bitmap=CreateCompatibleBitmap(dc,w,h);
-   if(mem&&bitmap){auto old=SelectObject(mem,bitmap);SetMapMode(mem,MM_ANISOTROPIC);SetWindowExtEx(mem,W,H,nullptr);SetViewportExtEx(mem,w,h,nullptr);draw(mem);SetMapMode(mem,MM_TEXT);BitBlt(dc,0,0,w,h,mem,0,0,SRCCOPY);SelectObject(mem,old); }
+   if(mem&&bitmap){auto old=SelectObject(mem,bitmap);SetMapMode(mem,MM_ANISOTROPIC);SetWindowExtEx(mem,W,totalH,nullptr);SetViewportExtEx(mem,w,h,nullptr);drawAll(mem);SetMapMode(mem,MM_TEXT);BitBlt(dc,0,0,w,h,mem,0,0,SRCCOPY);SelectObject(mem,old); }
    if(bitmap)DeleteObject(bitmap);if(mem)DeleteDC(mem);
   }
  }
  EndPaint(hwnd,&ps);
 }
 static int hit(int x,int y){
+ for(int i=0;i<15;++i)if(contains(selector(i),x,y))return 200+i;
  for(int i=0;i<7;++i)if(contains(mode(i),x,y))return 100+i;
  if(contains(previous,x,y))return 110;if(contains(next,x,y))return 111;if(contains(alt,x,y))return 112;if(contains(reload,x,y))return 113;
  for(int i=0;i<8;++i){if(contains(encoder(i),x,y))return i;if(contains(key(i),x,y))return 20+i;if(contains(bus(i),x,y))return 40+i;}
@@ -227,9 +245,12 @@ static int hit(int x,int y){
  if(contains(state(0),x,y))return 61;if(contains(state(1),x,y))return 60;if(contains(state(4),x,y))return 62;if(contains(fader,x,y))return 80;
  return -1;
 }
-static void point(HWND h,LPARAM lp,int& x,int& y){RECT r{};GetClientRect(h,&r);x=logicalX((short)LOWORD(lp),r.right);y=logicalY((short)HIWORD(lp),r.bottom);}
+static void point(HWND h,LPARAM lp,int& x,int& y){RECT r{};GetClientRect(h,&r);x=logicalX((short)LOWORD(lp),r.right);y=r.bottom?int(double((short)HIWORD(lp))*totalH/r.bottom):-1;}
 static void cancel(){press=-1;dragging=dragMoved=false;drag={};pressedBinding={};pressTrack.clear();}
 static void click(int id){
+ if(id>=200&&id<212){auto* t=bankTrack(id-200);if(t&&padOnly)padOnly(t);return;}
+ if(id==212){if(padSelect&&padTrack)for(int i=0;i<trackTotal();++i)padSelect(padTrack(nullptr,i),true);return;}
+ if(id==213||id==214){trackBank+=id==213?-1:1;clampBank();return;}
  if(id>=100&&id<107){modeIndex=id-100;bank=0;alternate=false;return;}
  if(id==110){bank=std::max(0,bank-1);return;}if(id==111){bank=std::min(bankCount()-1,bank+1);return;}
  if(id==113){inspectReference();return;}
@@ -247,11 +268,12 @@ static LRESULT CALLBACK canvasProc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
  switch(msg){
  case WM_ERASEBKGND:return 1;
  case WM_PAINT:paint(h);return 0;
+ case WM_LBUTTONDBLCLK:{int x,y;point(h,lp,x,y);if(hit(x,y)<0)ShowWindow(window,IsZoomed(window)?SW_RESTORE:SW_MAXIMIZE);return 0;}
  case WM_LBUTTONDOWN:{int x,y;point(h,lp,x,y);model();press=hit(x,y);pressTrack=focusGuid(trackSelected());
   pressedBinding={};if(press>=0&&press<8)pressedBinding=controls[press].value;else if(press>=20&&press<28)pressedBinding=controls[press-20].sw;else if(press>=40&&press<48)pressedBinding=buses[press-40];
   if(press==80&&routeValid(trackSelected()))pressedBinding=MasterMFD::base(trackSelected(),MasterMFD::BVolume);
   if((press>=0&&press<8)||press==80){drag=pressedBinding;dragging=MasterMFD::valid(drag)&&!drag.sw&&drag.kind!=MasterMFD::BInsert;if(dragging){dragStart=y;dragNorm=MasterMFD::norm(drag);dragMoved=false;}}
-  if(press>=0)SetCapture(h);return 0;}
+  if(press>=0)SetCapture(h);else {ReleaseCapture();SendMessageW(window,WM_NCLBUTTONDOWN,HTCAPTION,0);}return 0;}
  case WM_MOUSEMOVE:if(dragging){int x,y;point(h,lp,x,y);const int dy=dragStart-y;
   if(std::abs(dy)>=2||dragMoved){dragMoved=true;MasterMFD::write(drag,dragNorm+dy*drag.dir*((wp&MK_SHIFT)?.001:.006));InvalidateRect(h,nullptr,FALSE);}return 0;}break;
  case WM_LBUTTONUP:{int x,y;point(h,lp,x,y);if(!dragMoved&&press==hit(x,y))click(press);cancel();if(GetCapture()==h)ReleaseCapture();InvalidateRect(h,nullptr,FALSE);return 0;}
@@ -262,10 +284,11 @@ static LRESULT CALLBACK canvasProc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
  }
  return DefWindowProcW(h,msg,wp,lp);
 }
-static void resize(){if(!window||!canvas)return;RECT r{};GetClientRect(window,&r);auto b=fit(r.right,r.bottom);MoveWindow(canvas,b.x,b.y,b.w,b.h,TRUE);InvalidateRect(window,nullptr,TRUE);}
+static void resize(){if(!window||!canvas)return;RECT r{};GetClientRect(window,&r);double scale=std::min(double(r.right)/W,double(r.bottom)/totalH);Box b{(r.right-int(W*scale))/2,0,int(W*scale),int(totalH*scale)};MoveWindow(canvas,b.x,b.y,b.w,b.h,TRUE);InvalidateRect(window,nullptr,TRUE);}
 static void save(){if(!window)return;WINDOWPLACEMENT p{};p.length=sizeof(p);if(!GetWindowPlacement(window,&p))return;auto ini=windowSettingsPath();auto putInt=[&](const char* k,int v){auto str=std::to_string(v);WritePrivateProfileStringA("XynergiPad",k,str.c_str(),ini.c_str());};putInt("Left",p.rcNormalPosition.left);putInt("Top",p.rcNormalPosition.top);putInt("Right",p.rcNormalPosition.right);putInt("Bottom",p.rcNormalPosition.bottom);putInt("Maximized",IsZoomed(window)?1:0);}
 static LRESULT CALLBACK frameProc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
  switch(msg){
+ case WM_NCLBUTTONDBLCLK:if(wp==HTCAPTION){ShowWindow(h,IsZoomed(h)?SW_RESTORE:SW_MAXIMIZE);return 0;}break;
  case WM_SIZE:resize();return 0;
  case WM_TIMER:if(canvas&&IsWindowVisible(h)&&!IsIconic(h))InvalidateRect(canvas,nullptr,FALSE);return 0;
  case WM_GETMINMAXINFO:{DefWindowProcW(h,msg,wp,lp);auto* mm=reinterpret_cast<MINMAXINFO*>(lp);mm->ptMinTrackSize.x=510;mm->ptMinTrackSize.y=165;return 0;}
@@ -287,18 +310,19 @@ static bool open(bool resetPosition=false){
  if(window&&(!canvas||!IsWindow(canvas))){DestroyWindow(window);window=canvas=nullptr;}
  if(window){
   if(resetPosition){
-   const RECT r=ReaVoPadWindow::defaultBounds(g_host->hwnd_main,W,H);
+   const RECT r=ReaVoPadWindow::defaultBounds(g_host->hwnd_main,W,totalH);
    ShowWindow(window,SW_RESTORE);
    SetWindowPos(window,HWND_TOP,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_SHOWWINDOW);
   }else ShowWindow(window,IsZoomed(window)?SW_SHOWMAXIMIZED:SW_RESTORE);
   resize();InvalidateRect(canvas,nullptr,FALSE);startupStatus("existing Pad shown",0);return IsWindowVisible(window)!=FALSE;
  }
+ padCount=(decltype(padCount))g_host->GetFunc("CountTracks");padTrack=(decltype(padTrack))g_host->GetFunc("GetTrack");padMaster=(decltype(padMaster))g_host->GetFunc("GetMasterTrack");padSelect=(decltype(padSelect))g_host->GetFunc("SetTrackSelected");padOnly=(decltype(padOnly))g_host->GetFunc("SetOnlyTrackSelected");padColor=(decltype(padColor))g_host->GetFunc("GetTrackColor");
  getCursor=(decltype(getCursor))g_host->GetFunc("GetCursorPositionEx");getPlay=(decltype(getPlay))g_host->GetFunc("GetPlayPositionEx");formatPos=(decltype(formatPos))g_host->GetFunc("format_timestr_pos");
  inspectReference();modeIndex=1;bank=0;alternate=false;gpuFailed=false;
- auto ini=windowSettingsPath();const RECT fallback=ReaVoPadWindow::defaultBounds(g_host->hwnd_main,W,H);
+ auto ini=windowSettingsPath();const RECT fallback=ReaVoPadWindow::defaultBounds(g_host->hwnd_main,W,totalH);
  RECT bounds{(LONG)GetPrivateProfileIntA("XynergiPad","Left",fallback.left,ini.c_str()),(LONG)GetPrivateProfileIntA("XynergiPad","Top",fallback.top,ini.c_str()),(LONG)GetPrivateProfileIntA("XynergiPad","Right",fallback.right,ini.c_str()),(LONG)GetPrivateProfileIntA("XynergiPad","Bottom",fallback.bottom,ini.c_str())};
  if(resetPosition||!ReaVoPadWindow::usableBounds(bounds))bounds=fallback;
- auto result=ReaVoPadWindow::create(g_dll,L"ReaVoWidePadFrameV15",L"ReaVoWidePadCanvasV15",frameProc,canvasProc,bounds,W,H);
+ auto result=ReaVoPadWindow::create(g_dll,L"ReaVoWidePadFrameV15",L"ReaVoWidePadCanvasV15",frameProc,canvasProc,bounds,W,totalH);
  if(!result.frame||!result.canvas){startupStatus(result.stage,result.error);return false;}
  window=result.frame;canvas=result.canvas;
  resize();
