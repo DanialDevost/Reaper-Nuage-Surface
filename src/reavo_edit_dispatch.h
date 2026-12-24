@@ -5,7 +5,6 @@ using namespace ReaVoEditKeys;
 struct Action{int cmd=0,native=0;bool registered=false;std::string label,id;gaccel_register_t accel{};};
 static std::array<Action,count> actions{};
 static bool hook=false;
-static int trimHeadCmd=0,trimTailCmd=0;
 static ReaProject* savedRangeProject=nullptr;static Range savedRange{};
 static void (*timeRange)(ReaProject*,bool,bool,double*,double*,bool)=nullptr;
 static int (*undo)(ReaProject*)=nullptr;
@@ -94,10 +93,10 @@ static void invoke(std::size_t index){
   if(g_wheelRangeTool)return;
   const bool fade=k.op==Op::Fade||k.op==Op::FadeTail;
   auto choice=k.op==Op::FadeTail||k.op==Op::TrimTail?ReaVoEdgeEdit::Choice::Tail:g_editEdgeChoice;
-  if(!fade){if(!trimHeadCmd)trimHeadCmd=resolve("Item: Trim items left of cursor");if(!trimTailCmd)trimTailCmd=resolve("Item: Trim items right of cursor");}
   auto* focus=g_primarySelection.get();if(!focus)focus=focusedTrack();
-  if(!startEdgeEdit(fade,choice,focus,trimHeadCmd,trimTailCmd)&&stripConsole)
-   stripConsole("ReaVo: Edit-to-cursor unavailable (no intersecting unlocked clip, invalid edge, or native trim command unavailable).\n");
+  std::string error;
+  if(!startEdgeEdit(fade,choice,focus,error)&&stripConsole)
+   stripConsole((std::string("ReaVo: ")+(fade?"Fade":"Trim")+" to cursor: "+error+".\n").c_str());
   return;}
  case Op::Range:case Op::RangeCaps:{
   if(!timeRange||!apiJogCursor)return;Range r{};timeRange(p,false,false,&r.start,&r.end,false);

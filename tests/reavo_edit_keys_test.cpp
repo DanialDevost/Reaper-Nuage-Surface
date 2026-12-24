@@ -31,6 +31,10 @@ int main(int argc,char** argv){
  using namespace ReaVoEdgeEdit;
  check(intersects(1,5,1)&&intersects(1,5,5)&&!intersects(1,5,6)&&!intersects(1,1,1));
  check(pick(Choice::Clip,1,5,2)==Edge::Head&&pick(Choice::Clip,1,5,4)==Edge::Tail);
+ auto head=trimRequest(Edge::Head,3.456);auto tail=trimRequest(Edge::Tail,3.456);
+ check(head.flag==1&&head.what==1&&head.units==1&&head.value==3.456&&!head.reverse&&head.copies==0);
+ check(tail.flag==1&&tail.what==3&&tail.units==1&&tail.value==3.456&&!tail.reverse&&tail.copies==0);
+ check(edgeAligned(Edge::Head,3.456,5,3.456)&&edgeAligned(Edge::Tail,1,3.456,3.456)&&!edgeAligned(Edge::Head,1,5,3.456));
  check(pick(Choice::Clip,1,5,3)==Edge::Head&&pick(Choice::Head,1,5,4)==Edge::Head&&pick(Choice::Tail,1,5,2)==Edge::Tail);
  auto r=setPoint({2,8},4,true);check(r.start==4&&r.end==8);
  r=setPoint(r,1,false);check(r.start==1&&r.end==1);

@@ -158,3 +158,19 @@ selection visibility (C/Caps); From and To set the endpoints.
 Test with disposable items before using on a live project. A Windows x64
 build and portable mapping/edge-choice tests do not validate runtime REAPER
 native trim, item grouping, MIDI jog or undo behavior.
+
+## v0.20.2 — trim-to-cursor reliability
+
+The v0.20.1 keymap is unchanged and is included for new installations.
+Trim now uses REAPER's documented ApplyNudge absolute-set mode, in seconds,
+with the same native left-trim/right-edge operation as the jog adjustment.
+It no longer depends on enumerating English action labels. The initial trim
+does not snap, and the resulting edge is checked against the edit cursor.
+If the item already starts/ends at that cursor, the wheel is simply armed.
+When no items are selected, existing Auto Select in Jog mode gets one chance
+to find clips on the selected tracks. No automatic fallback if manually
+selected clips do not intersect the cursor.
+
+Failures now report a specific cause (missing selection, cursor outside
+selection, lock, protected track, missing API, invalid edge, or native
+trim result) instead of the generic unavailable message.

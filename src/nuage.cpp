@@ -1045,7 +1045,7 @@ static bool evo(){discover();return evoTemplate;}
 static MediaTrack* roleTrack(const std::string& role){discover();auto it=resolved.find(role);return nativeValid&&it!=resolved.end()&&apiValidatePtr2&&apiValidatePtr2(lastProject,it->second,"MediaTrack*")?it->second:nullptr;}
 static void showStatus(){
  discover(true);scanEvo(true);
- std::string info="ReaVo v0.20.1\n"+evoLayout.diagnostic;
+ std::string info="ReaVo v0.20.2\n"+evoLayout.diagnostic;
  if(!evoLayout.recognized){
   info+="\n\nDetected project hierarchy markers:";
   for(int i=0;i<(int)evoTracks.size();++i){
@@ -1486,35 +1486,46 @@ static void wheelMoveVertical(ReaProject* p,const std::vector<MediaItem*>& items
   if(apiJogUpdateArrange)apiJogUpdateArrange();
 }
 // Immediate edit-to-cursor plus a latched, identity-checked wheel gesture.
-static bool startEdgeEdit(bool fade,ReaVoEdgeEdit::Choice choice,MediaTrack* focus,int trimHead,int trimTail){
- auto* p=wheelProject();if(!p||!stoppedForJog()||!apiJogCursor||!wheelItemValue||!wheelSetItemValue||
-   !wheelItemTrack||!wheelSetItemSelected||!apiValidatePtr2||!wheelItemString||!apiUndoBegin||!apiUndoEnd)return false;
- const double at=apiJogCursor(p);const auto selected=wheelItems(p);std::vector<EdgeItem> targets;
- MediaItem* primary=nullptr;
+static bool startEdgeEdit(bool fade,ReaVoEdgeEdit::Choice choice,MediaTrack* focus,std::string& error){
+ auto fail=[&](const char* reason){error=reason;return false;};
+ auto* p=wheelProject();
+ if(!p)return fail("no active project");
+ if(!stoppedForJog())return fail("stop transport first");
+ if(!apiJogCursor||!wheelItemValue||!wheelSetItemValue||!wheelItemTrack||!wheelSetItemSelected||
+   !apiValidatePtr2||!wheelItemString||!apiUndoBegin||!apiUndoEnd)return fail("required item/undo API unavailable");
+ if(!fade&&!wheelNudge)return fail("REAPER ApplyNudge API unavailable");
+ const double at=apiJogCursor(p);
+ if(!std::isfinite(at)||at<0)return fail("invalid edit cursor position");
+ auto selected=wheelItems(p);
+ if(selected.empty()&&g_wheelAutoSelect&&g_wheelMode==WheelMode::Jog){
+  selectWheelObjects();selected=wheelItems(p);
+ }
+ if(selected.empty())return fail("no selected clips; select a track with a clip at the edit cursor");
+ std::vector<EdgeItem> targets;MediaItem* primary=nullptr;
  for(auto* item:selected){
-  if(!apiValidatePtr2(p,item,"MediaItem*"))return false;
+  if(!apiValidatePtr2(p,item,"MediaItem*"))return fail("selected clip no longer exists");
   const double a=wheelItemValue(item,"D_POSITION"),b=a+wheelItemValue(item,"D_LENGTH");
   if(!ReaVoEdgeEdit::intersects(a,b,at))continue;
-  auto* tr=wheelItemTrack(item);if(!tr||isControlRoomTrack(tr)||wheelLocked(item))return false;
-  auto id=edgeItemGuid(item);if(id.empty())return false;
+  auto* tr=wheelItemTrack(item);if(!tr||isControlRoomTrack(tr))return fail("intersecting clip is on a protected Control Room track");
+  if(wheelLocked(item))return fail("intersecting clip is locked (Edit Safe)");
+  auto id=edgeItemGuid(item);if(id.empty())return fail("REAPER did not return the clip GUID");
   targets.push_back({item,id});
-  if(!primary||(!focus?false:wheelItemTrack(primary)!=focus&&tr==focus))primary=item;
+  if(!primary||(focus&&wheelItemTrack(primary)!=focus&&tr==focus))primary=item;
  }
- if(!primary)return false;
+ if(!primary)return fail("no selected clip intersects the edit cursor");
  const double start=wheelItemValue(primary,"D_POSITION"),end=start+wheelItemValue(primary,"D_LENGTH");
- const bool head=ReaVoEdgeEdit::pick(choice,start,end,at)==ReaVoEdgeEdit::Edge::Head;
+ const auto edge=ReaVoEdgeEdit::pick(choice,start,end,at);
+ const bool head=edge==ReaVoEdgeEdit::Edge::Head;
  const auto mode=fade?(head?WheelMode::FadeIn:WheelMode::FadeOut):(head?WheelMode::TrimHead:WheelMode::TrimTail);
- const int trimCmd=head?trimHead:trimTail;
- if(!fade&&(!trimCmd||!apiJogCommand||!wheelNudge))return false;
- // Native trim must never create a zero-length item at the opposite edge.
  if(!fade)for(const auto& t:targets){
   double a=wheelItemValue(t.item,"D_POSITION"),b=a+wheelItemValue(t.item,"D_LENGTH");
-  if((head?b-at:at-a)<=1e-9)return false;
+  if((head?b-at:at-a)<=1e-9)return fail(head?"cursor is at clip tail: trimming the head would erase the clip":"cursor is at clip head: trimming the tail would erase the clip");
  }
  finishWheelUndo();setWheelSelectionTool(false);setWheelMode(mode);
  g_edgeProject=p;g_edgeMode=mode;g_edgeTargets=std::move(targets);g_edgeOriginalSelection=selected;
  std::vector<MediaItem*> items;for(const auto& t:g_edgeTargets)items.push_back(t.item);
  beginWheelUndo(p,mode);
+ bool nativeAccepted=true;
  {
   JogRefreshScope refresh;
   const bool prev=g_wheelInternal;g_wheelInternal=true;
@@ -1525,12 +1536,31 @@ static bool startEdgeEdit(bool fade,ReaVoEdgeEdit::Choice choice,MediaTrack* foc
     if(wheelItemValue(item,autoProp)>=0)wheelSetItemValue(item,autoProp,-1);
     wheelSetItemValue(item,prop,std::clamp(head?at-a:a+len-at,0.,len));}
   }else{
-   EdgeSelectionScope subset(p,items);apiJogCommand(trimCmd,0);
+   // Same documented native trim operations as the jog wheel, but set
+   // the absolute edge in seconds rather than nudging it relatively.
+   // No English action-name lookup or snapping for the initial cut.
+   EdgeSelectionScope subset(p,items);
+   const auto request=ReaVoEdgeEdit::trimRequest(edge,at);
+   // Skip the native call if all target edges already equal the cursor.
+   bool needsTrim=false;for(auto* item:items){
+    const double a=wheelItemValue(item,"D_POSITION"),b=a+wheelItemValue(item,"D_LENGTH");
+    if(!ReaVoEdgeEdit::edgeAligned(edge,a,b,at))needsTrim=true;
+   }
+   if(needsTrim)nativeAccepted=wheelNudge(p,request.flag,request.what,request.units,request.value,request.reverse,request.copies);
   }
   g_wheelInternal=prev;
  }
  if(apiJogUpdateArrange)apiJogUpdateArrange();
- if(!edgeTargetsValid(p)){finishWheelUndo();return false;}
+ if(!edgeTargetsValid(p)){finishWheelUndo();return fail("clip or selection changed during native edit; undo if needed");}
+ if(!fade)for(auto* item:items){
+  const double a=wheelItemValue(item,"D_POSITION"),b=a+wheelItemValue(item,"D_LENGTH");
+  if(!ReaVoEdgeEdit::edgeAligned(edge,a,b,at)){
+   finishWheelUndo();
+   char detail[256]{};std::snprintf(detail,sizeof(detail),"%s trim %s (cursor %.6f s, resulting edge %.6f s); undo if needed",
+    head?"head":"tail",nativeAccepted?"did not align to cursor":"was rejected by REAPER",at,head?a:b);
+   return fail(detail);
+  }
+ }
  return true;
 }
 static void applyWheelItems(WheelMode mode,int steps){
