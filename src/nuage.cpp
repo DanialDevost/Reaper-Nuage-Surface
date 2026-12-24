@@ -10903,7 +10903,7 @@ class ILP2Surface final:public IReaperControlSurface{
     if(!output){for(int& v:cache)v=-1;return;}
     for(int i=0;i<18;++i){
       const int note=i==17?0x31:i==16?0x30:i==15?0x32:i==14?0x33:i<6?0x28+i:0x36+i-6;
-      const int value=knobsetLED(note,unit);
+      const int value=unit==-1&&note>=0x36&&note<=0x3b?ReaVoDeckHost::fixedLED(note):knobsetLED(note,unit);
       if(cache[i]!=value){output->Send(0x90,(unsigned char)note,(unsigned char)value,-1);cache[i]=value;}
     }
   }
@@ -11046,6 +11046,7 @@ class ILP2Surface final:public IReaperControlSurface{
     const unsigned char* msg=event->midi_message;
     const int status=msg[0]&0xF0;
     if((msg[0]&0x0F)==1){CRRemote::midi(event);return;}
+    if((msg[0]&0x0F)==0&&(status==0x90||status==0x80)&&ReaVoDeckHost::fixedKey(msg[1],status==0x90&&msg[2]!=0)){resetJogAcceleration();return;}
     if((status==0x90||status==0x80)&&msg[1]==MCUScrubNote){
       // SCRUB invokes the same Select toggle as the native keyboard action.
       if(status==0x90&&msg[2]!=0){
@@ -11731,7 +11732,7 @@ public:
     for(auto& u:units)if(u.input)u.input->stop();
     if(deckInput){deckInput->stop();delete deckInput;deckInput=nullptr;}
     if(deckOutput){for(int ch=0;ch<8;++ch)for(int n=0;n<128;++n)if(deckCache[ch][n]>=0)deckOutput->Send(0x90+ch,n,0,-1);delete deckOutput;deckOutput=nullptr;}
-    if(transportInput)transportInput->stop();
+    if(transportInput){transportInput->stop();ReaVoDeckHost::fixedKey(0x36,false);}
     for(int i=0;i<2;++i)resetUnit(i);
     resetTransport();
     // Let queued resets/LCD SysEx drain, then explicitly park the

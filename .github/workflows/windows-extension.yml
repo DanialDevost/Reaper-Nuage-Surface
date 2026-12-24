@@ -3,7 +3,7 @@ name: Build ReaVo Wide Pad (Windows x64)
 on:
   workflow_dispatch:
   push:
-    branches: [main, master, plugin-edit-knobsets, standalone-channel-eq, direct2d-display-engine, control-room-dock-panel, desktop-mixer, reaevo-ilp2-preview, reavo-v0.9, reavo-v0.10, reavo-v0.11, reavo-v0.13, reavo-v0.14, reavo-v0.15, reavo-v0.17, reavo-v0.18, reavo-v0.19, reavo-v0.20, reavo-v0.20.1, reavo-v0.20.2, reavo-v0.21]
+    branches: [main, master, plugin-edit-knobsets, standalone-channel-eq, direct2d-display-engine, control-room-dock-panel, desktop-mixer, reaevo-ilp2-preview, reavo-v0.9, reavo-v0.10, reavo-v0.11, reavo-v0.13, reavo-v0.14, reavo-v0.15, reavo-v0.17, reavo-v0.18, reavo-v0.19, reavo-v0.20, reavo-v0.20.1, reavo-v0.20.2, reavo-v0.21, reavo-v0.22]
     paths:
       - 'src/**'
       - 'maps/**'
@@ -78,12 +78,12 @@ jobs:
           Copy-Item 'keymaps/ReaVo-v0.20.1.ReaperKeyMap' 'distribution/'
           Copy-Item 'REAVO_EDIT_KEYS.md' 'distribution/'
           Copy-Item 'REAVO_STREAM_DECK.md' 'distribution/'
-          Compress-Archive -Path 'distribution/*' -DestinationPath 'ReaVo-v0.21-Windows-x64.zip' -Force
+          Compress-Archive -Path 'distribution/*' -DestinationPath 'ReaVo-v0.22-Windows-x64.zip' -Force
 
       - name: Upload compiled DLL
         uses: actions/upload-artifact@v4
         with:
-          name: ReaVo-v0.21-Windows-x64
-          path: ReaVo-v0.21-Windows-x64.zip
+          name: ReaVo-v0.22-Windows-x64
+          path: ReaVo-v0.22-Windows-x64.zip
           if-no-files-found: error
           retention-days: 30

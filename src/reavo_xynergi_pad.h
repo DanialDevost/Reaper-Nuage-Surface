@@ -4,6 +4,13 @@
 #include "reavo_pad_window.h"
 #include "reavo_pad_art.h"
 #include "reavo_pad_actions.h"
+namespace ReaVoDeckHost {
+ static bool showingMonitor();
+ static void drawMonitor(HDC);
+ static int monitorHit(int,int);
+ static void padPress(int);
+ static void padMode(bool);
+}
 namespace ReaVoPad {
 using namespace ReaVoWideLayout;
 using MasterMFD::Binding;
@@ -108,7 +115,7 @@ static void put(int i,Param p,Binding value={},Binding sw={},const std::string& 
  controls[i]={std::move(p),value,sw,sn};
 }
 static void model(){
- controls={};buses={};MediaTrack* tr=trackSelected();
+ controls={};buses={};if(ReaVoDeckHost::showingMonitor())return;MediaTrack* tr=trackSelected();
  if(!routeValid(tr)||!apiGetVal)return;
  RenderCacheScope cache;
  for(int i=0;i<8;++i)buses[i]=MasterMFD::sendBind(tr,busSlot(i),false,true);
@@ -205,6 +212,7 @@ static void peakBar(HDC dc,int x,int y,int w,int h,double amp){
  if(length>0)rect(dc,x,y+h-length,w,length,amp>=1?RGB(185,56,43):green);
 }
 static void draw(HDC dc){
+ if(ReaVoDeckHost::showingMonitor()){ReaVoDeckHost::drawMonitor(dc);return;}
  fillBox(dc,{0,0,W,H},background);
  art(dc,"Dream II/Marquee.bmp",marquee);
  for(int i=0;i<7;++i)keyFace(dc,mode(i),"F"+std::to_string(i+1)+"  "+modeNames[i],modeIndex==i);
@@ -309,6 +317,7 @@ static int hit(int x,int y){
  for(int i=0;i<7;++i)if(contains(mode(i),x,y))return Keys::softCommand(i);
  if(contains(previous,x,y))return Keys::softCommand(7);if(contains(next,x,y))return Keys::softCommand(8);
  if(contains(alt,x,y))return Keys::softCommand(9);if(contains(page,x,y))return Keys::softCommand(10);if(contains(reload,x,y))return Keys::softCommand(11);
+ if(ReaVoDeckHost::showingMonitor())return ReaVoDeckHost::monitorHit(x,y);
  for(int i=0;i<8;++i){if(contains(encoder(i),x,y))return i;if(contains(key(i),x,y))return 20+i;if(contains(bus(i),x,y))return 40+i;}
  if(contains(mainBus,x,y))return 50;
  if(contains(state(0),x,y))return 61;if(contains(state(1),x,y))return 60;if(contains(state(4),x,y))return 62;if(contains(fader,x,y))return 80;
@@ -317,6 +326,7 @@ static int hit(int x,int y){
 static void point(HWND h,LPARAM lp,int& x,int& y){RECT r{};GetClientRect(h,&r);x=logicalX((short)LOWORD(lp),r.right);y=r.bottom?int(double((short)HIWORD(lp))*totalH/r.bottom):-1;}
 static void cancel(){press=-1;dragging=dragMoved=false;drag={};pressedBinding={};pressTrack.clear();}
 static bool dispatch(int id,bool shift=false){
+ if(id>=400&&id<412&&ReaVoDeckHost::showingMonitor()){ReaVoDeckHost::padPress(id-400+12);return true;}
  if(id>=Keys::trackFirst&&id<Keys::all){if(g_edgeProject)finishWheelUndo();selectTrackSlot(id-Keys::trackFirst,shift);return true;}
  if(id==Keys::all){
   if(g_edgeProject)finishWheelUndo();
@@ -327,10 +337,11 @@ static bool dispatch(int id,bool shift=false){
   if(g_wheelAutoSelect&&g_wheelMode==WheelMode::Jog)selectWheelObjects();return true;
  }
  if(id==Keys::bankUp||id==Keys::bankDown){auto tracks=eligibleTracks();clampBank((int)tracks.size());trackBank=Keys::clampBank(trackBank+(id==Keys::bankUp?-1:1),(int)tracks.size());resetDouble();return true;}
- if(id>=Keys::megaFirst&&id<Keys::megaFirst+Keys::megaModes){megaMode=id-Keys::megaFirst;return true;}
- if(id==Keys::home){finishWheelUndo();g_editEdgeChoice=ReaVoEdgeEdit::Choice::Clip;setWheelSelectionTool(false);setWheelMode(WheelMode::Jog);megaMode=5;bank=0;alternate=false;return true;}
+ if(id>=Keys::megaFirst&&id<Keys::megaFirst+Keys::megaModes){megaMode=id-Keys::megaFirst;ReaVoDeckHost::padMode(megaMode==2);return true;}
+ if(id==Keys::home){ReaVoDeckHost::padMode(false);finishWheelUndo();g_editEdgeChoice=ReaVoEdgeEdit::Choice::Clip;setWheelSelectionTool(false);setWheelMode(WheelMode::Jog);megaMode=5;bank=0;alternate=false;return true;}
  if(id>=Keys::softFirst&&id<Keys::softFirst+Keys::softKeys){
   int i=id-Keys::softFirst;
+  if(ReaVoDeckHost::showingMonitor()){ReaVoDeckHost::padPress(i);return true;}
   if(i<7){modeIndex=i;bank=0;alternate=false;}
   else if(i==7)bank=std::max(0,bank-1);
   else if(i==8)bank=std::min(bankCount()-1,bank+1);

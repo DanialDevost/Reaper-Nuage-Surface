@@ -1,69 +1,73 @@
-# ReaVo v0.21 — Monitor (first Stream Deck integration)
+# ReaVo v0.22 — Xstream-inspired Monitor mode
+Use the working SOOMFON SDK2 C# bridge v0.3 with its CCW orientation.
+Stop the old diagnostic server before starting REAPER: the native local
+WebSocket listener occupies TCP 17890. No bridge rebuild is needed.
+No third-party artwork is included; the Pad reads its existing local softkey art.
+ 
+## Artist Transport — fixed keys
+In EuControl assign the six softkeys MCU F1–F6 (MIDI channel 1, note-on
+0x36–0x3B; note-off or velocity zero on release). Only Artist Transport
+input receives these commands; QCon knobset/function keys are unchanged.
 
-Use the existing tested SOOMFON SDK2 C# bridge v0.3 and its CCW
-orientation.txt. Do not run the Node diagnostic/mock server while REAPER
-is running this version: both use TCP 17890. No change to the bridge or
-physical action assignments is necessary. The extension listens only
-on IPv4 loopback, starts at plugin load and disconnects on unload.
-If the port is occupied the extension remains usable normally; check the
-REAPER console and restart REAPER after freeing the port.
+* F1 BLUE: momentary modifier; BLUE+ENTER toggles DIM, BLUE+MONITOR toggles
+  monitor mute when Monitor mode is active.
+* F2 MODE: show/close the mode selector on the deck.
+* F3 ENTER: close the mode selector; outside Monitor, finish an active wheel
+  undo group. No other contextual confirmation is implemented yet.
+* F4 ZOOM: toggle between zoom and the previous underlying wheel mode.
+* F5 MONITOR: enter/leave Monitor mode, restoring ordinary Pad and wheel
+  operation on exit. The first bridge connection opens Monitor automatically.
+* F6 GO TO: native timecode input dialog; enter HH:MM:SS:FF.
 
-The first layout is Monitor; the Xstream's separate monitor banks informed
-this compact ReaVo layout, not a replica of its picture-key arrangement.
-All actual names, values and on/off states come from the existing EVO
-Control Room template and native CR functions. There are no routing or FX
-creation actions. Missing or ambiguous controls are disabled. No proprietary
-artwork is embedded. Blank/dim keys are inactive; the bridge draws its
-current PNG-style diagnostic keys.
+The ordinary transport, jog and QCon paths are unchanged. The Monitor
+wheel adjusts the chosen listening destination by 1 dB per tick; Fixed
+blocks changes and consumes jog rather than editing the project. The
+fixed Zoom key temporarily overrides monitoring level adjustment.
 
-Portrait layout (3 columns, 5 rows):
-  Speaker A | Speaker B | Speaker C
-  Speaker D | Source    | Control Room/Studio 01
-  7.1.4     | 7.1       | Stereo
-  Mono      | Fixed     | Level
-  Dim       | Mute      | Mode
+## Pad
+Existing F1–F10 softkey positions become exclusive source selectors.
+F11/F12 move between MIX/SUB, AUX 1–6, AUX 7–12 and EXTERNAL. Actual
+track names/available receives and active flags come from the EVO template.
+Touch controls in the center choose the four speaker sets, four fold-down
+formats, Main/Studio, Fixed, Dim and Mute. Monitor volume and peak meters
+are displayed in the center. The existing track selector below remains.
+Studio controls independent sources and level; Main-only controls are disabled.
+Outside Monitor, the ordinary channel Pad is restored.
 
-Source opens the source pages: Main Mix/Sub 1–8, Aux 1–12 and External
-(folder or individual receives where actually configured). Bottom row
-is previous/next/back. Selection is exclusive for the selected destination.
-Studio controls its own receive selection, mute and level. Speaker sets,
-fold-down, Dim and Fixed affect Main only; they are disabled for Studio.
-Fixed uses the existing reference level preference; configure it in the
-monitor panel if not yet set. Level is explicitly armed/disarmed with the
-LEVEL key (green when armed); the Artist Transport jog wheel then adjusts
-the chosen destination in nonaccelerated dB steps. Changing destination,
-entering Mode, engaging Fixed, switching project, using another wheel mode
-or losing the bridge connection disarms it. The original jog mode remains
-unchanged underneath. Fixed prevents arming Main level adjustment.
-Mode opens a minimal selector; Monitor or Return returns to Monitor.
-The other Xstream layouts will be implemented in future builds.
+## Deck
+Portrait 3x5:
 
-The network worker never calls REAPER APIs. A bounded queue of key-downs
-is drained by REAPER's timer; reads and writes are on the host thread.
-Only changed snapshots are sent. The v1 bridge messages are the existing
-hello, keyDown, keyUp and layout messages; keyUp has no monitor action
-in this first release. The listener allows one local client, rejects
-browser Origin handshakes, nonmasked/oversized/unsupported frames and
-does not expose a general REAPER action-command API. It is a local
-compatibility endpoint, not an authenticated or remote-access API.
-Reconnect resets navigation and clears pending key presses. No network
-data is processed on the audio thread.
+    L   C         R
+    Ls  LFE       Rs
+    Lrs CLEAR     Rrs
+    Ltf SOLO/MUTE Rtf
+    Ltr MON MUTE  Rtr
+
+The 12 channels use the detected output parameters of the existing online
+and enabled ReaSurroundPan on the Control Room destination. It must report
+the standard 12-output format. No FX is inserted, enabled or replaced by
+ReaVo; rendering, mix and stem tracks are never written. Keep the monitor
+panner after the fold-downs. The mask is additive in either mode.
+CLEAR restores all outputs and unlocks switching between Mute and Solo.
+The mode button is locked until the current mask is cleared.
+If every output provides a native mute parameter, use those directly.
+Otherwise Mute uses complementary native output solos; the last remaining
+audible channel cannot be muted individually in that fallback, because zero
+native solos means all outputs play. Use MON MUTE for total silence.
+The existing Control Room panel's solo buttons share these parameters;
+in fallback Mute mode they will show the complementary solo mask.
+The speaker layout is disabled if the panner is offline, bypassed, ambiguous,
+not 12-channel or not recognized. The mode starts in Solo on project change.
+
+The fixed Mode selector has placeholders for Quick Edit, Mix MM, Macro and
+Automation; Edit MM currently restores ordinary Pad/jog but has no deck commands.
+There is no full edit mode implementation in this release. Normal Pad
+channel selection and ILP2 functionality remain unchanged.
 
 ## Test
-1. Close REAPER and stop mock-server.mjs. Install the v0.21 DLL as usual.
-2. Start REAPER with the EVO template and the existing SOOMFON software.
-   All fifteen buttons should show the Monitor layout automatically.
-3. At a low monitor volume, verify each speaker set and source selection
-   against the main monitor panel. Check exclusive selection and source
-   banks. Confirm changing the panel updates the physical keys.
-4. Check DIM, MUTE, Fixed (configured reference), speaker formats, and
-   Studio/Main targeting. Use LEVEL to intentionally arm the wheel;
-   jog, then press LEVEL again to return to the underlying edit/jog mode.
-5. Test disconnect/reconnect, project switching, and pre-existing ILP2,
-   Pad and Artist Transport functions.
-
-Portable test reavo_deck_test verifies the RFC accept example, command
-validation, monitor layout mapping, loopback bidirectional exchange,
-ping/pong and reconnect. Windows compilation/test runs through the
-existing GitHub Actions workflow; physical hardware still requires
-the above live tests.
+At a low listening level, verify F1–F6 note assignment and BLUE release,
+then select sources via Pad touch and F keys. Confirm speaker mask and
+level feedback with the native FX window and monitor panel; verify all
+12 output labels against the actual speaker connections. Test CLEAR,
+mode switching, complementary mute, global mute, Fixed, Zoom override,
+disconnect/reconnect, project changes, ordinary Pad and ILP2.

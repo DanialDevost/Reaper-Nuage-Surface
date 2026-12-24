@@ -54,9 +54,9 @@ static bool step(int ticks){
 namespace CRSpeakers {
 struct Map{
  MediaTrack* track=nullptr;int fx=-1,count=0;
- std::array<int,16> param{};
+ std::array<int,16> param{},muteParam{};
  bool standard=false;
- Map(){param.fill(-1);}
+ Map(){param.fill(-1);muteParam.fill(-1);}
  bool valid()const{return track&&fx>=0&&count>0;}
 };
 static Map resolve(){
@@ -71,6 +71,8 @@ static Map resolve(){
    if(match){if(fx>=0)return Map{};fx=i;}
  }
  if(fx<0||!apiFXGetEnabled(t,fx))return m;
+ auto offline=g_host?(bool(*)(MediaTrack*,int))g_host->GetFunc("TrackFX_GetOffline"):nullptr;
+ if(!offline||offline(t,fx))return m;
  int count=0;
  for(int p=0,n=apiFXNumParams(t,fx);p<n;++p){
    char b[256]{};if(!apiFXName(t,fx,p,b,sizeof(b)))continue;
@@ -78,9 +80,13 @@ static Map resolve(){
    if(low.compare(0,4,"out ")!=0)continue;
    const char* start=low.c_str()+4;char* end=nullptr;
    long output=std::strtol(start,&end,10);
-   if(end==start||std::strcmp(end," solo")!=0)continue;
-   if(output<1||output>16||m.param[output-1]>=0)return Map{};
-   m.param[output-1]=p;count=std::max(count,(int)output);
+   if(end==start)continue;
+   const bool solo=std::strcmp(end," solo")==0,mute=std::strcmp(end," mute")==0;
+   if(!solo&&!mute)continue;
+   if(output<1||output>16)return Map{};
+   auto& params=solo?m.param:m.muteParam;
+   if(params[output-1]>=0)return Map{};
+   params[output-1]=p;if(solo)count=std::max(count,(int)output);
  }
  if(!count)return Map{};
  for(int i=0;i<count;++i)if(m.param[i]<0)return Map{};
@@ -111,6 +117,25 @@ static bool write(const Map& m,unsigned target){
   }
  }
  return mask(m)==target;
+}
+static bool hasMute(const Map& m){
+ if(!m.valid())return false;
+ for(int i=0;i<m.count;++i)if(m.muteParam[i]<0)return false;
+ return true;
+}
+static unsigned muteMask(const Map& m){
+ unsigned r=0;if(hasMute(m))for(int i=0;i<m.count;++i)if(nativeFXNormalized(m.track,m.fx,m.muteParam[i])>.5)r|=1u<<i;
+ return r;
+}
+static bool writeMute(const Map& m,unsigned target){
+ if(!hasMute(m))return false;
+ JogRefreshScope guard;
+ for(int pass=0;pass<2;++pass)for(int i=0;i<m.count;++i){
+  bool want=(target&(1u<<i))!=0;if(want!=(pass==0))continue;
+  if((nativeFXNormalized(m.track,m.fx,m.muteParam[i])>.5)!=want&&
+     !apiFXSetNormalized(m.track,m.fx,m.muteParam[i],want?1.:0.))return false;
+ }
+ return muteMask(m)==target;
 }
 static bool clear(){auto m=resolve();return write(m,0);}
 static bool toggle(int output,bool exclusive){
