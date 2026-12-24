@@ -64,6 +64,7 @@ add_test(NAME reavo_edit_keys COMMAND reavo_edit_keys_test
 
 add_executable(reavo_deck_test tests/reavo_deck_test.cpp)
 if(WIN32)
+ target_compile_definitions(reavo_deck_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
  target_link_libraries(reavo_deck_test PRIVATE ws2_32)
 else()
  find_package(Threads REQUIRED)
