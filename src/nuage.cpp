@@ -1029,7 +1029,7 @@ static bool evo(){discover();return evoTemplate;}
 static MediaTrack* roleTrack(const std::string& role){discover();auto it=resolved.find(role);return nativeValid&&it!=resolved.end()&&apiValidatePtr2&&apiValidatePtr2(lastProject,it->second,"MediaTrack*")?it->second:nullptr;}
 static void showStatus(){
  discover(true);scanEvo(true);
- std::string info="ReaVo v0.19\n"+evoLayout.diagnostic;
+ std::string info="ReaVo v0.20\n"+evoLayout.diagnostic;
  if(!evoLayout.recognized){
   info+="\n\nDetected project hierarchy markers:";
   for(int i=0;i<(int)evoTracks.size();++i){
@@ -1213,7 +1213,7 @@ static void selectWheelObjects(){
   bool hasTrack=false;
   for(int i=0,n=apiCountTracks(p);i<n;++i){
     auto* tr=apiGetTrack(p,i);
-    if(!tr||apiGetVal(tr,"I_SELECTED")<0.5)continue;
+    if(!tr||isControlRoomTrack(tr)||apiGetVal(tr,"I_SELECTED")<0.5)continue;
     hasTrack=true;
     for(int j=0,m=wheelTrackItemCount(tr);j<m;++j){
       auto* item=wheelTrackItem(tr,j);if(!item)continue;
@@ -1260,7 +1260,7 @@ static void activateWheelSelect(){
     for(int i=0,n=apiCountTracks(p);i<n;++i){
       auto* tr=apiGetTrack(p,i);
       // Avoid ambiguous lane-specific edits until lane selection is implemented.
-      if(!tr||apiGetVal(tr,"I_SELECTED")<0.5||apiGetVal(tr,"I_FREEMODE")!=0)continue;
+      if(!tr||isControlRoomTrack(tr)||apiGetVal(tr,"I_SELECTED")<0.5||apiGetVal(tr,"I_FREEMODE")!=0)continue;
       char guid[128]{};
       if(!apiTrackString(tr,"GUID",guid,false)||!guid[0])continue;
       auto* old=static_cast<const char*>(wheelTrackInfo(tr,"P_RAZOREDITS_EXT",nullptr));
@@ -1295,6 +1295,7 @@ static void splitWheelObjects(){
   const double at=apiJogCursor(p);
   std::vector<MediaItem*> items;
   for(auto* item:wheelItems(p)){
+    if(!wheelItemTrack||isControlRoomTrack(wheelItemTrack(item)))return;
     const double a=wheelItemValue(item,"D_POSITION"),b=a+wheelItemValue(item,"D_LENGTH");
     if(!wheelLocked(item)&&at>a+1e-9&&at<b-1e-9)items.push_back(item);
   }
@@ -1340,7 +1341,7 @@ static std::vector<MediaTrack*> wheelVisibleTracks(ReaProject* p,bool excludeCol
   if(!p||!apiCountTracks||!apiGetTrack||!apiGetVal)return out;
   for(int i=0,n=apiCountTracks(p);i<n;++i){
     auto* tr=apiGetTrack(p,i);
-    if(tr&&apiGetVal(tr,"B_SHOWINTCP")>0.5&&apiGetVal(tr,"I_TCPH")>0.0&&
+    if(tr&&!isControlRoomTrack(tr)&&apiGetVal(tr,"B_SHOWINTCP")>0.5&&apiGetVal(tr,"I_TCPH")>0.0&&
        (!excludeCollapsed||!wheelInsideCollapsedFolder(tr)))out.push_back(tr);
   }
   return out;
@@ -1439,7 +1440,8 @@ static void wheelMoveVertical(ReaProject* p,const std::vector<MediaItem*>& items
 static void applyWheelItems(WheelMode mode,int steps){
   auto* p=wheelProject();
   if(!p||!steps||!stoppedForJog()||!wheelItemValue)return;
-  auto items=wheelItems(p);if(items.empty())return;
+  auto items=wheelItems(p);if(items.empty()||!wheelItemTrack)return;
+  for(auto* item:items)if(!wheelItemTrack(item)||isControlRoomTrack(wheelItemTrack(item))||wheelLocked(item))return;
   // ALT switches to the vertical axis; SHIFT+ALT remains the documented slip chord.
   if(mode==WheelMode::Move&&isAltMomentary()&&!selectionShift()){wheelMoveVertical(p,items,steps);return;}
   const bool snap=apiJogToggle&&apiJogToggle(JogSnapAction)==1;
@@ -10390,6 +10392,7 @@ static void close(){endPanJoystick();SoftKeys::close();releaseCRTalk();CRTalk::r
 }
 
 #include "reavo_xynergi_pad.h"
+#include "reavo_edit_dispatch.h"
 #include "control_room_persistence.h"
 #include "control_room_panel.h"
 
@@ -11812,7 +11815,7 @@ static HWND showSurfaceConfig(const char*,HWND parent,const char*){
 #include "soft_key_native_actions.h"
 static reaper_csurf_reg_t g_registration={"REANUAGE","ReaNuage - Dual QCon + Artist Transport",createSurface,showSurfaceConfig};
 extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_HINSTANCE h,reaper_plugin_info_t* rec){
-  if(!rec){ReaVoPad::unregisterAction();CRPanel::unregisterActions();CRPanel::close();CRPersistence::shutdown();SoftKeyNative::close();AutomationPanel::shutdown();unregisterSurfaceKeyboard();unregisterStationaryAction();closeWindows();ThemeArt::clear();g_panStrip.reset();g_meterBackground.reset();g_blueKnob.reset();g_panGraphBackground.reset();g_panDot.reset();if(g_gdiplusToken){Gdiplus::GdiplusShutdown(g_gdiplusToken);g_gdiplusToken=0;}g_host=nullptr;return 0;}
+  if(!rec){ReaVoEdit::unregisterActions();ReaVoPad::unregisterAction();CRPanel::unregisterActions();CRPanel::close();CRPersistence::shutdown();SoftKeyNative::close();AutomationPanel::shutdown();unregisterSurfaceKeyboard();unregisterStationaryAction();closeWindows();ThemeArt::clear();g_panStrip.reset();g_meterBackground.reset();g_blueKnob.reset();g_panGraphBackground.reset();g_panDot.reset();if(g_gdiplusToken){Gdiplus::GdiplusShutdown(g_gdiplusToken);g_gdiplusToken=0;}g_host=nullptr;return 0;}
   if(rec->caller_version!=REAPER_PLUGIN_VERSION)return 0;
   g_dll=(HINSTANCE)h;g_host=rec;
   Gdiplus::GdiplusStartupInput gdiplusInput;
@@ -11977,6 +11980,6 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
   AutomationPanel::init();
   SoftKeyNative::init();
   registerSurfaceKeyboard();
-  ReaVoPad::registerAction();CRPanel::registerActions();
+  ReaVoPad::registerAction();CRPanel::registerActions();ReaVoEdit::registerActions();
   return 1;
 }

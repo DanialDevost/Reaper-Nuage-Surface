@@ -42,3 +42,57 @@ the edit cursor on selected tracks when jogging and on Pad channel-selection
 changes in Jog mode. Existing Auto Select toggle remains available for manual
 override. It does not continuously replace manual item selections or follow
 playing audio. Native REAPER and user-selected item editing remain intact.
+
+## v0.20 — fixed Editing keys
+
+Import the new `ReaVo-v0.20.ReaperKeyMap` after replacing the DLL and restarting.
+It includes all 36 unchanged v0.19 bindings plus 39 new commands. The letters
+are registered Main-section actions; no global keyboard capture or forced
+shortcut assignment. Back up shortcuts and review collisions before import.
+
+| Key | Function |
+|---|---|
+| Q / W | Native undo / redo |
+| E | Render dialog; choose **Selected media items** as source for exporting clips |
+| R / T / Y | Insert media dialog / track manager / media explorer |
+| U / I | Split selected clips at edit cursor / toggle clip mute |
+| O | Native Auto trim/split (remove silence) dialog |
+| P / Shift+P | Next / previous take |
+| [ / ] / backslash | Peaks display settings / selected clip take FX chain / item gain wheel |
+| A / S | Native paste at edit cursor / return to Jog |
+| D / F | Mark time-selection start / end at edit cursor (From / To) |
+| G | Clip mode: object selection and Jog; Auto Select if enabled |
+| H / J | Head / tail trim wheel |
+| K / L | Toggle mute / solo of selected ordinary tracks |
+| Semicolon / Shift+semicolon | Toggle live razor selection wheel / clear time selection |
+| Z | Rename active takes of selected clips |
+| X / C | Native item-only Cut / Copy |
+| V / Shift+V | Fade-in / fade-out wheel |
+| B | Move/nudge wheel |
+| N / Shift+N | Head/tail trim wheel |
+| M | Toggle object selection wheel |
+| Comma / Period / Slash | Toggle item lock / insert marker / toggle repeat |
+| Delete | Erase selected clips |
+| Tab | Quick zoom |
+
+Artist Transport uses the existing shared wheel mode; turn the wheel after
+V/B/N/H/J/backslash, use S or G for Jog. Existing Alt vertical Move and
+Shift+Alt slip gesture remain available. M latches object select; semicolon
+starts/stops the existing razor range gesture; S/G return to object mode.
+From/To use the native time selection, independent of razor rectangles.
+Whole-clip actions are blocked in razor mode until returning to object mode.
+The apostrophe All Layers position is intentionally left alone: native
+REAPER take/lane handling is not equivalent yet.
+
+Item-only operations require selected items; protected Control Room items
+and locked items block modifications. Copy can use locked items; comma can
+unlock them. Native clipboard paste retains REAPER's own clipboard semantics
+(including existing native track clipboard data). Select ordinary destination
+tracks before import/paste. Track mute/solo target the selected ordinary tracks.
+No edit is triggered on project load. For clip editing, stop transport first;
+marker, repeat, and track mute/solo work during playback. Auto Select remains
+the existing stopped-jog behavior and is not a background selection poll.
+Most native actions are resolved by exact English action name; unavailable
+commands fail closed and report the name. The take FX chain is not a dedicated
+clip EQ yet; no automatic FX insertion. Dedicated contextual Pad menus,
+range-aware cut/copy/erase and All Layers functionality are deferred.
