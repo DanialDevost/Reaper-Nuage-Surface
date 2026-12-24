@@ -841,6 +841,22 @@ static bool g_wheelInternal=false;
 static ReaProject* g_wheelUndoProject=nullptr;
 static WheelMode g_wheelUndoMode=WheelMode::Jog;
 static ULONGLONG g_wheelUndoAt=0;
+#include "reavo_edge_edit.h"
+static ReaVoEdgeEdit::Choice g_editEdgeChoice=ReaVoEdgeEdit::Choice::Clip;
+struct EdgeItem {MediaItem* item=nullptr;std::string guid;};
+static ReaProject* g_edgeProject=nullptr;
+static WheelMode g_edgeMode=WheelMode::Jog;
+static std::vector<EdgeItem> g_edgeTargets;
+static std::vector<MediaItem*> g_edgeOriginalSelection;
+static bool (*wheelItemString)(MediaItem*,const char*,char*,bool)=nullptr;
+static void refreshWheelActions();
+static const char* edgeEditStatus(){
+ if(g_edgeProject){
+  switch(g_edgeMode){case WheelMode::FadeIn:return "FADE HEAD";case WheelMode::FadeOut:return "FADE TAIL";
+   case WheelMode::TrimHead:return "TRIM HEAD";case WheelMode::TrimTail:return "TRIM TAIL";default:break;}
+ }
+ return g_editEdgeChoice==ReaVoEdgeEdit::Choice::Head?"HEAD":g_editEdgeChoice==ReaVoEdgeEdit::Choice::Tail?"TAIL":"";
+}
 static const char* wheelEditName(WheelMode m){
   switch(m){case WheelMode::Move:return "ReaNuage: Move items";case WheelMode::Volume:return "ReaNuage: Item gain";
     case WheelMode::FadeIn:return "ReaNuage: Fade in";case WheelMode::FadeOut:return "ReaNuage: Fade out";
@@ -1029,7 +1045,7 @@ static bool evo(){discover();return evoTemplate;}
 static MediaTrack* roleTrack(const std::string& role){discover();auto it=resolved.find(role);return nativeValid&&it!=resolved.end()&&apiValidatePtr2&&apiValidatePtr2(lastProject,it->second,"MediaTrack*")?it->second:nullptr;}
 static void showStatus(){
  discover(true);scanEvo(true);
- std::string info="ReaVo v0.20\n"+evoLayout.diagnostic;
+ std::string info="ReaVo v0.20.1\n"+evoLayout.diagnostic;
  if(!evoLayout.recognized){
   info+="\n\nDetected project hierarchy markers:";
   for(int i=0;i<(int)evoTracks.size();++i){
@@ -1101,11 +1117,15 @@ static bool wheelProjectOpen(ReaProject* p){
 }
 static void finishWheelUndo(){
   auto* p=g_wheelUndoProject;const auto mode=g_wheelUndoMode;g_wheelUndoProject=nullptr;
+  if(g_edgeProject){
+    g_edgeProject=nullptr;g_edgeTargets.clear();g_edgeOriginalSelection.clear();
+    if(g_wheelMode==g_edgeMode){g_wheelMode=WheelMode::Jog;++g_wheelRevision;refreshWheelActions();}
+  }
   if(p&&apiUndoEnd&&wheelProjectOpen(p))apiUndoEnd(p,wheelEditName(mode),4);
 }
 static void beginWheelUndo(ReaProject* p,WheelMode m){
   if(!p||!apiUndoBegin||!apiUndoEnd)return;
-  if(g_wheelUndoProject&&(g_wheelUndoProject!=p||g_wheelUndoMode!=m||GetTickCount64()-g_wheelUndoAt>250))finishWheelUndo();
+  if(g_wheelUndoProject&&(g_wheelUndoProject!=p||g_wheelUndoMode!=m||(!g_edgeProject&&GetTickCount64()-g_wheelUndoAt>250)))finishWheelUndo();
   if(!g_wheelUndoProject){apiUndoBegin(p);g_wheelUndoProject=p;g_wheelUndoMode=m;}
   g_wheelUndoAt=GetTickCount64();
 }
@@ -1204,6 +1224,34 @@ static std::vector<MediaItem*> wheelItems(ReaProject* p){
     if(auto* item=wheelSelectedItem(p,i))out.push_back(item);
   return out;
 }
+static std::string edgeItemGuid(MediaItem* item){
+ char id[128]{};return wheelItemString&&item&&wheelItemString(item,"GUID",id,false)?id:"";
+}
+static bool edgeTargetsValid(ReaProject* p){
+ if(!p||p!=g_edgeProject||!apiValidatePtr2||!wheelItemTrack||!wheelItemValue)return false;
+ auto selected=wheelItems(p);
+ if(selected.size()!=g_edgeOriginalSelection.size())return false;
+ for(auto* t:g_edgeOriginalSelection)if(std::find(selected.begin(),selected.end(),t)==selected.end())return false;
+ for(const auto& t:g_edgeTargets){
+  if(!apiValidatePtr2(p,t.item,"MediaItem*")||edgeItemGuid(t.item)!=t.guid||wheelLocked(t.item))return false;
+  auto* tr=wheelItemTrack(t.item);if(!tr||isControlRoomTrack(tr))return false;
+ }
+ return !g_edgeTargets.empty();
+}
+// Native trim/nudge commands operate on REAPER's selection. Temporarily
+// isolate the captured intersecting clips, then restore the host selection.
+struct EdgeSelectionScope {
+ ReaProject* p=nullptr;std::vector<MediaItem*> original;
+ EdgeSelectionScope(ReaProject* project,const std::vector<MediaItem*>& targets):p(project),original(wheelItems(project)){
+  if(!wheelSetItemSelected)return;
+  for(auto* t:original)if(std::find(targets.begin(),targets.end(),t)==targets.end())wheelSetItemSelected(t,false);
+ }
+ ~EdgeSelectionScope(){
+  if(!wheelSetItemSelected||!apiValidatePtr2||wheelProject()!=p)return;
+  for(auto* t:wheelItems(p))if(std::find(original.begin(),original.end(),t)==original.end())wheelSetItemSelected(t,false);
+  for(auto* t:original)if(apiValidatePtr2(p,t,"MediaItem*"))wheelSetItemSelected(t,true);
+ }
+};
 static void selectWheelObjects(){
   auto* p=wheelProject();
   if(!p||!stoppedForJog()||!apiJogCursor||!apiCountTracks||!apiGetTrack||!apiGetVal||
@@ -1437,10 +1485,62 @@ static void wheelMoveVertical(ReaProject* p,const std::vector<MediaItem*>& items
   }
   if(apiJogUpdateArrange)apiJogUpdateArrange();
 }
+// Immediate edit-to-cursor plus a latched, identity-checked wheel gesture.
+static bool startEdgeEdit(bool fade,ReaVoEdgeEdit::Choice choice,MediaTrack* focus,int trimHead,int trimTail){
+ auto* p=wheelProject();if(!p||!stoppedForJog()||!apiJogCursor||!wheelItemValue||!wheelSetItemValue||
+   !wheelItemTrack||!wheelSetItemSelected||!apiValidatePtr2||!wheelItemString||!apiUndoBegin||!apiUndoEnd)return false;
+ const double at=apiJogCursor(p);const auto selected=wheelItems(p);std::vector<EdgeItem> targets;
+ MediaItem* primary=nullptr;
+ for(auto* item:selected){
+  if(!apiValidatePtr2(p,item,"MediaItem*"))return false;
+  const double a=wheelItemValue(item,"D_POSITION"),b=a+wheelItemValue(item,"D_LENGTH");
+  if(!ReaVoEdgeEdit::intersects(a,b,at))continue;
+  auto* tr=wheelItemTrack(item);if(!tr||isControlRoomTrack(tr)||wheelLocked(item))return false;
+  auto id=edgeItemGuid(item);if(id.empty())return false;
+  targets.push_back({item,id});
+  if(!primary||(!focus?false:wheelItemTrack(primary)!=focus&&tr==focus))primary=item;
+ }
+ if(!primary)return false;
+ const double start=wheelItemValue(primary,"D_POSITION"),end=start+wheelItemValue(primary,"D_LENGTH");
+ const bool head=ReaVoEdgeEdit::pick(choice,start,end,at)==ReaVoEdgeEdit::Edge::Head;
+ const auto mode=fade?(head?WheelMode::FadeIn:WheelMode::FadeOut):(head?WheelMode::TrimHead:WheelMode::TrimTail);
+ const int trimCmd=head?trimHead:trimTail;
+ if(!fade&&(!trimCmd||!apiJogCommand||!wheelNudge))return false;
+ // Native trim must never create a zero-length item at the opposite edge.
+ if(!fade)for(const auto& t:targets){
+  double a=wheelItemValue(t.item,"D_POSITION"),b=a+wheelItemValue(t.item,"D_LENGTH");
+  if((head?b-at:at-a)<=1e-9)return false;
+ }
+ finishWheelUndo();setWheelSelectionTool(false);setWheelMode(mode);
+ g_edgeProject=p;g_edgeMode=mode;g_edgeTargets=std::move(targets);g_edgeOriginalSelection=selected;
+ std::vector<MediaItem*> items;for(const auto& t:g_edgeTargets)items.push_back(t.item);
+ beginWheelUndo(p,mode);
+ {
+  JogRefreshScope refresh;
+  const bool prev=g_wheelInternal;g_wheelInternal=true;
+  if(fade){
+   const char* prop=head?"D_FADEINLEN":"D_FADEOUTLEN";
+   const char* autoProp=head?"D_FADEINLEN_AUTO":"D_FADEOUTLEN_AUTO";
+   for(auto* item:items){double a=wheelItemValue(item,"D_POSITION"),len=wheelItemValue(item,"D_LENGTH");
+    if(wheelItemValue(item,autoProp)>=0)wheelSetItemValue(item,autoProp,-1);
+    wheelSetItemValue(item,prop,std::clamp(head?at-a:a+len-at,0.,len));}
+  }else{
+   EdgeSelectionScope subset(p,items);apiJogCommand(trimCmd,0);
+  }
+  g_wheelInternal=prev;
+ }
+ if(apiJogUpdateArrange)apiJogUpdateArrange();
+ if(!edgeTargetsValid(p)){finishWheelUndo();return false;}
+ return true;
+}
 static void applyWheelItems(WheelMode mode,int steps){
   auto* p=wheelProject();
   if(!p||!steps||!stoppedForJog()||!wheelItemValue)return;
   auto items=wheelItems(p);if(items.empty()||!wheelItemTrack)return;
+  const bool edgeActive=g_edgeProject!=nullptr;
+  if(edgeActive){if(mode!=g_edgeMode||!edgeTargetsValid(p)){finishWheelUndo();return;}
+    items.clear();for(const auto& t:g_edgeTargets)items.push_back(t.item);}
+
   for(auto* item:items)if(!wheelItemTrack(item)||isControlRoomTrack(wheelItemTrack(item))||wheelLocked(item))return;
   // ALT switches to the vertical axis; SHIFT+ALT remains the documented slip chord.
   if(mode==WheelMode::Move&&isAltMomentary()&&!selectionShift()){wheelMoveVertical(p,items,steps);return;}
@@ -1458,7 +1558,8 @@ static void applyWheelItems(WheelMode mode,int steps){
     const int what=mode==WheelMode::Move?(slip?4:0):mode==WheelMode::TrimHead?1:3;
     JogRefreshScope refresh;
     beginWheelUndo(p,mode);
-    wheelNudge(p,snap?2:0,what,snap?2:19,std::abs(steps)*(snap?1.0:2.0),steps<0,0);
+    if(edgeActive){EdgeSelectionScope subset(p,items);wheelNudge(p,snap?2:0,what,snap?2:19,std::abs(steps)*(snap?1.0:2.0),steps<0,0);}
+    else wheelNudge(p,snap?2:0,what,snap?2:19,std::abs(steps)*(snap?1.0:2.0),steps<0,0);
     if(apiJogUpdateArrange)apiJogUpdateArrange();
     return;
   }
@@ -11646,8 +11747,9 @@ public:
     PluginEdit::service();qFXGestureService();serviceFocusEQ();
     AutomationPanel::servicePreview();
     AutomationPanel::watchJoin();
+    if(g_edgeProject&&(!stoppedForJog()||!edgeTargetsValid(wheelProject())||(GetAsyncKeyState(VK_LBUTTON)&0x8000)||(GetAsyncKeyState(VK_RBUTTON)&0x8000)))finishWheelUndo();
     if(g_wheelUndoProject&&(wheelProject()!=g_wheelUndoProject||!stoppedForJog()||
-        GetTickCount64()-g_wheelUndoAt>250||(GetAsyncKeyState(VK_LBUTTON)&0x8000)||
+        (!g_edgeProject&&GetTickCount64()-g_wheelUndoAt>250)||(GetAsyncKeyState(VK_LBUTTON)&0x8000)||
         (GetAsyncKeyState(VK_RBUTTON)&0x8000)))finishWheelUndo();
     if(g_wheelRangeActive&&wheelProject()!=g_rangeProject){finishWheelRange();setWheelMode(WheelMode::Jog);}
     const bool keyboardAltBefore=g_keyboardMods.alt;
@@ -11908,6 +12010,7 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
   wheelTrackItemCount=(decltype(wheelTrackItemCount))load("CountTrackMediaItems");
   wheelTrackItem=(decltype(wheelTrackItem))load("GetTrackMediaItem");
   wheelItemValue=(decltype(wheelItemValue))load("GetMediaItemInfo_Value");
+  wheelItemString=(decltype(wheelItemString))load("GetSetMediaItemInfo_String");
   wheelSetItemValue=(decltype(wheelSetItemValue))load("SetMediaItemInfo_Value");
   wheelSetItemSelected=(decltype(wheelSetItemSelected))load("SetMediaItemSelected");
   wheelSplitItem=(decltype(wheelSplitItem))load("SplitMediaItem");

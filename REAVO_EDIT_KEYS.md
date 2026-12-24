@@ -96,3 +96,65 @@ Most native actions are resolved by exact English action name; unavailable
 commands fail closed and report the name. The take FX chain is not a dedicated
 clip EQ yet; no automatic FX insertion. Dedicated contextual Pad menus,
 range-aware cut/copy/erase and All Layers functionality are deferred.
+
+## v0.20.1 — approved PERIBOARD-422 layout and edit-to-cursor
+
+**This section supersedes the v0.20 mapping above.** Import
+`ReaVo-v0.20.1.ReaperKeyMap` after replacing the DLL. The number and
+function rows remain unchanged. If v0.20 was imported, accept conflicts
+for the corrected key assignments (back up your prior mappings first).
+The old v0.20 action IDs are retained, including unbound legacy actions.
+
+| Key | Function |
+|---|---|
+| Backspace / Shift+Backspace | Undo / redo |
+| Q / W / E / R / T / Y | Cut / Copy / Export / Import / Track Manager / AudioBase (Media Explorer) |
+| U / I / O / P | Split / Mute Clip / Gate (remove silence dialog) / next take |
+| [ / ] / backslash | Wave / Clip FX / Clip Level |
+| A / S / G | Clip / Head / Tail selection and normal jog |
+| D / F / H | From / To / Paste |
+| K / L | Mute / Solo selected tracks |
+| ; | Razor selection |
+| Enter / Delete | Erase / Delete whole selected clips |
+| Z / X / C | Track Sel (select tracks owning selected clips) / Blue (Pad alternate layer) / toggle time range |
+| Caps Lock | Same range action as C (Windows/REAPER key handling may vary) |
+| V / B / N | Fade-to-cursor / Nudge / Trim-to-cursor |
+| , / . / / | Edit Safe (item lock) / Add Mark / Loop |
+| Space | Play / Stop |
+| Left / Right | Jump to previous / next item edge on selected tracks |
+| Up / Down | Zoom in / out |
+| Tab / Insert / J / apostrophe / M | Play Menu / Insert / Solo Master / All Layers / Edit Set — reserved for dedicated implementation; report unavailable |
+
+The corrected keymap includes each agreed physical slot. The five reserved
+commands intentionally do not silently perform a different operation.
+Dedicated contextual menus are still to come. Rename and Quick Zoom remain
+available as unbound ReaVo actions. Blue uses the Pad's existing ALT layer
+until a separate Blue menu is implemented. Range toggles native time
+selection visibility (C/Caps); From and To set the endpoints.
+
+### Fade and Trim
+* A chooses nearest edge automatically from the focused intersecting clip
+  (fallback: first intersecting selected clip; midpoint tie = head).
+  S explicitly chooses Head; G explicitly chooses Tail.
+* V/N immediately fade/trim to the edit cursor, then arm the corresponding
+  Artist Transport wheel mode. Shift+V/N explicitly use the tail.
+* Only selected clips intersecting the cursor are captured. Their identity
+  and edge stay fixed through the gesture. Abort if a target is locked,
+  protected, missing, or has no valid remaining duration. Non-intersecting
+  selected items are not intentionally operated on; native trim/nudge
+  honors REAPER's own grouping/ripple behavior.
+* The Pad Help field displays FADE HEAD/TAIL or TRIM HEAD/TAIL.
+* Native trim action names are resolved exactly. The initial fade uses
+  native fade-length properties; auto fade on the edited side is disabled.
+  Native trim and nudge preserve REAPER's take/source handling.
+* Initial edit and wheel adjustment use one undo block while the gesture
+  stays active. A/S/G, Escape/F11, another action, mouse interaction,
+  changed item selection, project change or transport start end the gesture.
+  Backspace closes the gesture and invokes native undo.
+* Cut/Copy/Erase are whole-clip operations in A (Clip) only. The partial
+  head/tail clipboard menus are deferred, so S/G never silently erase an
+  entire clip. Native razor-range operations likewise remain separate.
+
+Test with disposable items before using on a live project. A Windows x64
+build and portable mapping/edge-choice tests do not validate runtime REAPER
+native trim, item grouping, MIDI jog or undo behavior.

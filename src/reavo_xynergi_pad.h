@@ -266,7 +266,8 @@ static void draw(HDC dc){
  for(auto b:{in,out})if(!art(dc,"MFX4/Info.bmp",b))fillBox(dc,b,RGB(49,93,152));
  darkField(dc,in,ready?nuageInputRoute(tr):"",11);darkField(dc,out,ready?std::to_string(channelCount(tr))+" CH":"",11);
  Box help{info.x+8,info.y+103,info.w-16,60};if(!art(dc,"MFX4/Help Background.bmp",help))fillBox(dc,help,RGB(235,235,235));
- if(!ReaVoPadArt::available())txt(dc,help,"Install Pad assets",12,ink);
+ if(*edgeEditStatus())txt(dc,help,edgeEditStatus(),18,ink,true,true);
+ else if(!ReaVoPadArt::available())txt(dc,help,"Install Pad assets",12,ink);
  for(int i=0;i<8;++i){auto b=encoder(i);auto& c=controls[i];
   fillBox(dc,b,edge);fillBox(dc,{b.x+2,b.y+2,b.w-4,b.h-4},RGB(195,195,218));
   bool has=MasterMFD::valid(c.value);
@@ -316,8 +317,9 @@ static int hit(int x,int y){
 static void point(HWND h,LPARAM lp,int& x,int& y){RECT r{};GetClientRect(h,&r);x=logicalX((short)LOWORD(lp),r.right);y=r.bottom?int(double((short)HIWORD(lp))*totalH/r.bottom):-1;}
 static void cancel(){press=-1;dragging=dragMoved=false;drag={};pressedBinding={};pressTrack.clear();}
 static bool dispatch(int id,bool shift=false){
- if(id>=Keys::trackFirst&&id<Keys::all){selectTrackSlot(id-Keys::trackFirst,shift);return true;}
+ if(id>=Keys::trackFirst&&id<Keys::all){if(g_edgeProject)finishWheelUndo();selectTrackSlot(id-Keys::trackFirst,shift);return true;}
  if(id==Keys::all){
+  if(g_edgeProject)finishWheelUndo();
   auto tracks=eligibleTracks();clampBank((int)tracks.size());resetDouble();
   const bool busy=g_surfaceSelectionBusy;g_surfaceSelectionBusy=true;g_pendingSelectionBank.set(nullptr);
   if(padSelect)for(auto* t:tracks)if(!trackIsSelected(t))padSelect(t,true);
@@ -326,7 +328,7 @@ static bool dispatch(int id,bool shift=false){
  }
  if(id==Keys::bankUp||id==Keys::bankDown){auto tracks=eligibleTracks();clampBank((int)tracks.size());trackBank=Keys::clampBank(trackBank+(id==Keys::bankUp?-1:1),(int)tracks.size());resetDouble();return true;}
  if(id>=Keys::megaFirst&&id<Keys::megaFirst+Keys::megaModes){megaMode=id-Keys::megaFirst;return true;}
- if(id==Keys::home){megaMode=5;bank=0;alternate=false;return true;}
+ if(id==Keys::home){finishWheelUndo();g_editEdgeChoice=ReaVoEdgeEdit::Choice::Clip;setWheelSelectionTool(false);setWheelMode(WheelMode::Jog);megaMode=5;bank=0;alternate=false;return true;}
  if(id>=Keys::softFirst&&id<Keys::softFirst+Keys::softKeys){
   int i=id-Keys::softFirst;
   if(i<7){modeIndex=i;bank=0;alternate=false;}

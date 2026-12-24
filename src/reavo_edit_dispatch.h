@@ -5,6 +5,8 @@ using namespace ReaVoEditKeys;
 struct Action{int cmd=0,native=0;bool registered=false;std::string label,id;gaccel_register_t accel{};};
 static std::array<Action,count> actions{};
 static bool hook=false;
+static int trimHeadCmd=0,trimTailCmd=0;
+static ReaProject* savedRangeProject=nullptr;static Range savedRange{};
 static void (*timeRange)(ReaProject*,bool,bool,double*,double*,bool)=nullptr;
 static int (*undo)(ReaProject*)=nullptr;
 static int (*redo)(ReaProject*)=nullptr;
@@ -51,7 +53,7 @@ static void invoke(std::size_t index){
  const auto& k=keys[index];auto& a=actions[index];auto* p=wheelProject();if(!p)return;
  // No new clip edits or wheel changes during playback/record. Marker, loop,
  // and monitoring track mute/solo remain usable during playback.
- if(!stoppedForJog()&&k.op!=Op::Marker&&k.op!=Op::Loop&&k.op!=Op::MuteTrack&&k.op!=Op::SoloTrack)return;
+ if(!stoppedForJog()&&k.op!=Op::Marker&&k.op!=Op::Loop&&k.op!=Op::MuteTrack&&k.op!=Op::SoloTrack&&k.op!=Op::PlayStop)return;
  finishWheelUndo();
  const auto items=wheelItems(p);const auto tracks=selectedTracks(p);
  const bool badItem=std::any_of(items.begin(),items.end(),protectedItem);
@@ -62,6 +64,11 @@ static void invoke(std::size_t index){
  // A razor gesture is not a whole-clip edit. Keep it intact; use the native
  // razor commands separately until dedicated contextual range menus arrive.
  if(g_wheelRangeTool&&(k.scope==Scope::Items||k.scope==Scope::MutableItems))return;
+ // Head/Tail clipboard semantics will get dedicated menus, never silently
+ // delete an entire clip when the operator asked for one side.
+ if(g_editEdgeChoice!=ReaVoEdgeEdit::Choice::Clip&&(k.op==Op::Cut||k.op==Op::Copy||k.op==Op::Erase||k.op==Op::Delete)){
+  if(stripConsole)stripConsole("ReaVo: choose A (Clip) for whole-clip cut/copy/erase. Head/tail clipboard menus are pending.\n");return;
+ }
  switch(k.op){
  case Op::Undo:if(undo)undo(p);return;
  case Op::Redo:if(redo)redo(p);return;
@@ -79,13 +86,43 @@ static void invoke(std::size_t index){
   setWheelSelectionTool(true);activateWheelSelect();return;
  case Op::Select:
   if(g_wheelRangeTool)setWheelSelectionTool(false);activateWheelSelect();return;
- case Op::Jog:case Op::Clip:
+ case Op::Jog:case Op::Clip:case Op::Head:case Op::Tail:
+  g_editEdgeChoice=k.op==Op::Head?ReaVoEdgeEdit::Choice::Head:k.op==Op::Tail?ReaVoEdgeEdit::Choice::Tail:ReaVoEdgeEdit::Choice::Clip;
   setWheelSelectionTool(false);setWheelMode(WheelMode::Jog);
   if(g_wheelAutoSelect)selectWheelObjects();return;
- case Op::Head:case Op::Trim:case Op::Tail:case Op::TrimTail:
-  setWheelSelectionTool(false);setWheelMode(k.op==Op::Tail||k.op==Op::TrimTail?WheelMode::TrimTail:WheelMode::TrimHead);return;
- case Op::Fade:case Op::FadeTail:
-  setWheelSelectionTool(false);setWheelMode(k.op==Op::FadeTail?WheelMode::FadeOut:WheelMode::FadeIn);return;
+ case Op::Fade:case Op::FadeTail:case Op::Trim:case Op::TrimTail:{
+  if(g_wheelRangeTool)return;
+  const bool fade=k.op==Op::Fade||k.op==Op::FadeTail;
+  auto choice=k.op==Op::FadeTail||k.op==Op::TrimTail?ReaVoEdgeEdit::Choice::Tail:g_editEdgeChoice;
+  if(!fade){if(!trimHeadCmd)trimHeadCmd=resolve("Item: Trim items left of cursor");if(!trimTailCmd)trimTailCmd=resolve("Item: Trim items right of cursor");}
+  auto* focus=g_primarySelection.get();if(!focus)focus=focusedTrack();
+  if(!startEdgeEdit(fade,choice,focus,trimHeadCmd,trimTailCmd)&&stripConsole)
+   stripConsole("ReaVo: Edit-to-cursor unavailable (no intersecting unlocked clip, invalid edge, or native trim command unavailable).\n");
+  return;}
+ case Op::Range:case Op::RangeCaps:{
+  if(!timeRange||!apiJogCursor)return;Range r{};timeRange(p,false,false,&r.start,&r.end,false);
+  if(savedRangeProject!=p){savedRangeProject=p;savedRange={};}
+  if(r.end>r.start){savedRange=r;r={0,0};}
+  else if(savedRange.end>savedRange.start)r=savedRange;
+  else{double at=apiJogCursor(p);r={at,at};}
+  timeRange(p,true,false,&r.start,&r.end,false);if(apiJogUpdateArrange)apiJogUpdateArrange();return;}
+ case Op::Blue:ReaVoPad::dispatch(ReaVoPadActions::softCommand(9));return;
+ case Op::TrackSelect:{
+  if(!wheelItemTrack||!apiSetTrackSelected||!apiSetOnlySelected)return;
+  std::vector<MediaTrack*> owners;for(auto* item:items){auto* t=wheelItemTrack(item);if(t&&std::find(owners.begin(),owners.end(),t)==owners.end())owners.push_back(t);}
+  if(owners.empty())return;apiSetOnlySelected(owners.front());for(auto* t:owners)apiSetTrackSelected(t,true);
+  ReaVoPad::selectionFeedback(owners.front());return;}
+ case Op::PlayStop:if(apiPlayState&&apiPlayState()!=0){if(apiStop)apiStop();}else if(apiPlay)apiPlay();return;
+ case Op::JumpLeft:case Op::JumpRight:{
+  if(!apiJogCursor||!wheelTrackItemCount||!wheelTrackItem||!wheelItemValue)return;
+  const bool right=k.op==Op::JumpRight;const double at=apiJogCursor(p);double best=at;bool found=false;
+  for(auto* tr:tracks)if(!isControlRoomTrack(tr))for(int i=0,n=wheelTrackItemCount(tr);i<n;++i){
+   auto* item=wheelTrackItem(tr,i);if(!item)continue;double a=wheelItemValue(item,"D_POSITION"),b=a+wheelItemValue(item,"D_LENGTH");
+   for(double pos:{a,b})if((right?pos>at+1e-9:pos<at-1e-9)&&(!found||(right?pos<best:pos>best))){best=pos;found=true;}}
+  if(found){stationaryLocate(best);if(g_wheelAutoSelect&&g_wheelMode==WheelMode::Jog)selectWheelObjects();}return;}
+ case Op::ZoomIn:case Op::ZoomOut:if(apiJogCommand)apiJogCommand(k.op==Op::ZoomIn?1012:1011,0);return;
+ case Op::SoloMaster:case Op::AllLayers:case Op::EditSet:case Op::PlayMenu:case Op::Insert:
+  if(stripConsole)stripConsole((std::string("ReaVo: ")+k.label+" — dedicated function not implemented yet.\n").c_str());return;
  case Op::Nudge:setWheelSelectionTool(false);setWheelMode(WheelMode::Move);return;
  case Op::Level:setWheelSelectionTool(false);setWheelMode(WheelMode::Volume);return;
  case Op::Loop:if(apiRepeat)apiRepeat(apiRepeat(-1)?0:1);return;
@@ -96,14 +133,14 @@ static void invoke(std::size_t index){
  if(a.native&&apiJogCommand){
   // Target native item context for clipboard operations even when the Pad
   // or mixer owns focus. The paste action retains REAPER's native clipboard.
-  if((k.op==Op::Copy||k.op==Op::Cut||k.op==Op::Paste||k.op==Op::Erase)&&cursorContext)cursorContext(1,nullptr);
+  if((k.op==Op::Copy||k.op==Op::Cut||k.op==Op::Paste||(k.op==Op::Erase||k.op==Op::Delete))&&cursorContext)cursorContext(1,nullptr);
   apiJogCommand(a.native,0);
  }else if(k.native&&stripConsole)stripConsole((std::string("ReaVo: Native action unavailable: ")+k.native+"\n").c_str());
 }
 static bool command(int cmd,int){
  for(std::size_t i=0;i<count;++i)if(actions[i].registered&&actions[i].cmd==cmd){
   const unsigned vk=keys[i].vk;
-  if(ReaVoPad::repeatedVK==vk&&GetTickCount64()-ReaVoPad::repeatedAt<120&&(GetAsyncKeyState(vk)&0x8000))return true;
+  if(vk&&ReaVoPad::repeatedVK==vk&&GetTickCount64()-ReaVoPad::repeatedAt<120&&(GetAsyncKeyState(vk)&0x8000))return true;
   invoke(i);return true;}
  return false;
 }

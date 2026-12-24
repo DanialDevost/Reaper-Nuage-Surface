@@ -60,4 +60,4 @@ add_test(NAME reavo_pad_actions COMMAND reavo_pad_actions_test)
 add_executable(reavo_edit_keys_test tests/reavo_edit_keys_test.cpp)
 add_test(NAME reavo_edit_keys COMMAND reavo_edit_keys_test
  "${CMAKE_CURRENT_SOURCE_DIR}/keymaps/ReaVo-v0.19.ReaperKeyMap"
- "${CMAKE_CURRENT_SOURCE_DIR}/keymaps/ReaVo-v0.20.ReaperKeyMap")
+ "${CMAKE_CURRENT_SOURCE_DIR}/keymaps/ReaVo-v0.20.1.ReaperKeyMap")
