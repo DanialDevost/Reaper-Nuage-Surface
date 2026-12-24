@@ -3,11 +3,18 @@
 #include "reavo_xynergi_layout.h"
 #include "reavo_pad_window.h"
 #include "reavo_pad_art.h"
+#include "reavo_pad_actions.h"
 namespace ReaVoPad {
 using namespace ReaVoWideLayout;
 using MasterMFD::Binding;
+namespace Keys=ReaVoPadActions;
 static HWND window=nullptr,canvas=nullptr;
-static int modeIndex=0,bank=0,trackBank=0;
+static int modeIndex=1,bank=0,trackBank=0,megaMode=5;
+static ReaProject* bankProject=nullptr;
+static SelectionIdentity padAnchor,padLastPress;
+static ULONGLONG padLastAt=0;
+static bool pressShift=false;
+static unsigned repeatedVK=0;static ULONGLONG repeatedAt=0;
 static constexpr int totalH=325;
 static int (*padCount)(ReaProject*)=nullptr;
 static MediaTrack* (*padTrack)(ReaProject*,int)=nullptr;
@@ -15,11 +22,64 @@ static MediaTrack* (*padMaster)(ReaProject*)=nullptr;
 static void (*padSelect)(MediaTrack*,bool)=nullptr;
 static void (*padOnly)(MediaTrack*)=nullptr;
 static int (*padColor)(MediaTrack*)=nullptr;
-static Box selector(int i){return {4+i*64,245,61,72};}
-static bool padEligible(MediaTrack* t){return t&&!isControlRoomTrack(t);}
-static int trackTotal(){int n=0;if(padCount&&padTrack)for(int i=0;i<padCount(nullptr);++i)if(padEligible(padTrack(nullptr,i)))++n;return n;}
-static void clampBank(){trackBank=std::clamp(trackBank,0,std::max(0,(trackTotal()-1)/12));}
-static MediaTrack* bankTrack(int i){int n=trackBank*12+i;if(padCount&&padTrack)for(int j=0;j<padCount(nullptr);++j){auto* t=padTrack(nullptr,j);if(padEligible(t)&&n--==0)return t;}return nullptr;}
+static Box selector(int i){return {4+i*74,245,70,72};}
+static bool padEligible(MediaTrack* t){return routeValid(t)&&!isControlRoomTrack(t);}
+static std::vector<MediaTrack*> eligibleTracks(){
+ std::vector<MediaTrack*> out;
+ if(padCount&&padTrack)for(int i=0,n=padCount(nullptr);i<n;++i){auto* t=padTrack(nullptr,i);if(padEligible(t))out.push_back(t);}
+ return out;
+}
+static void resetDouble(){padLastPress.set(nullptr);padLastAt=0;}
+static void clampBank(int count){
+ auto* project=wheelProject();if(project!=bankProject){bankProject=project;trackBank=0;padAnchor.set(nullptr);resetDouble();}
+ trackBank=Keys::clampBank(trackBank,count);
+}
+static MediaTrack* bankTrack(const std::vector<MediaTrack*>& tracks,int i){
+ int n=Keys::trackIndex(trackBank,i);return i>=0&&i<Keys::slots&&n>=0&&n<(int)tracks.size()?tracks[n]:nullptr;
+}
+static void selectionFeedback(MediaTrack* t){
+ if(trackIsSelected(t))g_primarySelection.set(t);
+ else if(!trackIsSelected(g_primarySelection.get()))g_primarySelection.set(focusedTrack());
+ if(g_channelSettings)reconcileChannelSettings();
+ redrawNuageRacks();
+}
+static void selectTrackSlot(int slot,bool shift){
+ if(!padSelect||!apiGetVal)return;
+ auto tracks=eligibleTracks();clampBank((int)tracks.size());auto* t=bankTrack(tracks,slot);if(!t){resetDouble();return;}
+ const auto now=GetTickCount64();
+ auto kind=Keys::selection(shift,padLastPress.get()==t,now-padLastAt);
+ const bool busy=g_surfaceSelectionBusy;g_surfaceSelectionBusy=true;g_pendingSelectionBank.set(nullptr);
+ auto set=[&](MediaTrack* tr,bool on){if(routeValid(tr)&&(apiGetVal(tr,"I_SELECTED")>.5)!=on)padSelect(tr,on);};
+ auto clear=[&](){if(padMaster)set(padMaster(nullptr),false);for(int i=0,n=padCount(nullptr);i<n;++i)set(padTrack(nullptr,i),false);};
+ if(kind==Keys::Range){
+  auto first=std::find(tracks.begin(),tracks.end(),padAnchor.get());
+  if(first==tracks.end())first=std::find(tracks.begin(),tracks.end(),g_selectionAnchor.get());
+  if(first==tracks.end())first=std::find(tracks.begin(),tracks.end(),g_primarySelection.get());
+  auto last=std::find(tracks.begin(),tracks.end(),t);
+  if(first==tracks.end())first=last;
+  padAnchor.set(*first);g_selectionAnchor.set(*first);
+  clear();for(auto it=std::min(first,last);it<=std::max(first,last);++it)set(*it,true);
+  resetDouble();
+ }else if(kind==Keys::Exclusive){
+  if(padOnly)padOnly(t);else{clear();set(t,true);}
+  padAnchor.set(t);g_selectionAnchor.set(t);resetDouble();
+ }else{
+  set(t,!trackIsSelected(t));if(trackIsSelected(t)){padAnchor.set(t);g_selectionAnchor.set(t);}
+  padLastPress.set(t);padLastAt=now;
+ }
+ g_surfaceSelectionBusy=busy;selectionFeedback(t);
+ // Use the same stopped-jog Auto Select behavior as the Artist Transport.
+ if(g_wheelAutoSelect&&g_wheelMode==WheelMode::Jog)selectWheelObjects();
+}
+static void noteKeyboardMessage(const MSG* msg){
+ if(msg->message==WM_KEYDOWN||msg->message==WM_SYSKEYDOWN){
+  repeatedVK=(msg->lParam&(1LL<<30))?unsigned(msg->wParam):0;repeatedAt=GetTickCount64();
+ }else if(msg->message==WM_KEYUP||msg->message==WM_SYSKEYUP){repeatedVK=0;}
+}
+static bool repeatTrackKey(int slot){
+ unsigned vk=slot==9?'0':unsigned('1'+slot);
+ return repeatedVK==vk&&GetTickCount64()-repeatedAt<120&&(GetAsyncKeyState(vk)&0x8000);
+}
 static bool alternate=false;
 static bool gpuFailed=false;
 static bool retryPending=false;static ULONGLONG retryAt=0;
@@ -147,11 +207,12 @@ static void peakBar(HDC dc,int x,int y,int w,int h,double amp){
 static void draw(HDC dc){
  fillBox(dc,{0,0,W,H},background);
  art(dc,"Dream II/Marquee.bmp",marquee);
- for(int i=0;i<7;++i)keyFace(dc,mode(i),modeNames[i],modeIndex==i);
- keyFace(dc,previous,"<",false,bank>0);keyFace(dc,next,">",false,bank+1<bankCount());
- keyFace(dc,alt,"ALT",alternate,modeIndex==1||modeIndex==2||modeIndex==3);
- keyFace(dc,page,std::to_string(bank+1)+" / "+std::to_string(bankCount()),false);
- keyFace(dc,reload,"Reload Art",false);
+ for(int i=0;i<7;++i)keyFace(dc,mode(i),"F"+std::to_string(i+1)+"  "+modeNames[i],modeIndex==i);
+ keyFace(dc,previous,"F8  <  "+std::to_string(bank+1)+"/"+std::to_string(bankCount()),false,bank>0);
+ keyFace(dc,next,"F9  >  "+std::to_string(bank+1)+"/"+std::to_string(bankCount()),false,bank+1<bankCount());
+ keyFace(dc,alt,"F10  ALT",alternate,modeIndex==1||modeIndex==2||modeIndex==3);
+ keyFace(dc,page,std::string("F11 Home: ")+Keys::megaNames[megaMode],false);
+ keyFace(dc,reload,"F12  Reload Art",false);
  MediaTrack* tr=trackSelected();const bool ready=routeValid(tr)&&apiGetVal;
  graphFace(dc,tr);
  if(!art(dc,"MFX4/Signal path background.bmp",path)){
@@ -216,9 +277,14 @@ static void draw(HDC dc){
   else fillBox(dc,key(i),has?RGB(245,245,245):surface);
  }
 }
-static void drawAll(HDC dc){draw(dc);fillBox(dc,{0,H,W,totalH-H},RGB(32,39,46));clampBank();
- for(int i=0;i<12;++i){auto b=selector(i);auto* t=bankTrack(i);bool sel=t&&apiGetVal&&apiGetVal(t,"I_SELECTED")>.5;int c=t&&padColor?padColor(t):0;COLORREF col=c?COLORREF(c&0xffffff):RGB(74,83,94);fillBox(dc,b,sel?RGB(255,255,255):edge);fillBox(dc,{b.x+3,b.y+3,b.w-6,b.h-6},t?col:RGB(45,49,54));if(t){COLORREF fg=(GetRValue(col)*299+GetGValue(col)*587+GetBValue(col)*114>150000)?RGB(15,15,15):RGB(255,255,255);txt(dc,{b.x,b.y+4,b.w,32},std::to_string(apiGetVal?(int)apiGetVal(t,"IP_TRACKNUMBER"):trackBank*12+i+1),22,fg,true,true);txt(dc,{b.x+2,b.y+38,b.w-4,24},trackName(t,trackBank*12+i),10,fg);}}
- for(int i=12;i<15;++i)keyFace(dc,selector(i),i==12?"ALL":i==13?"UP":"DOWN",false,i==12?trackTotal()>0:i==13?trackBank>0:(trackBank+1)*12<trackTotal());
+static void drawAll(HDC dc){draw(dc);fillBox(dc,{0,H,W,totalH-H},RGB(32,39,46));auto tracks=eligibleTracks();clampBank((int)tracks.size());
+ for(int i=0;i<Keys::slots;++i){auto b=selector(i);auto* t=bankTrack(tracks,i);bool sel=trackIsSelected(t);int c=t&&padColor?padColor(t):0;COLORREF col=c?COLORREF(c&0xffffff):RGB(74,83,94);fillBox(dc,b,sel?RGB(255,255,255):edge);fillBox(dc,{b.x+3,b.y+3,b.w-6,b.h-6},t?col:RGB(45,49,54));
+ COLORREF fg=t&&(GetRValue(col)*299+GetGValue(col)*587+GetBValue(col)*114>150000)?RGB(15,15,15):RGB(255,255,255);
+ txt(dc,{b.x+4,b.y+3,b.w-8,13},i==9?"0":std::to_string(i+1),10,fg,false,true);
+ if(t){txt(dc,{b.x,b.y+15,b.w,26},std::to_string((int)apiGetVal(t,"IP_TRACKNUMBER")),20,fg,true,true);txt(dc,{b.x+2,b.y+41,b.w-4,24},trackName(t,Keys::trackIndex(trackBank,i)),10,fg);}}
+ keyFace(dc,selector(10),"ALL  `",false,!tracks.empty());
+ keyFace(dc,selector(11),"UP  -",false,trackBank>0);
+ keyFace(dc,selector(12),"DOWN  +",false,trackBank<Keys::lastBank((int)tracks.size()));
 }
 static void paint(HWND hwnd){
  PAINTSTRUCT ps{};HDC dc=BeginPaint(hwnd,&ps);RECT r{};GetClientRect(hwnd,&r);int w=r.right,h=r.bottom;
@@ -238,9 +304,10 @@ static void paint(HWND hwnd){
  EndPaint(hwnd,&ps);
 }
 static int hit(int x,int y){
- for(int i=0;i<15;++i)if(contains(selector(i),x,y))return 200+i;
- for(int i=0;i<7;++i)if(contains(mode(i),x,y))return 100+i;
- if(contains(previous,x,y))return 110;if(contains(next,x,y))return 111;if(contains(alt,x,y))return 112;if(contains(reload,x,y))return 113;
+ for(int i=0;i<13;++i)if(contains(selector(i),x,y))return Keys::trackFirst+i;
+ for(int i=0;i<7;++i)if(contains(mode(i),x,y))return Keys::softCommand(i);
+ if(contains(previous,x,y))return Keys::softCommand(7);if(contains(next,x,y))return Keys::softCommand(8);
+ if(contains(alt,x,y))return Keys::softCommand(9);if(contains(page,x,y))return Keys::softCommand(10);if(contains(reload,x,y))return Keys::softCommand(11);
  for(int i=0;i<8;++i){if(contains(encoder(i),x,y))return i;if(contains(key(i),x,y))return 20+i;if(contains(bus(i),x,y))return 40+i;}
  if(contains(mainBus,x,y))return 50;
  if(contains(state(0),x,y))return 61;if(contains(state(1),x,y))return 60;if(contains(state(4),x,y))return 62;if(contains(fader,x,y))return 80;
@@ -248,14 +315,32 @@ static int hit(int x,int y){
 }
 static void point(HWND h,LPARAM lp,int& x,int& y){RECT r{};GetClientRect(h,&r);x=logicalX((short)LOWORD(lp),r.right);y=r.bottom?int(double((short)HIWORD(lp))*totalH/r.bottom):-1;}
 static void cancel(){press=-1;dragging=dragMoved=false;drag={};pressedBinding={};pressTrack.clear();}
+static bool dispatch(int id,bool shift=false){
+ if(id>=Keys::trackFirst&&id<Keys::all){selectTrackSlot(id-Keys::trackFirst,shift);return true;}
+ if(id==Keys::all){
+  auto tracks=eligibleTracks();clampBank((int)tracks.size());resetDouble();
+  const bool busy=g_surfaceSelectionBusy;g_surfaceSelectionBusy=true;g_pendingSelectionBank.set(nullptr);
+  if(padSelect)for(auto* t:tracks)if(!trackIsSelected(t))padSelect(t,true);
+  g_surfaceSelectionBusy=busy;selectionFeedback(g_primarySelection.get());
+  if(g_wheelAutoSelect&&g_wheelMode==WheelMode::Jog)selectWheelObjects();return true;
+ }
+ if(id==Keys::bankUp||id==Keys::bankDown){auto tracks=eligibleTracks();clampBank((int)tracks.size());trackBank=Keys::clampBank(trackBank+(id==Keys::bankUp?-1:1),(int)tracks.size());resetDouble();return true;}
+ if(id>=Keys::megaFirst&&id<Keys::megaFirst+Keys::megaModes){megaMode=id-Keys::megaFirst;return true;}
+ if(id==Keys::home){megaMode=5;bank=0;alternate=false;return true;}
+ if(id>=Keys::softFirst&&id<Keys::softFirst+Keys::softKeys){
+  int i=id-Keys::softFirst;
+  if(i<7){modeIndex=i;bank=0;alternate=false;}
+  else if(i==7)bank=std::max(0,bank-1);
+  else if(i==8)bank=std::min(bankCount()-1,bank+1);
+  else if(i==9){if(modeIndex==1||modeIndex==2||modeIndex==3)alternate=!alternate;}
+  else if(i==10)dispatch(Keys::home);
+  else if(i==11)inspectReference();
+  return true;
+ }
+ return false;
+}
 static void click(int id){
- if(id>=200&&id<212){auto* t=bankTrack(id-200);if(t&&padOnly)padOnly(t);return;}
- if(id==212){if(padSelect&&padTrack)for(int i=0;i<padCount(nullptr);++i){auto* t=padTrack(nullptr,i);if(padEligible(t))padSelect(t,true);};return;}
- if(id==213||id==214){trackBank+=id==213?-1:1;clampBank();return;}
- if(id>=100&&id<107){modeIndex=id-100;bank=0;alternate=false;return;}
- if(id==110){bank=std::max(0,bank-1);return;}if(id==111){bank=std::min(bankCount()-1,bank+1);return;}
- if(id==113){inspectReference();return;}
- if(id==112){if(modeIndex==1||modeIndex==2||modeIndex==3)alternate=!alternate;return;}
+ if(dispatch(id,pressShift))return;
  auto* tr=trackSelected();if(!routeValid(tr)||pressTrack!=focusGuid(tr)||!apiGetVal)return;
  if(id>=0&&id<8){auto b=pressedBinding;if(MasterMFD::valid(b)&&(b.sw||b.kind==MasterMFD::BInsert))MasterMFD::clickBinding(b);}
  else if(id>=20&&id<28){int i=id-20;if(MasterMFD::valid(pressedBinding))MasterMFD::clickBinding(pressedBinding);else if(modeIndex==0&&(i==4||i==5))pressPath(tr,i==5);}
@@ -269,8 +354,9 @@ static LRESULT CALLBACK canvasProc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
  switch(msg){
  case WM_ERASEBKGND:return 1;
  case WM_PAINT:paint(h);return 0;
- case WM_LBUTTONDBLCLK:{int x,y;point(h,lp,x,y);if(hit(x,y)<0)ShowWindow(window,IsZoomed(window)?SW_RESTORE:SW_MAXIMIZE);return 0;}
- case WM_LBUTTONDOWN:{int x,y;point(h,lp,x,y);model();press=hit(x,y);pressTrack=focusGuid(trackSelected());
+ case WM_LBUTTONDBLCLK:{int x,y;point(h,lp,x,y);if(hit(x,y)<0){ShowWindow(window,IsZoomed(window)?SW_RESTORE:SW_MAXIMIZE);return 0;}}
+ [[fallthrough]];
+ case WM_LBUTTONDOWN:{int x,y;point(h,lp,x,y);model();press=hit(x,y);pressShift=(wp&MK_SHIFT)!=0;pressTrack=focusGuid(trackSelected());
   pressedBinding={};if(press>=0&&press<8)pressedBinding=controls[press].value;else if(press>=20&&press<28)pressedBinding=controls[press-20].sw;else if(press>=40&&press<48)pressedBinding=buses[press-40];
   if(press==80&&routeValid(trackSelected()))pressedBinding=MasterMFD::base(trackSelected(),MasterMFD::BVolume);
   if((press>=0&&press<8)||press==80){drag=pressedBinding;dragging=MasterMFD::valid(drag)&&!drag.sw&&drag.kind!=MasterMFD::BInsert;if(dragging){dragStart=y;dragNorm=MasterMFD::norm(drag);dragMoved=false;}}
@@ -319,7 +405,7 @@ static bool open(bool resetPosition=false){
  }
  padCount=(decltype(padCount))g_host->GetFunc("CountTracks");padTrack=(decltype(padTrack))g_host->GetFunc("GetTrack");padMaster=(decltype(padMaster))g_host->GetFunc("GetMasterTrack");padSelect=(decltype(padSelect))g_host->GetFunc("SetTrackSelected");padOnly=(decltype(padOnly))g_host->GetFunc("SetOnlyTrackSelected");padColor=(decltype(padColor))g_host->GetFunc("GetTrackColor");
  getCursor=(decltype(getCursor))g_host->GetFunc("GetCursorPositionEx");getPlay=(decltype(getPlay))g_host->GetFunc("GetPlayPositionEx");formatPos=(decltype(formatPos))g_host->GetFunc("format_timestr_pos");
- inspectReference();modeIndex=1;bank=0;alternate=false;gpuFailed=false;
+ inspectReference();gpuFailed=false;
  auto ini=windowSettingsPath();const RECT fallback=ReaVoPadWindow::defaultBounds(g_host->hwnd_main,W,totalH);
  RECT bounds{(LONG)GetPrivateProfileIntA("XynergiPad","Left",fallback.left,ini.c_str()),(LONG)GetPrivateProfileIntA("XynergiPad","Top",fallback.top,ini.c_str()),(LONG)GetPrivateProfileIntA("XynergiPad","Right",fallback.right,ini.c_str()),(LONG)GetPrivateProfileIntA("XynergiPad","Bottom",fallback.bottom,ini.c_str())};
  if(resetPosition||!ReaVoPadWindow::usableBounds(bounds))bounds=fallback;
@@ -336,26 +422,47 @@ static bool open(bool resetPosition=false){
 static void start(){retryPending=!open();retryAt=GetTickCount64()+500;}
 static void service(){if(retryPending&&GetTickCount64()>=retryAt){retryPending=false;open(true);}}
 static int showCommand=0;static gaccel_register_t showAccel{};static bool actionRegistered=false,hookRegistered=false;
+struct PadAction{std::string id,label;int op=0,cmd=0;bool shift=false,registered=false;gaccel_register_t accel{};};
+static std::array<PadAction,42> actions{};
 static bool commandHook(int cmd,int){
- if(!showCommand||cmd!=showCommand)return false;
- retryPending=false;
- if(!open(true)){if(stripConsole)stripConsole((std::string("ReaVo Pad could not open: ")+lastStartup+"\n").c_str());}
- else {SetForegroundWindow(window);save();}
- return true;
+ if(showCommand&&cmd==showCommand){
+  retryPending=false;
+  if(!open(true)){if(stripConsole)stripConsole((std::string("ReaVo Pad could not open: ")+lastStartup+"\n").c_str());}
+  else {SetForegroundWindow(window);save();}
+  return true;
+ }
+ for(auto& a:actions)if(a.registered&&cmd==a.cmd){
+  if(a.op>=Keys::trackFirst&&a.op<Keys::all&&repeatTrackKey(a.op-Keys::trackFirst))return true;
+  dispatch(a.op,a.shift);if(canvas)InvalidateRect(canvas,nullptr,FALSE);return true;
+ }
+ return false;
 }
 static void registerAction(){
- if(!g_host||actionRegistered)return;
+ if(!g_host||hookRegistered)return;
+ padCount=apiCountTracks;padTrack=apiGetTrack;padMaster=apiGetMasterTrack;padSelect=apiSetTrackSelected;padOnly=apiSetOnlySelected;
+ g_wheelAutoSelect=true;refreshWheelActions();
+ hookRegistered=g_host->Register("hookcommand",(void*)commandHook)!=0;if(!hookRegistered)return;
  showCommand=g_host->Register("command_id",(void*)"REAVO_SHOW_PAD");
- if(!showCommand)return;
- showAccel.accel.cmd=(WORD)showCommand;showAccel.desc="ReaVo: Show / reset Pad window";
- actionRegistered=g_host->Register("gaccel",&showAccel)!=0;
- if(actionRegistered)hookRegistered=g_host->Register("hookcommand",(void*)commandHook)!=0;
- if(actionRegistered&&!hookRegistered){g_host->Register("-gaccel",&showAccel);actionRegistered=false;}
+ if(showCommand){showAccel.accel.cmd=(WORD)showCommand;showAccel.desc="ReaVo: Show / reset Pad window";actionRegistered=g_host->Register("gaccel",&showAccel)!=0;}
+ int n=0;
+ auto add=[&](std::string id,std::string label,int op,bool shift=false){
+  auto& a=actions[n++];a.id="REAVO_"+id;a.label="ReaVo: "+label;a.op=op;a.shift=shift;
+  a.cmd=g_host->Register("command_id",(void*)a.id.c_str());
+  if(a.cmd){a.accel.accel.cmd=(WORD)a.cmd;a.accel.desc=a.label.c_str();a.registered=g_host->Register("gaccel",&a.accel)!=0;}
+ };
+ for(int i=0;i<Keys::slots;++i){auto num=std::to_string(i+1);if(i<9)num="0"+num;
+  add("PAD_TRACK_"+num,"Pad track "+num,Keys::trackCommand(i));
+  add("PAD_RANGE_"+num,"Pad track range "+num,Keys::trackCommand(i),true);}
+ add("PAD_ALL","Pad select all tracks",Keys::all);add("PAD_BANK_UP","Pad bank up",Keys::bankUp);add("PAD_BANK_DOWN","Pad bank down",Keys::bankDown);
+ for(int i=0;i<Keys::softKeys;++i){auto num=std::to_string(i+1);if(i<9)num="0"+num;add("PAD_SOFT_"+num,"Pad softkey "+num,Keys::softCommand(i));}
+ add("PAD_HOME","Pad home / Editor mode",Keys::home);
+ for(int i=0;i<Keys::megaModes;++i)add(std::string("MODE_")+Keys::megaNames[i],std::string("MegaMode - ")+Keys::megaNames[i],Keys::megaFirst+i);
 }
 static void unregisterAction(){
  if(g_host&&hookRegistered)g_host->Register("-hookcommand",(void*)commandHook);
  if(g_host&&actionRegistered)g_host->Register("-gaccel",&showAccel);
- hookRegistered=actionRegistered=false;showCommand=0;
+ if(g_host)for(auto& a:actions){if(a.registered)g_host->Register("-gaccel",&a.accel);a=PadAction{};}
+ hookRegistered=actionRegistered=false;showCommand=0;resetDouble();padAnchor.set(nullptr);bankProject=nullptr;
 }
 static void close(){retryPending=false;cancel();if(window&&IsWindow(window)){save();DestroyWindow(window);}window=canvas=nullptr;g_gpu[2].reset();g_gpuActive[2]=false;controls={};buses={};ReaVoPadArt::clear();UnregisterClassW(L"ReaVoWidePadCanvasV15",g_dll);UnregisterClassW(L"ReaVoWidePadFrameV15",g_dll);}
 }

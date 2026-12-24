@@ -53,3 +53,6 @@ add_test(NAME evo_cr_layout COMMAND evo_cr_layout_test)
 
 add_executable(compact_monitor_paint_test tests/compact_monitor_paint_test.cpp)
 add_test(NAME compact_monitor_paint COMMAND compact_monitor_paint_test)
+
+add_executable(reavo_pad_actions_test tests/reavo_pad_actions_test.cpp)
+add_test(NAME reavo_pad_actions COMMAND reavo_pad_actions_test)

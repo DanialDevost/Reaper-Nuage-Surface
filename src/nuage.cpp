@@ -1029,7 +1029,7 @@ static bool evo(){discover();return evoTemplate;}
 static MediaTrack* roleTrack(const std::string& role){discover();auto it=resolved.find(role);return nativeValid&&it!=resolved.end()&&apiValidatePtr2&&apiValidatePtr2(lastProject,it->second,"MediaTrack*")?it->second:nullptr;}
 static void showStatus(){
  discover(true);scanEvo(true);
- std::string info="ReaVo v0.18.2\n"+evoLayout.diagnostic;
+ std::string info="ReaVo v0.19\n"+evoLayout.diagnostic;
  if(!evoLayout.recognized){
   info+="\n\nDetected project hierarchy markers:";
   for(int i=0;i<(int)evoTracks.size();++i){
@@ -10400,6 +10400,7 @@ static void close(){endPanJoystick();SoftKeys::close();releaseCRTalk();CRTalk::r
 // focus stealing: the host resolves the user's existing action bindings.
 static int surfaceKeyboardAccelerator(MSG* msg,accelerator_register_t*){
   if(!msg||!msg->hwnd)return 0;
+  ReaVoPad::noteKeyboardMessage(msg);
   switch(msg->message){
     case WM_KEYDOWN:case WM_KEYUP:case WM_SYSKEYDOWN:case WM_SYSKEYUP:
     case WM_CHAR:case WM_SYSCHAR:break;
